@@ -4316,6 +4316,7 @@ name = "quiet_md"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "async-lock",
  "base64",
  "core-foundation 0.10.0",

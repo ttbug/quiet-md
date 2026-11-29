@@ -11,7 +11,8 @@ use crate::ui::ToastKind;
 use gpui::{prelude::FluentBuilder, *};
 // Only macOS installs the CLI from this page.
 #[cfg(target_os = "macos")]
-use {crate::design::ButtonSize, std::path::PathBuf};
+use crate::design::ButtonSize;
+use std::path::PathBuf;
 
 /// What the agent follows to install the skill and the CLI (`docs/AGENT_INSTALL.md`).
 const GUIDE: &str = "https://github.com/s1dashu/quiet-md/blob/main/docs/AGENT_INSTALL.md";
@@ -26,8 +27,7 @@ const SKILL_ADD: &str = "npx skills add s1dashu/quiet-md";
 
 /// The `quiet` beside the app's own binary (in the .app on macOS, the install
 /// folder on Windows, `bin/` on Linux).
-#[cfg(target_os = "macos")]
-fn bundled_cli() -> Option<PathBuf> {
+pub(crate) fn bundled_cli() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let p = exe.parent()?.join(if cfg!(windows) { "quiet.exe" } else { "quiet" });
     p.is_file().then_some(p)

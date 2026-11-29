@@ -24,6 +24,8 @@ pub enum EditorEvent {
     Save,
     /// Toolbar 更多 → 文档库内搜索: the search dialog with this query.
     Search(String),
+    /// Send only the current text selection to a fresh local Agent conversation.
+    AskAgent,
     /// 展开目录 / 收起目录, remembered per document.
     Catalogue(bool),
     /// A 子页面列表 item or an @文档 link was clicked.

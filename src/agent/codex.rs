@@ -1,17 +1,16 @@
 //! Codex App Server over stdio. Only this module owns the child process.
 
-use super::backend::{Client, Control, Event, Model, OwnedChild, find_executable};
+use super::backend::{Client, Control, Event, Model, OwnedChild, Wake, find_executable};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
 
 pub fn executable() -> Option<PathBuf> { find_executable("codex", &[]) }
 
-pub fn start(bin: &Path, cwd: &Path) -> std::io::Result<Client> {
+pub fn start(bin: &Path, cwd: &Path, wake: Wake) -> std::io::Result<Client> {
     let mut command = Command::new(bin);
     command.args(["app-server", "--listen", "stdio://"]).current_dir(cwd)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -22,41 +21,38 @@ pub fn start(bin: &Path, cwd: &Path) -> std::io::Result<Client> {
     let mut stdin = child.0.stdin.take().expect("piped stdin");
     let (tx, controls) = mpsc::channel();
     let (events, rx) = mpsc::channel();
-    let (lines_tx, lines) = mpsc::sync_channel(256);
+    // The reader feeds stdout lines into the control channel, so the worker blocks on one receiver and sleeps while idle.
+    let lines_tx = tx.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
-            if lines_tx.send(line).is_err() { break }
+            if lines_tx.send(Control::Line(line)).is_err() { return }
         }
+        let _ = lines_tx.send(Control::Eof);
     });
     let cwd = cwd.to_path_buf();
     let worker = std::thread::spawn(move || {
+        let _child = child;
         let mut protocol = Protocol::new(cwd);
         let mut out = vec![];
         protocol.initialize(&mut out);
         loop {
-            match controls.recv_timeout(Duration::from_millis(15)) {
-                Ok(Control::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Ok(c) => protocol.control(c, &mut out),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            for _ in 0..256 {
-                match lines.try_recv() {
-                    Ok(Ok(line)) => match serde_json::from_str(&line) {
-                        Ok(v) => protocol.receive(v, &mut out, &events),
-                        Err(_) => { let _ = events.send(Event::Error("Invalid Codex protocol message".into())); return; }
-                    },
-                    Ok(Err(e)) => { let _ = events.send(Event::Error(e.to_string())); return; }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => { let _ = events.send(Event::Exited); return; }
-                }
-            }
             for v in out.drain(..) {
-                if writeln!(stdin, "{v}").and_then(|_| stdin.flush()).is_err() {
-                    let _ = events.send(Event::Exited);
-                    return;
+                if writeln!(stdin, "{v}").and_then(|_| stdin.flush()).is_err() { let _ = events.send(Event::Exited); let _ = wake.try_send(()); return }
+            }
+            let Ok(first) = controls.recv() else { return };
+            for c in std::iter::once(first).chain(controls.try_iter().take(255)) {
+                match c {
+                    Control::Shutdown => return,
+                    Control::Eof => { let _ = events.send(Event::Exited); let _ = wake.try_send(()); return }
+                    Control::Line(Err(e)) => { let _ = events.send(Event::Error(e.to_string())); let _ = events.send(Event::Exited); let _ = wake.try_send(()); return }
+                    Control::Line(Ok(line)) => match serde_json::from_str(&line) {
+                        Ok(v) => protocol.receive(v, &mut out, &events),
+                        Err(_) => { let _ = events.send(Event::Error("Invalid Codex protocol message".into())); let _ = events.send(Event::Exited); let _ = wake.try_send(()); return }
+                    },
+                    c => protocol.control(c, &mut out),
                 }
             }
-            if child.0.try_wait().ok().flatten().is_some() { let _ = events.send(Event::Exited); break }
+            let _ = wake.try_send(());
         }
     });
     Ok(Client::new(tx, rx, worker))
@@ -133,7 +129,7 @@ impl Protocol {
             Control::Decide(id, accept) => {
                 out.push(json!({"id":id,"result":{"decision":if accept { "accept" } else { "decline" }}}));
             }
-            Control::Shutdown => {}
+            Control::Shutdown | Control::Line(_) | Control::Eof => {}
         }
     }
 
@@ -247,6 +243,7 @@ impl Protocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn handshake_stream_and_continue_in_selected_directory() {
@@ -387,7 +384,7 @@ mod tests {
         let bin = executable().expect("Codex installed");
         let cwd = std::env::temp_dir().join(format!("quiet-agent-live-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&cwd).unwrap();
-        let client = start(&bin, &cwd).unwrap();
+        let client = start(&bin, &cwd, async_channel::bounded(1).0).unwrap();
         client.tx.send(Control::ListModels).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(45);
         loop {
@@ -402,8 +399,8 @@ mod tests {
                 _ => {}
             }
         }
-        let context = crate::agent::DocumentContext { title: "Synthetic reference".into(), markdown: "# Synthetic reference\n\nQUIET_AGENT_OK".into() };
-        let first = crate::agent::compose_prompt("Read the referenced document and reply with its exact token only. Do not use any tools.", &[context]);
+        let context = crate::agent::DocumentContext { id: "synthetic".into(), title: "Synthetic reference".into(), markdown: "# Synthetic reference\n\nQUIET_AGENT_OK".into() };
+        let first = crate::agent::compose_prompt("Read the referenced document and reply with its exact token only. Do not use any tools.", &[context], &Default::default(), None).unwrap().prompt;
         for prompt in [first, "What exact token did you just reply? Reply with it only. Do not use any tools.".into()] {
             client.tx.send(Control::Send(prompt, None)).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(90);

@@ -552,6 +552,14 @@ pub fn start(window: &mut Window, cx: &mut App) {
                 cx.update(|cx| crate::agent::check_references(rest.trim(), cx));
                 continue;
             }
+            if cmd == "check-agent-writeback" {
+                cx.update(|cx| crate::agent::check_writeback(rest.trim(), cx));
+                continue;
+            }
+            if cmd == "check-agent-library" {
+                cx.update(|cx| crate::agent::check_library_tools(rest.trim(), cx));
+                continue;
+            }
             #[cfg(target_os = "macos")]
             let handled = mouse_step(ns_view, cmd, &nums(rest));
             #[cfg(not(target_os = "macos"))]

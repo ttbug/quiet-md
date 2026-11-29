@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::mpsc::{Receiver, Sender};
 
-pub enum Control { Send(String, Option<String>), ListModels, Stop, Decide(Value, bool), Shutdown }
+/// `Line` and `Eof` are the worker's own input: its stdout reader shares the control channel, so the worker blocks on one receiver.
+pub enum Control { Send(String, Option<String>), ListModels, Stop, Decide(Value, bool), Shutdown, Line(std::io::Result<String>), Eof }
+
+/// A worker pings it after queuing events, so the panel polls on demand instead of on a timer.
+pub type Wake = async_channel::Sender<()>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model { pub id: String, pub name: String }
@@ -83,8 +87,8 @@ impl Backend {
         match self { Self::Codex => super::codex::executable(), Self::Claude => super::claude::executable() }
     }
 
-    pub fn start(self, bin: &Path, cwd: &Path) -> std::io::Result<Client> {
-        match self { Self::Codex => super::codex::start(bin, cwd), Self::Claude => super::claude::start(bin, cwd) }
+    pub fn start(self, bin: &Path, cwd: &Path, wake: Wake) -> std::io::Result<Client> {
+        match self { Self::Codex => super::codex::start(bin, cwd, wake), Self::Claude => super::claude::start(bin, cwd, wake) }
     }
 
     pub fn not_found_error(self) -> &'static str {

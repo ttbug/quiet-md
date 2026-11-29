@@ -28,10 +28,34 @@ other = work / "other-project"
 other.mkdir()
 bin_dir = work / "bin"
 bin_dir.mkdir()
+(bin_dir / "quiet_fixture.py").write_text(r'''
+import json, os, subprocess
+from pathlib import Path
+
+def lookup(context, record):
+    cli = context["cli"]
+    assert Path(cli).is_file(), context
+    env = dict(os.environ, QUIET_NO_TELEMETRY="1")
+    guide = subprocess.run([cli, *context["guide_args"]], capture_output=True, text=True, check=True, timeout=10, env=env).stdout
+    assert "quiet find" in guide and "--library" in guide
+    roots = []
+    for library in context["libraries"]:
+        root = Path(library["path"]).resolve()
+        assert root.is_relative_to(Path(os.environ["AGENT_FIXTURE_LOG"]).parent.resolve()), root
+        assert root != Path.cwd().resolve(), root
+        result = subprocess.run([cli, "find", "QUIET_PANEL_LIBRARY_TOKEN", "--library", str(root), "--json"],
+            capture_output=True, text=True, check=True, timeout=10, env=env)
+        assert json.loads(result.stdout)["total"] == 1, result.stdout
+        roots.append(str(root))
+    assert roots
+    record({"quiet_lookup":{"cli":cli,"roots":roots,"cwd":str(Path.cwd()),"guide_loaded":True}})
+    return "LIBRARY_LOOKUP_OK"
+''')
 fake = bin_dir / "codex"
 fake.write_text(f"#!{sys.executable}\n" + r'''
 import json, os, sys, time
 from pathlib import Path
+from quiet_fixture import lookup
 log = Path(os.environ["AGENT_FIXTURE_LOG"])
 def record(v):
     with log.open("a") as f: f.write(json.dumps(v) + "\n")
@@ -43,6 +67,7 @@ def finish(text, delta=None):
     emit({"method":"turn/completed","params":{"turn":{"id":str(turn),"status":"completed"}}})
 record({"started":os.getcwd(),"pid":os.getpid()})
 turn = 0
+quiet_library = None
 for line in sys.stdin:
     v = json.loads(line)
     record(v)
@@ -67,10 +92,13 @@ for line in sys.stdin:
         try:
             context = json.loads(prompt)
             if isinstance(context, dict) and "referenced_documents" in context:
+                quiet_library = context.get("quiet_library", quiet_library)
                 prompt = context["user_message"]
         except json.JSONDecodeError:
             pass
-        if prompt == "**markdown-demo**":
+        if prompt == "library-search":
+            finish(lookup(quiet_library, record))
+        elif prompt == "**markdown-demo**":
             finish("## Rendered heading\n\n**Bold** *italic* ~~strike~~ `inline` [Docs](https://example.com)\n\n- first\n  - nested\n\n> Quoted reply\n\n---")
         elif prompt == "markdown-code":
             partial = "```rust\nlet message = \"A deliberately long code line for horizontal scrolling in a narrow chat panel\";\n"
@@ -81,6 +109,8 @@ for line in sys.stdin:
         elif prompt == "approval":
             emit({"id":"approve","method":"item/commandExecution/requestApproval","params":{
                 "command":"echo fixture", "reason":"Fixture approval", "cwd":os.getcwd()}})
+        elif prompt == "reference-error":
+            emit({"method":"turn/completed","params":{"turn":{"id":str(turn),"status":"failed","error":{"message":"Fixture turn failed"}}}})
         elif prompt != "slow": finish("Fixture response " + str(turn))
     elif v.get("id") == "approve":
         assert v["result"]["decision"] in ("accept", "decline")
@@ -94,6 +124,7 @@ fake_claude = bin_dir / "claude"
 fake_claude.write_text(f"#!{sys.executable}\n" + r'''
 import json, os, sys
 from pathlib import Path
+from quiet_fixture import lookup
 log = Path(os.environ["CLAUDE_FIXTURE_LOG"])
 def record(v):
     with log.open("a") as f: f.write(json.dumps(v) + "\n")
@@ -111,6 +142,7 @@ def finish(turn, text):
     emit({"type":"result","subtype":"success","is_error":False,"result":text})
 record({"started":os.getcwd(),"pid":os.getpid()})
 turn = 0
+quiet_library = None
 for line in sys.stdin:
     v = json.loads(line)
     record(v)
@@ -139,10 +171,13 @@ for line in sys.stdin:
         try:
             context = json.loads(prompt)
             if isinstance(context, dict) and "referenced_documents" in context:
+                quiet_library = context.get("quiet_library", quiet_library)
                 prompt = context["user_message"]
         except json.JSONDecodeError:
             pass
-        if prompt == "claude-approval":
+        if prompt == "library-search":
+            finish(turn, lookup(quiet_library, record))
+        elif prompt == "claude-approval":
             emit({"type":"control_request","request_id":"claude_perm","request":{
                 "subtype":"can_use_tool","tool_name":"Write","display_name":"Write","description":"note.md",
                 "input":{"file_path":str(Path.cwd() / "note.md"),"content":"hello"}}})
@@ -224,14 +259,14 @@ type approval
 key enter
 wait 400
 shot approval
-click 900 524
+click 900 484
 wait 400
 shot approved
 click 900 649
 type approval
 key enter
 wait 300
-click 811 524
+click 811 484
 wait 300
 shot declined
 click 900 649
@@ -419,11 +454,24 @@ click 900 649
 type peer-reference
 key enter
 wait 300
+click 900 649
+type reference-error
+key enter
+wait 300
+click 900 649
+type retry-reference
+key enter
+wait 300
 check-agent-references close-peer
 wait 100
-click 1152 600
+check-agent-references disconnect
+click 900 649
+type reconnected-reference
+key enter
+wait 300
+click 1152 560
 wait 100
-click 1152 600
+click 1152 560
 wait 100
 check-agent-references check-empty
 click 900 649
@@ -458,6 +506,7 @@ records = [json.loads(line) for line in (work / "protocol.jsonl").read_text().sp
 assert [r["started"] for r in records if "started" in r][-1] == str(other)
 assert any(r.get("method") == "turn/start" and "after-model-error" in r["params"]["input"][0]["text"] for r in records)
 contexts = {}
+bootstraps = {}
 plain = []
 for record in records:
     if record.get("method") != "turn/start":
@@ -469,15 +518,23 @@ for record in records:
         plain.append(text)
         continue
     contexts[context["user_message"]] = context["referenced_documents"]
+    bootstraps[context["user_message"]] = "quiet_library" in context
 assert len(contexts["live-reference"]) == 1
 assert contexts["live-reference"][0]["title"] == "Reference A"
 assert "UPDATEDA" in contexts["live-reference"][0]["markdown"]
-assert contexts["pinned-reference"] == contexts["live-reference"]
+assert contexts["pinned-reference"][0]["id"] == contexts["live-reference"][0]["id"]
+assert "markdown" not in contexts["pinned-reference"][0]
+assert not bootstraps["pinned-reference"]
 assert [doc["title"] for doc in contexts["two-references"]] == ["Reference A", "Reference B"]
+assert "markdown" not in contexts["two-references"][0]
 assert "UNSAVEDB" in contexts["two-references"][1]["markdown"]
 assert "REOPENEDA" in contexts["reopened-reference"][0]["markdown"]
 assert "PEERA" in contexts["peer-reference"][0]["markdown"]
-assert "without-reference" in plain
+assert all("markdown" not in doc for doc in contexts["reference-error"])
+assert all("markdown" in doc for doc in contexts["retry-reference"])
+assert all("markdown" in doc for doc in contexts["reconnected-reference"])
+assert bootstraps["retry-reference"] and bootstraps["reconnected-reference"]
+assert contexts["without-reference"] == []
 assert any("A deliberately long code line" in text for text in [*plain, *contexts]), "Code copy/paste lost the original code"
 assert "missing-reference" not in plain and "missing-reference" not in contexts
 for path in library.rglob("*.xml"):
@@ -510,7 +567,7 @@ type claude-hello
 key enter
 wait 1000
 shot claude-reply
-click 1152 600
+click 1152 560
 wait 100
 click 1038 683
 wait 300
@@ -534,13 +591,13 @@ type claude-approval
 key enter
 wait 500
 shot claude-approval
-click 890 554
+click 890 514
 wait 400
 click 900 649
 type claude-approval
 key enter
 wait 400
-click 808 554
+click 808 514
 wait 400
 click 900 649
 type claude-slow
@@ -584,9 +641,101 @@ assert [d["title"] for d in claude_user_msgs[0][1]] == ["Reference A"], claude_u
 assert any(r.get("type") == "control_response" and r["response"].get("request_id") == "claude_perm" and r["response"]["response"]["behavior"] == "allow" for r in claude_records)
 assert any(r.get("type") == "control_response" and r["response"].get("request_id") == "claude_perm" and r["response"]["response"]["behavior"] == "deny" for r in claude_records)
 assert any(r.get("type") == "control_request" and r["request"].get("subtype") == "interrupt" for r in claude_records)
+writeback_lib = work / "library-writeback"
+shutil.copytree(library, writeback_lib)
+run("writeback", """
+check-agent-writeback setup
+key enter
+wait 500
+check-agent-writeback select
+wait 100
+shot selection-menu
+row Ask AI
+wait 100
+check-agent-writeback selection
+check-agent-writeback polish
+key enter
+wait 500
+shot selection-reply
+check-agent-writeback move
+click 1000 352
+wait 100
+check-agent-writeback replace
+key cmd-z
+wait 100
+check-agent-writeback undo
+key cmd-shift-z
+wait 100
+check-agent-writeback redo
+check-agent-writeback summarize
+check-agent-writeback continue
+check-agent-writeback guards
+check-agent-writeback insert
+check-agent-writeback ask-again
+wait 100
+check-agent-writeback selection
+shot final
+""", lib=writeback_lib)
+limits_lib = work / "library-reference-limits"
+shutil.copytree(library, limits_lib)
+run("reference-limits", """
+check-agent-references setup
+check-agent-references oversize
+key enter
+wait 100
+check-agent-references check-oversize
+shot document-limit
+check-agent-references total-limit
+key enter
+wait 100
+check-agent-references check-total-limit
+shot final
+""", lib=limits_lib)
+library_tools_lib = work / "library-for-tools"
+shutil.copytree(library, library_tools_lib)
+run("library-tools", """
+check-agent-library setup
+key enter
+wait 800
+click 900 649
+type library-search
+key enter
+wait 800
+check-agent-library add-library
+click 900 649
+type library-search
+key enter
+wait 800
+click 845 172
+wait 100
+click 850 242
+wait 100
+click 900 649
+type library-search
+key enter
+wait 800
+check-agent-library check
+shot final
+""", lib=library_tools_lib)
 codex_all = [json.loads(line) for line in (work / "protocol.jsonl").read_text().splitlines()]
+claude_records = [json.loads(line) for line in (work / "claude-protocol.jsonl").read_text().splitlines()]
+lookups = [r["quiet_lookup"] for r in [*codex_all, *claude_records] if "quiet_lookup" in r]
+assert [len(r["roots"]) for r in lookups] == [1, 1, 2, 2], lookups
+assert all(r["guide_loaded"] and r["cwd"] == str(work / "library-tools") for r in lookups), lookups
+tool_turns = [r["params"]["input"][0]["text"] for r in codex_all if r.get("method") == "turn/start" and unwrap_prompt(r["params"]["input"][0]["text"])[0] == "library-search"]
+assert len(tool_turns) == 3 and "quiet_library" in json.loads(tool_turns[0]), tool_turns
+assert tool_turns[1] == "library-search", tool_turns
+assert len(json.loads(tool_turns[2])["quiet_library"]["libraries"]) == 2
+writeback_requests = [unwrap_prompt(r["params"]["input"][0]["text"]) for r in codex_all if r.get("method") == "turn/start"]
+whole = next(d for text, d in writeback_requests if text == "writeback-whole")
+assert "PRIVATE_FULL_DOCUMENT" in whole[0]["markdown"].replace("\\_", "_"), whole
+selection_requests = [d for text, d in writeback_requests if text.startswith("Polish the provided text")]
+assert len(selection_requests) == 1 and len(selection_requests[0]) == 1, selection_requests
+assert selection_requests[0][0]["markdown"] == "待润色文本", selection_requests
 codex_switch_threads = [r for r in codex_all if r.get("method") == "turn/start" and unwrap_prompt(r["params"]["input"][0]["text"])[0] in ("codex-before-switch", "codex-after-switch")]
 assert len(codex_switch_threads) == 2 and codex_switch_threads[0]["params"]["threadId"] == codex_switch_threads[1]["params"]["threadId"], codex_switch_threads
+assert "markdown" in unwrap_prompt(codex_switch_threads[0]["params"]["input"][0]["text"])[1][0]
+assert unwrap_prompt(codex_switch_threads[1]["params"]["input"][0]["text"])[1] == []
 claude_settings = json.loads((claude_switch_lib / ".quiet/settings.json").read_text())
 assert claude_settings["agent_backend"] == "claude", claude_settings
 for record in [*codex_all, *claude_records]:
@@ -597,4 +746,4 @@ for record in [*codex_all, *claude_records]:
     except ProcessLookupError:
         continue
     raise AssertionError(f"Agent process survived application exit: {record['pid']}")
-print(f"Agent panel: conversation, fold, approval, stop, new session, directory change, Claude Code and backend switching passed. Artifacts: {work}")
+print(f"Agent panel: conversation, fold, approval, stop, new session, directory change, Claude Code, backend switching, document writeback, reference limits and library tools passed. Artifacts: {work}")

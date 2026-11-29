@@ -30,6 +30,7 @@ default-members = [".", "crates/core", "crates/cli"]
 fdl_core = { path = "crates/core" }
 anyhow = "1.0.104"
 async-lock = "3.4"
+async-channel = "2.5"
 dirs = "7.0.0"
 gpui = { path = "vendor/zed/crates/gpui" }
 quick-xml = "0.37"

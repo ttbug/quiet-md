@@ -146,6 +146,11 @@ impl Editor {
                     .push(fire_row(cx, "ctx-paste-plain", "baseline", crate::settings::text("粘贴为纯文本"), k::PastePlain))
                     .rule()
                     .push(fire_row(cx, "ctx-md", "export", crate::settings::text("复制为 Markdown"), k::CopyMarkdown))
+                    .when(!self.core.in_block_mode() && self.core.cell_sel.is_none()
+                        && self.core.sel.anchor.block != super::core::TITLE && self.core.sel.head.block != super::core::TITLE,
+                        |p| p.push(MenuItem::new("ctx-ask-ai").icon("sparkles").label(crate::settings::tr("问 AI", "Ask AI"))
+                            .on_mouse_move(hover(None, cx))
+                            .on_mouse_down(MouseButton::Left, act(cx, |_, _, cx| cx.emit(super::view::EditorEvent::AskAgent)))))
                     .push(fire_row(cx, "ctx-all", "batch", crate::settings::text("全选"), k::SelectAll))
                     .rule()
                     .push(fire_row(cx, "ctx-link", "link", crate::settings::text("插入链接"), k::Link))

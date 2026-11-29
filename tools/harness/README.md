@@ -22,6 +22,12 @@ FDL_BIN=/other/quiet_md python3 tools/harness/run.py my.txt
 
 版本历史适配回放分别在当前及另一窗口构造历史预览缓冲区，确认 AI 引用读取 `Preview::core` 保留的当前正文和标题；测试配置从 Cargo.toml 读取版本，避免合并新版本后的更新提示干扰界面操作。
 
+`check-agent-writeback <阶段>` 同时覆盖选区菜单「问 AI」、清除旧会话与全文引用、快捷指令填入后手动发送、实际协议仅带选区、移动光标后替换原选区、一次撤销／重做、Markdown 插入，以及原文变化、关闭重开、切换文档、只读和历史视图的回写保护。
+
+引用回放核对实际协议中的正文去重、修改后补发、移除时的空清单、错误重试和断线重连补发，以及 Codex／Claude 独立缓存；`reference-limits` 场景验证单篇与总量超限时保留输入、不启动后端。单测另外覆盖 Unicode 字符边界、改名、同名不同 ID、移除后重加和会话重置。
+
+`library-tools` 场景通过 `check-agent-library` 在临时库创建未引用的测试笔记，让模拟 Codex 和 Claude 根据实际收到的 `quiet_library` 信息调用真实 `quiet guide`／`quiet find --library`，验证工作目录与库无关、无需 PATH 中存在 `quiet`、带空格的绝对路径、增加第二个库后的上下文更新，以及每后端首次注入后不重复发送。运行前同时构建 app 和 CLI：`cargo build --release --workspace --features devtools`（本机需要时另加 `gpui_platform/runtime_shaders`）。不使用真实模型或真实笔记库。
+
 ```sh
 python3 tools/harness/compare.py tools/harness/examples/menus.txt <old-binary> target/release/quiet_md
 ```

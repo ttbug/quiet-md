@@ -2,9 +2,17 @@
 
 ## 当前阶段
 
-Agent 面板已支持 Codex 与 Claude Code 双后端（含独立会话保留、模型选择、流式回复、文档引用与工具审批），尚未提交。
+Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 CLI 上下文，功能与提交前验证完成。
 
 ## 已完成
+
+- 2026-11-29 Agent 流式处理与空闲唤醒优化：每个后端一次 `poll` 最多应用 256 个事件，Delta 仅更新文本并标记变更，批次结束后每条变更消息解析一次 Markdown；仍使用全文解析，不视为增量解析器。UI 通过容量为 1 的异步通知通道按需唤醒，两个后端将 stdout 行与控制命令合并到同一阻塞接收通道，移除空闲时的 50 ms／15 ms 定时轮询；仅事件批次达到上限时延迟 16 ms 继续处理。显式声明已有依赖树中的 `async-channel`，并补齐在线测试所需的 `Duration` 导入。
+
+- 2026-11-29 面板接入笔记库 CLI 上下文：新增 `src/agent/tools.rs`，通过共用的 `agent_connect::bundled_cli` 定位应用旁的 CLI，向每个后端首次发送的提示词注入绝对 CLI 路径、可用库名称／路径、当前文档所属库和按需执行 `quiet guide` 的简短指引。检索通过显式 `--library` 指定库，工作目录保持独立，不依赖全局 PATH／skill，不自动安装或附加整库正文；CLI 或库元数据变化时更新，重连、新会话、错误与中断后补发，未变化时不重复注入。CLI 缺失／无可用库时上下文明示不可用，普通聊天仍可使用；未保存正文以文档引用为准，指引要求通过回复操作处理当前未保存内容。同步 README、架构和回放说明，无新增依赖。
+
+- 2026-11-29 引用正文去重与大小限制：新增 `src/agent/context.rs`，复用已有 `sha2`，以文档 ID 和标题／Markdown 的 SHA-256 判断正文是否变化；每个后端会话独立缓存 hash，首次或变化时发送正文，其他轮次只发送当前引用 ID／标题清单，移除时显式更新清单。缓存仅在控制通道接受发送后更新；错误和中断使 hash 失效以便重试补发，退出、重连、新会话与目录切换清空缓存。单篇引用标题与 Markdown 上限 2 万字符、全部活动引用合计上限 4 万字符，选区与未变化引用同样计入；超限保留输入并阻止发送，不截断正文、不启动后端。缓存不保留正文，未增加依赖。同步中英文 README、架构和界面回放说明。
+
+- 2026-11-29 AI 写作闭环：正文选区右键「问 AI」开启当前后端的新会话并清除全文引用，仅发送捕获的选中文字；面板新增「润色／总结／续写」快捷指令，填入提示词后由用户发送；回复提供「插入到文档／替换选区」，绑定发送时的文档 ID、弱编辑器实体、版本和选区，移动光标不会改变目标，原文变化、切换／重开文档、只读和历史视图时拒绝回写。复用 Core 粘贴与 `Editor::changed()`，保留 Markdown 格式、正常保存／同步和一次撤销；暂不支持标题、整块和单元格区域选择。新增 `src/agent/document.rs` 与临时库回放断言，同步中英文 README、架构和回放说明。补齐已有轮询优化改动遗漏的两处测试 `Duration` 导入。
 
 - 2026-11-29 22:03 重绘 AI 助手图标：新增符合 `docs/ICONS.md` Nucleo UI Outline 18 规格的自绘双星芒矢量图标 `assets/icons/sparkles.svg`（18×18 网格、1.5 px 描边、MIT），并登记至 `THIRD_PARTY.md` 与 `docs/ICONS.md`（自绘共 21 枚）；`src/agent.rs` 将右下角 44 px 悬浮触发按钮、面板头部 28 px 标识及 AI 回复 28 px 头像统一替换为 `color::primary()` 实心圆底配 `color::primary_foreground()` 双星芒图标（悬浮按钮另加 `color::primary_hover()` 悬停态），不再借用应用图标。
 
@@ -47,6 +55,14 @@ Agent 面板已支持 Codex 与 Claude Code 双后端（含独立会话保留、
 - 指南重拍脚本的桌面捕获返回 `CGWindowListCreateImage returned null`，且系统返回的壁纸路径已失效；需要可用的系统屏幕捕获环境。面板本身已使用应用内部截图回放验证。
 
 ## 最近验证
+
+- 2026-11-29 23:32 提交前完整检查：`scripts/check.sh` 全部通过。本机通过临时 Cargo 包装器仅为 workspace 命令补上已验证的 `gpui_platform/runtime_shaders`，独立 core 与 vendor-sync 按原配置运行，未修改检查脚本或 CI。Release workspace 测试 1416 项通过、0 项失败、11 项忽略；vendor-sync 9 项通过、1 项忽略；中英文指南往返各 1 项通过，指南资源字节一致性通过，普通与 `devtools` 两种 workspace 全 targets Release Clippy 均零警告。测试使用临时 `QUIET_MD_HOME`，未修改真实笔记。`git diff --check` 通过。
+
+- 2026-11-29 23:24 笔记库工具上下文验证：Release `agent::` 单测 25 项通过、0 项失败、2 项在线测试按原约定忽略，覆盖 CLI 缺失、带空格／中文路径、字面 JSON 问题保留与会话隔离／失效。Release workspace app／CLI 构建通过；普通和 `devtools` 两种 workspace 全 targets Release Clippy 均零警告（`gpui_platform/runtime_shaders`、`MACOSX_DEPLOYMENT_TARGET=13.0`）。`python3 tools/harness/agent_panel.py` 完整回放通过；新增 `library-tools` 场景由模拟 Codex／Claude 根据实际提示词调用真实 `quiet guide` 和 `quiet find --library`，跨独立工作目录查到未引用笔记，验证第二个库加入后的元数据更新、重复请求省略 bootstrap 和后端独立初始化。所有笔记库、工作目录和模拟后端均为临时数据，CLI 禁用遥测，未调用真实模型；`git diff --check` 通过。
+
+- 2026-11-29 23:08 引用去重与限制验证：Release `agent::` 单测 23 项通过、0 项失败、2 项在线测试按原约定忽略；新增回归覆盖 hash 变化、同名不同 ID、改名、移除／重加、空清单、缓存隔离／重置／错误失效及中文／emoji 字符边界。普通和 `devtools` 两种 Release workspace 全 targets Clippy 均零警告（`gpui_platform/runtime_shaders`、`MACOSX_DEPLOYMENT_TARGET=13.0`）。`python3 tools/harness/agent_panel.py` 完整回放通过，核对实际模拟协议的未变正文省略、修改后补发、错误重试、断线重连、Codex／Claude 独立缓存及移除后的空清单；新增单篇／总量超限界面场景确认保留输入、未启动后端，截图核对错误提示与布局。测试均使用临时笔记库和模拟后端，未调用真实模型。`git diff --check` 通过。
+
+- 2026-11-29 22:54 AI 写作与回写验证：Release workspace 测试（`MACOSX_DEPLOYMENT_TARGET=13.0`、`gpui_platform/runtime_shaders`，临时 `QUIET_MD_HOME`，沙箱外）1409 项通过、0 项失败、11 项忽略；普通与 `devtools` 两种配置 Release Clippy（`--workspace --all-targets -- -D warnings`）零警告。`python3 tools/harness/agent_panel.py` 完整回放通过，覆盖已有双后端功能及真实选区菜单／回复替换按钮、移动光标后替换原选区、一次撤销／重做、Markdown 插入、只读／历史／原文修改／切换与重开保护；核对模拟协议确认旧全文会话被清除，选区请求只带所选文字。另以独立临时库单独复验新增回写场景，核对浅色／深色与选区菜单截图。`git diff --check` 通过。首轮全量测试的两项沙箱权限失败已在沙箱外重跑通过。
 
 - 2026-11-29 22:03 AI 双星芒图标与悬浮按钮验证：普通与 `devtools` 两种配置 Release Clippy（`MACOSX_DEPLOYMENT_TARGET=13.0`、`--workspace --all-targets --features gpui_platform/runtime_shaders`、`-- -D warnings`）零警告；`fdl_core` 单测 1 项通过及 `quiet_md` agent 单测 18 项通过（2 项在线测试按原约定忽略）；沙箱外运行 `python3 tools/harness/agent_panel.py` 全套界面回归通过（含 `focus-mode` 按钮显隐断言），并调取浅色与深色模式渲染截图放大核对 44 px 悬浮按钮与 28 px 头部／消息头像的居中、描边锐度与对比度。`git diff --check` 无空白错误。
 

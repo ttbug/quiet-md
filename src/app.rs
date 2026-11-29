@@ -1091,6 +1091,11 @@ impl Workspace {
                 this.search.update(cx, |s, cx| s.set_text(q, cx));
                 this.search_sel = this.default_search_sel(cx);
             }
+            EditorEvent::AskAgent => {
+                if this.focus_mode.on() { this.leave_focus(window, cx); }
+                this.agent.clone().update(cx, |p, cx| p.ask_selection(this, window, cx));
+                cx.notify();
+            }
             EditorEvent::OpenRelative(url) => this.open_relative(url, window, cx),
             EditorEvent::OpenFile(path) => this.open_in_own_window(path, window, cx),
             EditorEvent::OpenDoc(id) => this.open(id, window, cx),
