@@ -1,4 +1,4 @@
-//! 设置 › 连接 Agent: how to let an AI agent (Claude Code, Codex, …)
+//! 设置 › Agent: how to let an AI agent (Claude Code, Codex, …)
 //! read and write the library: the skill and the `quiet` CLI it drives, a
 //! pair. First the line that installs the skill (`npx skills add`, pasted to
 //! the agent), then a sentence that has the agent set up both by following
@@ -18,7 +18,7 @@ const GUIDE: &str = "https://github.com/s1dashu/quiet-md/blob/main/docs/AGENT_IN
 
 /// The sentence to paste to the agent.
 fn prompt() -> String {
-    crate::localized_format!("按照 {} 安装 Quiet.md 的 skill 和 CLI。", "Install the Quiet.md skill and CLI by following {}", GUIDE)
+    crate::localized_format!("按照 {} 安装 Quiet 的 skill 和 CLI。", "Install the Quiet skill and CLI by following {}", GUIDE)
 }
 
 /// The skill's install line (Vercel's `skills` CLI, the agents' common installer).
@@ -84,9 +84,9 @@ fn part(title: &'static str, badge: Option<&'static str>, line: &'static str, bo
 
 fn small(s: &'static str) -> Div { div().text_size(px(geo().text_xs)).line_height(px(geo().text_xs * 1.5)).text_color(color::muted_foreground()).child(s) }
 
-/// 设置 › 连接 Agent: the skill's install line, a prompt for the agent, the CLI.
+/// 设置 › Agent: the skill's install line, a prompt for the agent, the CLI.
 pub(crate) fn page(cx: &mut Context<Workspace>) -> AnyElement {
-    let skill = part(tr("安装 Skill", "Install the skill"), Some(tr("推荐", "Recommended")), tr("把这行粘贴给你的 Agent，它会自己装好，之后就知道怎么用 Quiet.md。", "Paste this line to your agent. It installs itself and learns how to use Quiet.md."), vec![
+    let skill = part(tr("安装 Skill", "Install the skill"), Some(tr("推荐", "Recommended")), tr("把这行粘贴给你的 Agent，它会自己装好，之后就知道怎么用 Quiet。", "Paste this line to your agent. It installs itself and learns how to use Quiet."), vec![
         code("copy-skill", SKILL_ADD.into(), cx).into_any_element(),
     ]);
     let ask = part(tr("让 Agent 帮你安装", "Let your agent set it up"), None, tr("或者把这句话发给你的 Agent。", "Or copy this to your agent."), vec![
@@ -108,7 +108,7 @@ pub(crate) fn page(cx: &mut Context<Workspace>) -> AnyElement {
     #[cfg(target_os = "windows")]
     let platform = Some(small(tr("安装程序已把 quiet 加入 PATH，新开的终端里就能用。", "The installer puts quiet on your PATH; open a new terminal to use it.")).into_any_element());
     #[cfg(target_os = "linux")]
-    let platform = Some(small(tr("quiet 在安装包的 bin 文件夹里，和 Quiet.md 放在一起。", "quiet is in the package's bin folder, beside Quiet.md.")).into_any_element());
+    let platform = Some(small(tr("quiet 在安装包的 bin 文件夹里，和 Quiet 放在一起。", "quiet is in the package's bin folder, beside Quiet.")).into_any_element());
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let platform: Option<AnyElement> = None;
     let cli_body = platform.into_iter().chain([code("copy-cli", tr("quiet ls\nquiet read 文件夹/文档\nquiet help", "quiet ls\nquiet read Folder/Note\nquiet help").into(), cx).into_any_element()]).collect();
