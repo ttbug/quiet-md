@@ -6,6 +6,8 @@ Agent 面板已支持 Codex 与 Claude Code 双后端（含独立会话保留、
 
 ## 已完成
 
+- 2026-11-29 22:03 重绘 AI 助手图标：新增符合 `docs/ICONS.md` Nucleo UI Outline 18 规格的自绘双星芒矢量图标 `assets/icons/sparkles.svg`（18×18 网格、1.5 px 描边、MIT），并登记至 `THIRD_PARTY.md` 与 `docs/ICONS.md`（自绘共 21 枚）；`src/agent.rs` 将右下角 44 px 悬浮触发按钮、面板头部 28 px 标识及 AI 回复 28 px 头像统一替换为 `color::primary()` 实心圆底配 `color::primary_foreground()` 双星芒图标（悬浮按钮另加 `color::primary_hover()` 悬停态），不再借用应用图标。
+
 - 2026-11-29 15:54 Agent 面板接入 Claude Code CLI 并支持双后端切换：`src/agent/backend.rs` 抽取共享 `Control`/`Event`/`Client`/`Backend` 分发；`src/agent/claude.rs` 接入 `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio --permission-mode default`，实现握手与模型目录读取（过滤 `default` 与重复项）、`set_model` 切换与恢复默认、忽略 `thinking_delta` 的流式文本输出、`can_use_tool` 审批（允许时回传 `updatedInput`）及 `interrupt` 中断抑制报错；`src/agent.rs` 头部改为 `Codex` / `Claude Code` 切换下拉并各自保留独立会话上下文（`+` 仅重置当前后端，切换目录重置全部会话）；`crates/core/src/store.rs` 的 `Settings` 新增 `agent_backend` 持久化字段。同步更新 `docs/ARCHITECTURE.md`、`README.md`、`CONTRIBUTING.md` 及 `tools/harness/agent_panel.py`。
 
 - 2026-11-28 22:06 Agent 面板改为右下角浮动卡片：宽 420（窄窗自动收窄至下限 240）、高最多 580（矮窗随可用高度裁剪），覆盖在正文上；头部为头像、标题、「已连接」标签、新会话（`+`）和收起（`−`）；用户消息为右侧灰色气泡，AI 回复带头像；输入框为圆角 `Textarea`，下方同一行为工作目录、模型选择和 28 px 圆角发送／停止图标按钮（空输入禁用）；右下角 44 px 头像按钮负责展开收起并拦截穿透点击。去掉面板拖拽宽度、顶栏右上角入口和正文宽度避让；专注模式、画板和版本历史打开时自动隐藏入口和卡片并保留会话；全部组件迁至 `design` token 与滚动条；新增并按 `docs/ICONS.md` 规范修正自绘 `arrow-up` 图标。头像暂用应用图标；标题无会话下拉，因后端尚无多会话；左下为工作目录而非「添加上下文」。修正主合并遗留的 `new_document_window` 调用参数。`agent_width` 设置项保留以兼容旧配置但不再写入。
@@ -45,6 +47,8 @@ Agent 面板已支持 Codex 与 Claude Code 双后端（含独立会话保留、
 - 指南重拍脚本的桌面捕获返回 `CGWindowListCreateImage returned null`，且系统返回的壁纸路径已失效；需要可用的系统屏幕捕获环境。面板本身已使用应用内部截图回放验证。
 
 ## 最近验证
+
+- 2026-11-29 22:03 AI 双星芒图标与悬浮按钮验证：普通与 `devtools` 两种配置 Release Clippy（`MACOSX_DEPLOYMENT_TARGET=13.0`、`--workspace --all-targets --features gpui_platform/runtime_shaders`、`-- -D warnings`）零警告；`fdl_core` 单测 1 项通过及 `quiet_md` agent 单测 18 项通过（2 项在线测试按原约定忽略）；沙箱外运行 `python3 tools/harness/agent_panel.py` 全套界面回归通过（含 `focus-mode` 按钮显隐断言），并调取浅色与深色模式渲染截图放大核对 44 px 悬浮按钮与 28 px 头部／消息头像的居中、描边锐度与对比度。`git diff --check` 无空白错误。
 
 - 2026-11-29 15:54 Claude Code 接入与双后端完整检查：Release workspace 测试（`MACOSX_DEPLOYMENT_TARGET=13.0`、`gpui_platform/runtime_shaders`，沙箱外）1407 项通过、0 项失败、11 项忽略（含 6 项新增 `agent::claude::tests` 单测与 `settings_keep_agent_and_folder_look`、`l10n` 检查）；普通与 `devtools` 两种配置 Release Clippy（`--workspace --all-targets --features gpui_platform/runtime_shaders -- -D warnings`）零警告；`python3 tools/harness/agent_panel.py`（沙箱外）全套场景通过，覆盖 `Claude Code` 响应、模型切换、`can_use_tool` 允许／拒绝、`interrupt` 中断、切回 `Codex` 保持同一线程及 `agent_backend` 持久化并核对截图；`agent::claude::tests::live_claude_round_trip -- --ignored`（沙箱外，本机 `claude 2.1.332`）两轮引用文档往返通过（11.92 s）。`git diff --check` 无空白错误，无残留 `quiet_md` 进程。
 
