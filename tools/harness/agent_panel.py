@@ -90,6 +90,75 @@ for line in sys.stdin:
         emit({"method":"turn/completed","params":{"turn":{"id":str(turn),"status":"interrupted"}}})
 ''')
 fake.chmod(0o755)
+fake_claude = bin_dir / "claude"
+fake_claude.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sys
+from pathlib import Path
+log = Path(os.environ["CLAUDE_FIXTURE_LOG"])
+def record(v):
+    with log.open("a") as f: f.write(json.dumps(v) + "\n")
+def emit(v):
+    print(json.dumps(v), flush=True)
+busy = False
+def finish(turn, text):
+    global busy
+    busy = False
+    msg_id = "msg_" + str(turn)
+    emit({"type":"stream_event","parent_tool_use_id":None,"event":{"type":"message_start","message":{"id":msg_id}}})
+    emit({"type":"stream_event","parent_tool_use_id":None,"event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hidden thinking"}}})
+    emit({"type":"stream_event","parent_tool_use_id":None,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":text}}})
+    emit({"type":"assistant","parent_tool_use_id":None,"message":{"id":msg_id,"content":[{"type":"thinking","thinking":"hidden thinking"},{"type":"text","text":text}]}})
+    emit({"type":"result","subtype":"success","is_error":False,"result":text})
+record({"started":os.getcwd(),"pid":os.getpid()})
+turn = 0
+for line in sys.stdin:
+    v = json.loads(line)
+    record(v)
+    t = v.get("type")
+    if t == "control_request":
+        req_id = v["request_id"]
+        req = v["request"]
+        sub = req.get("subtype")
+        if sub == "initialize":
+            emit({"type":"control_response","response":{"subtype":"success","request_id":req_id,"response":{"models":[
+                {"value":"default","displayName":"Default (recommended)"},
+                {"value":"claude-fixture-a","displayName":"Claude Fixture A"},
+                {"value":"claude-fixture-b","displayName":"Claude Fixture B"},
+            ]}}})
+        elif sub == "set_model":
+            emit({"type":"control_response","response":{"subtype":"success","request_id":req_id,"response":{"model":req.get("model")}}})
+        elif sub == "interrupt":
+            emit({"type":"control_response","response":{"subtype":"success","request_id":req_id,"response":{}}})
+            if busy:
+                busy = False
+                emit({"type":"result","subtype":"error_during_execution","is_error":True,"errors":["interrupted"]})
+    elif t == "user":
+        turn += 1
+        busy = True
+        prompt = v["message"]["content"]
+        try:
+            context = json.loads(prompt)
+            if isinstance(context, dict) and "referenced_documents" in context:
+                prompt = context["user_message"]
+        except json.JSONDecodeError:
+            pass
+        if prompt == "claude-approval":
+            emit({"type":"control_request","request_id":"claude_perm","request":{
+                "subtype":"can_use_tool","tool_name":"Write","display_name":"Write","description":"note.md",
+                "input":{"file_path":str(Path.cwd() / "note.md"),"content":"hello"}}})
+        elif prompt != "claude-slow":
+            finish(turn, "Claude fixture response " + str(turn))
+    elif t == "control_response":
+        resp = v["response"]
+        if resp.get("request_id") == "claude_perm":
+            body = resp["response"]
+            if body["behavior"] == "allow":
+                assert body["updatedInput"]["file_path"].endswith("note.md"), body
+            else:
+                assert body["behavior"] == "deny", body
+            finish(turn, body["behavior"] + " claude")
+''')
+fake_claude.chmod(0o755)
 
 def run(name, steps, fixture_mode="normal", lib=library):
     folder = work / name
@@ -100,7 +169,8 @@ def run(name, steps, fixture_mode="normal", lib=library):
     assert b"devtools: cannot read" in binary.read_bytes(), "Build with --features devtools"
     env = dict(os.environ, QUIET_MD_HOME=str(lib), FDL_SCRIPT=str(script), FDL_SHOTS=str(folder),
                FDL_NOBLINK="1", PATH=str(bin_dir) + os.pathsep + os.defpath,
-               AGENT_FIXTURE_LOG=str(work / "protocol.jsonl"), AGENT_FIXTURE_MODE=fixture_mode)
+               AGENT_FIXTURE_LOG=str(work / "protocol.jsonl"),
+               CLAUDE_FIXTURE_LOG=str(work / "claude-protocol.jsonl"), AGENT_FIXTURE_MODE=fixture_mode)
     with (folder / "log").open("w") as log:
         result = subprocess.run([str(binary)], env=env, cwd=folder, stdout=log, stderr=log, timeout=40)
     assert result.returncode == 0, (folder / "log").read_text()
@@ -121,7 +191,7 @@ wait 150
 click 900 649
 type hello
 key enter
-wait 500
+wait 1000
 shot first-response
 click 1038 683
 wait 1500
@@ -420,4 +490,111 @@ for record in records:
     except ProcessLookupError:
         continue
     raise AssertionError(f"Agent process survived application exit: {record['pid']}")
-print(f"Agent panel: conversation, fold, approval, stop, new session, directory change and persistence passed. Artifacts: {work}")
+
+claude_switch_lib = work / "library-claude"
+shutil.copytree(library, claude_switch_lib)
+run("claude-and-switch", """
+click 1158 757
+wait 150
+click 900 649
+type codex-before-switch
+key enter
+wait 1000
+click 845 172
+wait 150
+shot backend-menu
+click 850 242
+wait 150
+click 900 649
+type claude-hello
+key enter
+wait 1000
+shot claude-reply
+click 1152 600
+wait 100
+click 1038 683
+wait 300
+shot claude-models
+click 1000 641
+wait 100
+click 900 649
+type claude-model-b
+key enter
+wait 500
+click 1038 683
+wait 300
+click 1000 577
+wait 100
+click 900 649
+type claude-model-default
+key enter
+wait 500
+click 900 649
+type claude-approval
+key enter
+wait 500
+shot claude-approval
+click 890 554
+wait 400
+click 900 649
+type claude-approval
+key enter
+wait 400
+click 808 554
+wait 400
+click 900 649
+type claude-slow
+key enter
+wait 300
+click 1137 683
+wait 300
+shot claude-stopped
+click 845 172
+wait 150
+click 850 210
+wait 150
+shot back-to-codex
+click 900 649
+type codex-after-switch
+key enter
+wait 500
+click 845 172
+wait 150
+click 850 242
+wait 150
+shot final
+""", lib=claude_switch_lib)
+
+def unwrap_prompt(text):
+    try:
+        context = json.loads(text)
+        if isinstance(context, dict) and "referenced_documents" in context:
+            return context["user_message"], context["referenced_documents"]
+    except json.JSONDecodeError:
+        pass
+    return text, []
+
+claude_records = [json.loads(line) for line in (work / "claude-protocol.jsonl").read_text().splitlines()]
+assert [r["started"] for r in claude_records if "started" in r] == [str(other)], claude_records
+set_models = [r["request"]["model"] for r in claude_records if r.get("type") == "control_request" and r["request"].get("subtype") == "set_model"]
+assert set_models == ["claude-fixture-b", "default"], set_models
+claude_user_msgs = [unwrap_prompt(r["message"]["content"]) for r in claude_records if r.get("type") == "user"]
+assert [m for m, _ in claude_user_msgs] == ["claude-hello", "claude-model-b", "claude-model-default", "claude-approval", "claude-approval", "claude-slow"], claude_user_msgs
+assert [d["title"] for d in claude_user_msgs[0][1]] == ["Reference A"], claude_user_msgs[0]
+assert any(r.get("type") == "control_response" and r["response"].get("request_id") == "claude_perm" and r["response"]["response"]["behavior"] == "allow" for r in claude_records)
+assert any(r.get("type") == "control_response" and r["response"].get("request_id") == "claude_perm" and r["response"]["response"]["behavior"] == "deny" for r in claude_records)
+assert any(r.get("type") == "control_request" and r["request"].get("subtype") == "interrupt" for r in claude_records)
+codex_all = [json.loads(line) for line in (work / "protocol.jsonl").read_text().splitlines()]
+codex_switch_threads = [r for r in codex_all if r.get("method") == "turn/start" and unwrap_prompt(r["params"]["input"][0]["text"])[0] in ("codex-before-switch", "codex-after-switch")]
+assert len(codex_switch_threads) == 2 and codex_switch_threads[0]["params"]["threadId"] == codex_switch_threads[1]["params"]["threadId"], codex_switch_threads
+claude_settings = json.loads((claude_switch_lib / ".quiet/settings.json").read_text())
+assert claude_settings["agent_backend"] == "claude", claude_settings
+for record in [*codex_all, *claude_records]:
+    if "pid" not in record:
+        continue
+    try:
+        os.kill(record["pid"], 0)
+    except ProcessLookupError:
+        continue
+    raise AssertionError(f"Agent process survived application exit: {record['pid']}")
+print(f"Agent panel: conversation, fold, approval, stop, new session, directory change, Claude Code and backend switching passed. Artifacts: {work}")

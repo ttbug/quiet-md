@@ -249,6 +249,9 @@ pub struct Settings {
     /// Agent workspace, chosen explicitly rather than inferred from the note library.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_directory: Option<String>,
+    /// Selected local agent backend ("codex" or "claude"); `None` defaults to Codex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_backend: Option<String>,
     /// Retained for reading settings written by earlier builds with a resizable sidebar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_width: Option<f32>,
@@ -8242,13 +8245,14 @@ mod tests {
         let _s = lib.migrated();
         // App settings and FORMAT 5's per-root look are independent.
         let path = lib.0.join("app-settings.json");
-        let mut settings: Settings = serde_json::from_str(r#"{"agent_directory":"/tmp/agent workspace","agent_width":480.0}"#).unwrap();
+        let mut settings: Settings = serde_json::from_str(r#"{"agent_directory":"/tmp/agent workspace","agent_backend":"claude","agent_width":480.0}"#).unwrap();
         assert!(settings.look.is_none());
         save_json(&path, &settings).unwrap();
         let look = FolderLook { theme: Some("craft".into()), doc_size: Some("large".into()), ..FolderLook::default() };
         Store::save_look_at(&lib.0, &look).unwrap();
         settings = reread(&path).unwrap();
         assert_eq!(settings.agent_directory.as_deref(), Some("/tmp/agent workspace"));
+        assert_eq!(settings.agent_backend.as_deref(), Some("claude"));
         assert_eq!(settings.agent_width, Some(480.));
         assert!(settings.look.is_none());
         assert_eq!(Store::look_at(&lib.0), look);
@@ -8257,9 +8261,10 @@ mod tests {
         assert_eq!(Store::look_at(&lib.0), look);
         let saved: Settings = reread(&path).unwrap();
         assert_eq!(saved.agent_directory, settings.agent_directory);
+        assert_eq!(saved.agent_backend, settings.agent_backend);
         assert_eq!(saved.agent_width, settings.agent_width);
         let old: Settings = serde_json::from_str(r#"{"look":{"theme":"craft"}}"#).unwrap();
-        assert!(old.agent_directory.is_none() && old.agent_width.is_none());
+        assert!(old.agent_directory.is_none() && old.agent_backend.is_none() && old.agent_width.is_none());
     }
 
     /// #406: a document still only in iCloud is listed by its file name and

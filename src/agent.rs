@@ -1,5 +1,7 @@
 //! Floating agent conversation card. The selected directory is independent of the note library.
 
+mod backend;
+mod claude;
 mod codex;
 mod markdown;
 
@@ -8,13 +10,16 @@ use crate::input::{TextField, TextFieldEvent};
 use crate::settings::tr;
 use crate::ui;
 use crate::ui::{TipExt, TitleBarExt};
-use codex::{Control, Event};
+use backend::{Backend, Client, Control, Event, Model};
 use gpui::{prelude::FluentBuilder, *};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
 
-struct Message { id: String, role: &'static str, text: String, references: Vec<String>, blocks: Vec<crate::model::Block> }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role { User, Assistant }
+
+struct Message { id: String, role: Role, text: String, references: Vec<String>, blocks: Vec<crate::model::Block> }
 struct Reference { id: String, title: String }
 
 #[derive(serde::Serialize)]
@@ -33,25 +38,55 @@ fn compose_prompt(text: &str, documents: &[DocumentContext]) -> String {
 /// The assistant's face: the app's mascot, round.
 fn avatar(size: f32) -> Img { img(crate::settings::about_icon()).size(px(size)).flex_none().rounded_full() }
 
-pub struct Panel {
-    pub open: bool,
-    workspace: WeakEntity<crate::app::Workspace>,
-    references: Vec<Reference>,
-    directory: Option<PathBuf>,
-    client: Option<codex::Client>,
-    poll_task: Option<Task<()>>,
-    input: Entity<TextField>,
+struct Session {
+    client: Option<Client>,
     messages: Vec<Message>,
     approvals: Vec<(Value, String)>,
     busy: bool,
     status: String,
     error: Option<String>,
     scroll: ScrollHandle,
-    models: Vec<codex::Model>,
+    models: Vec<Model>,
     selected_model: Option<String>,
-    model_menu: bool,
     models_loading: bool,
     model_error: Option<String>,
+}
+
+impl Session {
+    fn new() -> Self {
+        Self {
+            client: None, messages: vec![], approvals: vec![], busy: false, status: String::new(),
+            error: None, scroll: ScrollHandle::new(), models: vec![], selected_model: None,
+            models_loading: false, model_error: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.client = None;
+        self.messages.clear();
+        self.approvals.clear();
+        self.busy = false;
+        self.status.clear();
+        self.error = None;
+        self.models.clear();
+        self.selected_model = None;
+        self.models_loading = false;
+        self.model_error = None;
+    }
+}
+
+pub struct Panel {
+    pub open: bool,
+    workspace: WeakEntity<crate::app::Workspace>,
+    references: Vec<Reference>,
+    directory: Option<PathBuf>,
+    backend: Backend,
+    sessions: [Session; 2],
+    poll_task: Option<Task<()>>,
+    input: Entity<TextField>,
+    backend_menu: bool,
+    backend_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    model_menu: bool,
     model_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -62,7 +97,7 @@ impl EventEmitter<Toggled> for Panel {}
 impl Panel {
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = !self.open;
-        if !self.open { self.model_menu = false; window.blur(cx); }
+        if !self.open { self.model_menu = false; self.backend_menu = false; window.blur(cx); }
         cx.emit(Toggled);
         cx.notify();
     }
@@ -73,15 +108,26 @@ impl Panel {
         let input = cx.new(|cx| { let mut f = TextField::new(tr("询问关于这篇文档的任何内容…", "Ask anything about this document…"), cx); f.wrap = true; f });
         let sub = cx.subscribe(&input, |w, _, ev: &TextFieldEvent, cx| {
             if *ev == TextFieldEvent::Submit { w.send(cx); }
-            else if *ev == TextFieldEvent::Cancel && w.model_menu { w.model_menu = false; cx.notify(); }
+            else if *ev == TextFieldEvent::Cancel && (w.model_menu || w.backend_menu) {
+                w.model_menu = false; w.backend_menu = false; cx.notify();
+            }
         });
-        let quit = cx.on_app_quit(|w, _| { w.client = None; async {} });
+        let quit = cx.on_app_quit(|w, _| { for s in &mut w.sessions { s.client = None; } async {} });
         let settings = cx.global::<crate::shared_store::SharedStore>().settings();
         let directory = settings.agent_directory.map(PathBuf::from);
-        Self { open: false, workspace, references: vec![], directory, client: None, poll_task: None, input, messages: vec![], approvals: vec![], busy: false,
-            status: String::new(), error: None, scroll: ScrollHandle::new(), models: vec![], selected_model: None,
-            model_menu: false, models_loading: false, model_error: None, model_anchor: Default::default(), _subscriptions: vec![sub, quit] }
+        let backend = settings.agent_backend.as_deref().map(Backend::from_id).unwrap_or_default();
+        Self {
+            open: false, workspace, references: vec![], directory, backend,
+            sessions: [Session::new(), Session::new()], poll_task: None, input,
+            backend_menu: false, backend_anchor: Default::default(),
+            model_menu: false, model_anchor: Default::default(), _subscriptions: vec![sub, quit],
+        }
     }
+
+    fn session(&self) -> &Session { &self.sessions[self.backend.index()] }
+    fn session_mut(&mut self) -> &mut Session { &mut self.sessions[self.backend.index()] }
+    fn any_busy(&self) -> bool { self.sessions.iter().any(|s| s.busy) }
+    fn any_connected(&self) -> bool { self.sessions.iter().any(|s| s.client.is_some()) }
 
     pub fn add_document(&mut self, id: String, title: String, cx: &mut Context<Self>) {
         if let Some(r) = self.references.iter_mut().find(|r| r.id == id) { r.title = title; }
@@ -109,25 +155,17 @@ impl Panel {
         Ok(document_context(&doc))
     }
 
-    fn reset(&mut self, cx: &mut Context<Self>) {
-        self.client = None;
-        self.poll_task = None;
+    fn reset_active(&mut self, cx: &mut Context<Self>) {
+        self.session_mut().reset();
         self.input.update(cx, |f, cx| f.set_text("", cx));
-        self.messages.clear();
-        self.approvals.clear();
-        self.busy = false;
-        self.error = None;
-        self.status.clear();
-        self.models.clear();
-        self.selected_model = None;
         self.model_menu = false;
-        self.models_loading = false;
-        self.model_error = None;
+        self.backend_menu = false;
+        if !self.any_connected() { self.poll_task = None; }
         cx.notify();
     }
 
     fn pick_directory(&mut self, cx: &mut Context<Self>) {
-        if self.busy { return }
+        if self.any_busy() { return }
         let picked = crate::devtools::take_pick();
         let prompt = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false,
             prompt: Some(tr("选择工作目录", "Choose working directory").into()), extensions: None }));
@@ -135,36 +173,52 @@ impl Panel {
             let paths = match prompt { Some(p) => p.await.ok().and_then(Result::ok).flatten(), None => picked };
             let Some(dir) = paths.and_then(|paths| paths.into_iter().next()) else { return };
             let _ = this.update(cx, |w, cx| {
-                if w.busy || w.directory.as_ref() == Some(&dir) { return }
-                w.reset(cx);
+                if w.any_busy() || w.directory.as_ref() == Some(&dir) { return }
+                for s in &mut w.sessions { s.reset(); }
+                w.poll_task = None;
+                w.input.update(cx, |f, cx| f.set_text("", cx));
+                w.model_menu = false;
+                w.backend_menu = false;
                 w.directory = Some(dir.clone());
                 let store = cx.global::<crate::shared_store::SharedStore>();
                 let mut settings = store.settings();
                 settings.agent_directory = Some(dir.to_string_lossy().into_owned());
-                if let Err(e) = store.save_settings(&settings) { w.error = Some(e.to_string()); }
+                if let Err(e) = store.save_settings(&settings) { w.session_mut().error = Some(e.to_string()); }
                 cx.notify();
             });
         }).detach();
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(directory) = self.directory.as_ref().filter(|p| p.is_dir()) else {
-            self.error = Some(tr("请先选择有效的工作目录", "Choose a valid working directory first").into()); cx.notify(); return false;
+        let backend = self.backend;
+        let Some(directory) = self.directory.as_ref().filter(|p| p.is_dir()).cloned() else {
+            self.session_mut().error = Some(tr("请先选择有效的工作目录", "Choose a valid working directory first").into());
+            cx.notify(); return false;
         };
-        let Some(bin) = codex::executable() else {
-            self.error = Some(tr("未找到 Codex，请先在终端安装并登录", "Codex not found. Install it and sign in from your terminal first.").into()); cx.notify(); return false;
-        };
-        if self.client.is_none() {
-            match codex::start(&bin, directory) {
+        if self.session().client.is_none() {
+            let Some(bin) = backend.executable() else {
+                self.session_mut().error = Some(backend.not_found_error().into());
+                cx.notify(); return false;
+            };
+            match backend.start(&bin, &directory) {
                 Ok(client) => {
-                    self.client = Some(client);
-                    self.messages.clear();
-                    self.poll_task = Some(cx.spawn(async |this, cx| loop {
-                        cx.background_executor().timer(Duration::from_millis(50)).await;
-                        if !this.update(cx, |w, cx| { w.poll(cx); w.client.is_some() }).unwrap_or(false) { break }
-                    }));
+                    let s = self.session_mut();
+                    s.client = Some(client);
+                    s.messages.clear();
+                    if self.poll_task.is_none() {
+                        self.poll_task = Some(cx.spawn(async |this, cx| loop {
+                            cx.background_executor().timer(Duration::from_millis(50)).await;
+                            let keep = this.update(cx, |w, cx| {
+                                w.poll(cx);
+                                let alive = w.any_connected();
+                                if !alive { w.poll_task = None; }
+                                alive
+                            }).unwrap_or(false);
+                            if !keep { break }
+                        }));
+                    }
                 }
-                Err(e) => { self.error = Some(e.to_string()); cx.notify(); return false; }
+                Err(e) => { self.session_mut().error = Some(e.to_string()); cx.notify(); return false; }
             }
         }
         true
@@ -172,110 +226,150 @@ impl Panel {
 
     fn send(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text.trim().to_owned();
-        if self.busy || text.is_empty() { return }
-        self.error = None;
+        if self.session().busy || text.is_empty() { return }
+        self.session_mut().error = None;
         self.model_menu = false;
+        self.backend_menu = false;
         let mut documents = vec![];
         for reference in &self.references {
             match self.read_reference(reference, cx) {
                 Ok(doc) => documents.push(doc),
                 Err(e) => {
-                    self.error = Some(format!("{}「{}」：{e}", tr("无法读取引用文档", "Could not read referenced document"), reference.title));
+                    self.session_mut().error = Some(format!("{}「{}」：{e}", tr("无法读取引用文档", "Could not read referenced document"), reference.title));
                     cx.notify(); return;
                 }
             }
         }
         let prompt = compose_prompt(&text, &documents);
         if !self.connect(cx) { return }
-        if self.client.as_ref().unwrap().tx.send(Control::Send(prompt, self.selected_model.clone())).is_err() {
-            self.client = None;
-            self.error = Some(tr("Codex 已退出，请重新发送", "Codex exited. Send again to reconnect.").into());
+        let backend = self.backend;
+        let model = self.session().selected_model.clone();
+        if self.session().client.as_ref().unwrap().tx.send(Control::Send(prompt, model)).is_err() {
+            let s = self.session_mut();
+            s.client = None;
+            s.error = Some(backend.exited_send_error().into());
         } else {
-            self.messages.push(Message { id: String::new(), role: "You", text, references: documents.into_iter().map(|d| d.title).collect(), blocks: vec![] });
+            let s = self.session_mut();
+            s.messages.push(Message { id: String::new(), role: Role::User, text, references: documents.into_iter().map(|d| d.title).collect(), blocks: vec![] });
             self.input.update(cx, |f, cx| f.set_text("", cx));
-            self.busy = true;
-            self.status = tr("正在连接…", "Connecting…").into();
+            let s = self.session_mut();
+            s.busy = true;
+            s.status = tr("正在连接…", "Connecting…").into();
         }
         cx.notify();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(c) = &self.client {
-            for (id, _) in self.approvals.drain(..) { let _ = c.tx.send(Control::Decide(id, false)); }
+        let s = self.session_mut();
+        if let Some(c) = &s.client {
+            for (id, _) in s.approvals.drain(..) { let _ = c.tx.send(Control::Decide(id, false)); }
             let _ = c.tx.send(Control::Stop);
-            self.status = tr("正在停止…", "Stopping…").into();
+            s.status = tr("正在停止…", "Stopping…").into();
         }
         cx.notify();
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
-        let follow = -self.scroll.offset().y >= self.scroll.max_offset().y - px(24.);
-        for _ in 0..256 {
-            let event = match self.client.as_ref().map(|c| c.rx.try_recv()) {
-                Some(Ok(e)) => e,
-                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Event::Exited,
-                _ => break,
-            };
-            changed = true;
-            let complete = matches!(&event, Event::Message(..));
-            match event {
-                Event::Models(models) => { self.models = models; self.models_loading = false; self.model_error = None; }
-                Event::ModelError(e) => { self.model_error = Some(e); self.models_loading = false; }
-                Event::Delta(id, text) | Event::Message(id, text) => {
-                    // Completed messages replace their streamed version; deltas append.
-                    if let Some(m) = self.messages.iter_mut().find(|m| m.role == "Codex" && m.id == id) {
-                        if complete { m.text = text; } else { m.text.push_str(&text); }
-                        m.blocks = markdown::parse(&m.text);
-                    } else {
-                        let blocks = markdown::parse(&text);
-                        self.messages.push(Message { id, role: "Codex", text, references: vec![], blocks });
+        let mut any_changed = false;
+        let active_idx = self.backend.index();
+        for backend in Backend::ALL {
+            let idx = backend.index();
+            let follow = idx == active_idx && -self.sessions[idx].scroll.offset().y >= self.sessions[idx].scroll.max_offset().y - px(24.);
+            let mut changed = false;
+            for _ in 0..256 {
+                let event = match self.sessions[idx].client.as_ref().map(|c| c.rx.try_recv()) {
+                    Some(Ok(e)) => e,
+                    Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Event::Exited,
+                    _ => break,
+                };
+                changed = true;
+                let complete = matches!(&event, Event::Message(..));
+                let s = &mut self.sessions[idx];
+                match event {
+                    Event::Models(models) => { s.models = models; s.models_loading = false; s.model_error = None; }
+                    Event::ModelError(e) => { s.model_error = Some(e); s.models_loading = false; }
+                    Event::Delta(id, text) | Event::Message(id, text) => {
+                        // Completed messages replace their streamed version; deltas append.
+                        if let Some(m) = s.messages.iter_mut().find(|m| m.role == Role::Assistant && m.id == id) {
+                            if complete { m.text = text; } else { m.text.push_str(&text); }
+                            m.blocks = markdown::parse(&m.text);
+                        } else {
+                            let blocks = markdown::parse(&text);
+                            s.messages.push(Message { id, role: Role::Assistant, text, references: vec![], blocks });
+                        }
+                    }
+                    Event::Status(st) => s.status = match st.as_str() {
+                        "commandExecution" => tr("正在执行命令…", "Running a command…"),
+                        "fileChange" => tr("正在修改文件…", "Editing files…"),
+                        _ => tr("正在处理…", "Working…"),
+                    }.into(),
+                    Event::Approval(id, text) => { s.approvals.push((id, text)); s.status = tr("等待审批", "Waiting for approval").into(); }
+                    Event::Resolved(id) => s.approvals.retain(|(i, _)| *i != id),
+                    Event::Error(err) => s.error = Some(err),
+                    Event::Done => { s.busy = false; s.status.clear(); s.approvals.clear(); }
+                    Event::Exited => {
+                        s.client = None;
+                        s.busy = false;
+                        s.models_loading = false;
+                        if idx == active_idx { self.model_menu = false; }
+                        s.approvals.clear();
+                        s.status.clear();
+                        s.error.get_or_insert_with(|| backend.exited_poll_error().into());
+                        break;
                     }
                 }
-                Event::Status(s) => self.status = match s.as_str() {
-                    "commandExecution" => tr("正在执行命令…", "Running a command…"),
-                    "fileChange" => tr("正在修改文件…", "Editing files…"),
-                    _ => tr("正在处理…", "Working…"),
-                }.into(),
-                Event::Approval(id, text) => { self.approvals.push((id, text)); self.status = tr("等待审批", "Waiting for approval").into(); }
-                Event::Resolved(id) => self.approvals.retain(|(i, _)| *i != id),
-                Event::Error(s) => self.error = Some(s),
-                Event::Done => { self.busy = false; self.status.clear(); self.approvals.clear(); }
-                Event::Exited => {
-                    self.client = None;
-                    self.busy = false;
-                    self.models_loading = false;
-                    self.model_menu = false;
-                    self.approvals.clear();
-                    self.status.clear();
-                    self.error.get_or_insert_with(|| tr("Codex 已退出，重新发送将开始新会话", "Codex exited. Sending again starts a new session.").into());
-                    break;
-                }
+            }
+            if changed {
+                any_changed = true;
+                if follow { self.sessions[idx].scroll.scroll_to_bottom(); }
             }
         }
-        if changed { if follow { self.scroll.scroll_to_bottom(); } cx.notify(); }
+        if any_changed { cx.notify(); }
     }
 
     fn decide(&mut self, accept: bool, cx: &mut Context<Self>) {
-        if self.approvals.is_empty() { return }
-        let (id, _) = self.approvals.remove(0);
-        if let Some(c) = &self.client { let _ = c.tx.send(Control::Decide(id, accept)); }
+        let s = self.session_mut();
+        if s.approvals.is_empty() { return }
+        let (id, _) = s.approvals.remove(0);
+        if let Some(c) = &s.client { let _ = c.tx.send(Control::Decide(id, accept)); }
+        cx.notify();
+    }
+
+    fn select_backend(&mut self, backend: Backend, cx: &mut Context<Self>) {
+        self.backend_menu = false;
+        self.model_menu = false;
+        if self.backend != backend {
+            self.backend = backend;
+            let store = cx.global::<crate::shared_store::SharedStore>();
+            let mut settings = store.settings();
+            settings.agent_backend = Some(backend.id().into());
+            if let Err(e) = store.save_settings(&settings) { self.session_mut().error = Some(e.to_string()); }
+        }
+        cx.notify();
+    }
+
+    fn toggle_backends(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model_menu = false;
+        self.backend_menu = !self.backend_menu;
+        if self.backend_menu { window.focus(&self.input.focus_handle(cx), cx); }
         cx.notify();
     }
 
     fn toggle_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return }
+        if self.session().busy { return }
+        self.backend_menu = false;
         if self.model_menu { self.model_menu = false; cx.notify(); return }
         if !self.connect(cx) { return }
         window.focus(&self.input.focus_handle(cx), cx);
         self.model_menu = true;
-        if self.models_loading { cx.notify(); return }
-        self.models_loading = true;
-        self.model_error = None;
-        self.models.clear();
-        if self.client.as_ref().unwrap().tx.send(Control::ListModels).is_err() {
-            self.models_loading = false;
-            self.model_error = Some(tr("连接已断开，请新建会话后重试", "Disconnected. Start a new chat to retry.").into());
+        let s = self.session_mut();
+        if s.models_loading { cx.notify(); return }
+        s.models_loading = true;
+        s.model_error = None;
+        s.models.clear();
+        if s.client.as_ref().unwrap().tx.send(Control::ListModels).is_err() {
+            s.models_loading = false;
+            s.model_error = Some(tr("连接已断开，请新建会话后重试", "Disconnected. Start a new chat to retry.").into());
         }
         cx.notify();
     }
@@ -294,17 +388,36 @@ impl Panel {
             .into_any_element())
     }
 
+    fn render_backend_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.backend_menu { return None }
+        let b = self.backend_anchor.get()?;
+        let menu_h = Backend::ALL.len() as f32 * design::menu::ROW_H + 2. * design::menu::PAD;
+        let (pos, corner) = design::menu::hang(b, design::menu::Align::Start, Some(menu_h));
+        let anchor = self.backend_anchor.clone();
+        let menu = Popover::new("agent-backend-menu").menu().fit(design::menu::room(pos, corner))
+            .on_mouse_down_out(cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
+                if anchor.get().is_some_and(|b| b.contains(&ev.position)) { return }
+                w.backend_menu = false; cx.notify();
+            }))
+            .children(Backend::ALL.into_iter().enumerate().map(|(i, backend)| {
+                MenuItem::new(("agent-backend-option", i)).label(backend.label()).checked(backend == self.backend)
+                    .on_click(cx.listener(move |w, _, _, cx| w.select_backend(backend, cx)))
+            }));
+        Some(deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(px(design::menu::EDGE)).child(menu)).with_priority(2).into_any_element())
+    }
+
     fn render_model_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.model_menu { return None }
         let b = self.model_anchor.get()?;
-        let options = std::iter::once((None, tr("跟随本机 Codex 配置", "Follow Codex configuration").to_owned()))
-            .chain(self.models.iter().map(|m| (Some(m.id.clone()), m.name.clone())));
+        let s = self.session();
+        let options = std::iter::once((None, self.backend.follow_config_label().to_owned()))
+            .chain(s.models.iter().map(|m| (Some(m.id.clone()), m.name.clone())));
         let rows = options.enumerate().map(|(i, (id, name))| {
             let group = SharedString::from(format!("agent-model-option-{i}"));
-            MenuItem::new(group).label(name).checked(id == self.selected_model)
+            MenuItem::new(group).label(name).checked(id == s.selected_model)
                 .on_click(cx.listener(move |w, _, _, cx| {
-                    if w.busy { return }
-                    w.selected_model = id.clone();
+                    if w.session().busy { return }
+                    w.session_mut().selected_model = id.clone();
                     w.model_menu = false;
                     cx.notify();
                 }))
@@ -317,8 +430,8 @@ impl Panel {
             }))
             .child(div().id("agent-model-options").w(px((f32::from(window.viewport_size().width) - 24.).min(320.))).max_h(px(260.))
                 .overflow_y_scroll().py(px(design::menu::PAD)).flex().flex_col().children(rows)
-                .when(self.models_loading, |d| d.child(div().p(px(8.)).text_color(color::muted_foreground()).child(tr("正在读取模型…", "Loading models…"))))
-                .when_some(self.model_error.as_ref(), |d, e| d.child(div().p(px(8.)).text_color(color::destructive()).child(ui::ui_para(e.clone())))));
+                .when(s.models_loading, |d| d.child(div().p(px(8.)).text_color(color::muted_foreground()).child(tr("正在读取模型…", "Loading models…"))))
+                .when_some(s.model_error.as_ref(), |d, e| d.child(div().p(px(8.)).text_color(color::destructive()).child(ui::ui_para(e.clone())))));
         Some(deferred(anchored().anchor(Anchor::BottomLeft).position(point(b.left(), b.top() - px(4.)))
             .snap_to_window_with_margin(px(8.)).child(menu)).with_priority(2).into_any_element())
     }
@@ -328,32 +441,41 @@ impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let directory = self.directory.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| tr("选择工作目录", "Choose working directory").into());
         let directory_name = self.directory.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| directory.clone());
-        let model_name = self.selected_model.as_ref().map(|id| self.models.iter().find(|m| &m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| id.clone()))
-            .unwrap_or_else(|| tr("跟随本机 Codex 配置", "Follow Codex configuration").into());
+        let backend = self.backend;
+        let backend_anchor = self.backend_anchor.clone();
+        let backend_menu = self.render_backend_menu(cx);
         let model_anchor = self.model_anchor.clone();
         let model_menu = self.render_model_menu(window, cx);
         let references = self.render_references(cx);
+        let any_busy = self.any_busy();
+        let s = self.session();
+        let model_name = s.selected_model.as_ref().map(|id| s.models.iter().find(|m| &m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| id.clone()))
+            .unwrap_or_else(|| backend.follow_config_label().into());
         let (vw, vh) = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
         let card_w = (vw - 40.).clamp(240., 420.);
         let card_h = (vh - 140.).min(580.).min((vh - 96.).max(0.)).max(0.);
-        let connected = self.client.is_some();
+        let connected = s.client.is_some();
         let empty = self.input.read(cx).text.trim().is_empty();
         let btn_r = design::geo().button_r.min(8.);
         let card = self.open.then(|| div().id("agent-card").occlude().w(px(card_w)).h(px(card_h)).flex_none().flex().flex_col().overflow_hidden()
             .rounded(px(design::R + 4.)).bg(color::popover()).text_color(color::foreground()).shadow(shadow::popover())
             .child(div().h(px(56.)).flex_none().px(px(14.)).flex().items_center().gap(px(8.))
-                .child(avatar(28.))
-                .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(tr("新的 AI 对话", "New AI chat")))
-                .children(connected.then(|| Badge::outline(tr("已连接", "Connected"))))
-                .child(div().flex_1())
-                .child(Button::ghost("agent-new").icon("plus").tip(tr("新会话", "New chat"), None).on_click(cx.listener(|w, _, _, cx| w.reset(cx))))
+                .child(div().min_w_0().flex_1().flex().items_center().gap(px(8.)).overflow_hidden()
+                    .child(avatar(28.))
+                    .child(Button::ghost("agent-backend").sized(ButtonSize::Tool).font_weight(FontWeight::MEDIUM)
+                        .label(backend.label()).icon_end("chevron-down").selected(self.backend_menu)
+                        .tip(tr("切换 Agent", "Switch agent"), None)
+                        .child(canvas(move |b, _, _| backend_anchor.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
+                        .on_click(cx.listener(|w, _, window, cx| w.toggle_backends(window, cx))))
+                    .children(connected.then(|| Badge::outline(tr("已连接", "Connected")))))
+                .child(Button::ghost("agent-new").icon("plus").tip(tr("新会话", "New chat"), None).on_click(cx.listener(|w, _, _, cx| w.reset_active(cx))))
                 .child(Button::ghost("agent-close").icon("minus").tip(tr("收起", "Collapse"), None).on_click(cx.listener(|w, _, window, cx| w.toggle(window, cx)))))
-            .child(div().id("agent-messages").relative().flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).px(px(16.))
-                .when(self.messages.is_empty(), |d| d.child(div().text_color(color::muted_foreground()).child(ui::ui_para(tr("选择工作目录后，与本机 Codex 对话。目录变更将开始新会话。", "Choose a directory to chat with local Codex. Changing directories starts a new session.")))))
-                .children(self.messages.iter().enumerate().map(|(i, m)| {
+            .child(div().id("agent-messages").relative().flex_1().min_h_0().overflow_y_scroll().track_scroll(&s.scroll).px(px(16.))
+                .when(s.messages.is_empty(), |d| d.child(div().text_color(color::muted_foreground()).child(ui::ui_para(backend.empty_hint()))))
+                .children(s.messages.iter().enumerate().map(|(i, m)| {
                     let refs = (!m.references.is_empty()).then(|| div().text_size(px(12.)).text_color(color::muted_foreground())
                         .child(ui::ui_para(format!("{}：{}", tr("引用文档", "Referenced documents"), m.references.join("、")))));
-                    if m.role == "Codex" {
+                    if m.role == Role::Assistant {
                         div().id(("agent-message", i)).mb(px(16.)).flex().items_start().gap(px(10.))
                             .child(avatar(28.))
                             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).children(refs).child(markdown::render(&m.blocks, &format!("agent-markdown-{i}"))))
@@ -362,15 +484,15 @@ impl Render for Panel {
                             .child(div().max_w(relative(0.8)).px(px(14.)).py(px(8.)).rounded(px(design::R + 2.)).bg(color::accent()).text_color(color::foreground()).child(ui::ui_para(m.text.clone())))
                     }
                 }))
-                .child(scroll::bar("agent-messages", &self.scroll, 0.)))
-            .when_some(self.approvals.first(), |d, (_, text)| d.child(div().p(px(16.)).flex_none().flex().flex_col().gap(px(8.))
+                .child(scroll::bar("agent-messages", &s.scroll, 0.)))
+            .when_some(s.approvals.first(), |d, (_, text)| d.child(div().p(px(16.)).flex_none().flex().flex_col().gap(px(8.))
                 .child(div().id("agent-approval-details").max_h(px(180.)).overflow_y_scroll().child(ui::ui_para(text.clone())))
                 .child(div().flex().gap(px(8.))
                     .child(Button::outline("agent-deny").sized(ButtonSize::Sm).label(tr("拒绝", "Decline")).on_click(cx.listener(|w, _, _, cx| w.decide(false, cx))))
                     .child(Button::primary("agent-approve").sized(ButtonSize::Sm).label(tr("允许本次", "Allow once")).on_click(cx.listener(|w, _, _, cx| w.decide(true, cx)))))))
-            .when_some(self.error.as_ref(), |d, e| d.child(div().px(px(16.)).text_color(color::destructive()).child(ui::ui_para(e.clone()))))
+            .when_some(s.error.as_ref(), |d, e| d.child(div().px(px(16.)).text_color(color::destructive()).child(ui::ui_para(e.clone()))))
             .child(div().px(px(12.)).pb(px(12.)).pt(px(8.)).flex_none().flex().flex_col().gap(px(8.))
-                .when(self.busy, |d| d.child(div().px(px(4.)).text_color(color::muted_foreground()).child(ui::ui_para(self.status.clone()))))
+                .when(s.busy, |d| d.child(div().px(px(4.)).text_color(color::muted_foreground()).child(ui::ui_para(s.status.clone()))))
                 .children(references)
                 .child(Textarea::new("agent-input").rounded(px(design::R)).px(px(12.)).py(px(10.)).flex().flex_col().gap(px(6.))
                     .focused(self.input.read(cx).is_focused(window))
@@ -380,17 +502,17 @@ impl Render for Panel {
                     .child(div().flex().items_center().gap(px(6.))
                         .child(div().id("agent-directory").flex_1().min_w_0().h(px(28.)).px(px(6.)).rounded(px(btn_r)).flex().items_center().gap(px(6.))
                             .cursor_pointer().text_color(color::muted_foreground()).hover(|s| s.bg(color::accent_hover()))
-                            .when(self.busy, |d| d.opacity(0.5)).tip(&directory, None)
+                            .when(any_busy, |d| d.opacity(0.5)).tip(&directory, None)
                             .child(ui::icon("folder", 16., color::muted_foreground()))
                             .child(div().min_w_0().truncate().child(ui::ui_text(directory_name)))
                             .on_click(cx.listener(|w, _, _, cx| w.pick_directory(cx))))
                         .child(div().id("agent-model").relative().flex_none().max_w(px(140.)).h(px(28.)).px(px(6.)).rounded(px(btn_r)).flex().items_center().gap(px(4.))
-                            .cursor_pointer().text_color(color::muted_foreground()).hover(|s| s.bg(color::accent_hover())).when(self.busy, |d| d.opacity(0.5))
+                            .cursor_pointer().text_color(color::muted_foreground()).hover(|s| s.bg(color::accent_hover())).when(s.busy, |d| d.opacity(0.5))
                             .child(div().min_w_0().truncate().child(ui::ui_text(model_name)))
                             .child(ui::icon("chevron-down", 12., color::muted_foreground()))
                             .child(canvas(move |b, _, _| model_anchor.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
                             .on_click(cx.listener(|w, _, window, cx| w.toggle_models(window, cx))))
-                        .child(if self.busy {
+                        .child(if s.busy {
                             Button::primary("agent-stop").sized(ButtonSize::Tool).icon("x").tip(tr("停止", "Stop"), None).on_click(cx.listener(|w, _, _, cx| w.stop(cx))).into_any_element()
                         } else {
                             Button::primary("agent-send").sized(ButtonSize::Tool).icon("arrow-up").disabled(empty).tip(tr("发送", "Send"), None)
@@ -404,7 +526,9 @@ impl Render for Panel {
                 .child(avatar(44.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|w, _, window, cx| w.toggle(window, cx))))
-            .children(model_menu).into_any_element()
+            .children(backend_menu)
+            .children(model_menu)
+            .into_any_element()
     }
 }
 
@@ -432,7 +556,7 @@ pub(crate) fn check_references(phase: &str, cx: &mut App) {
     match phase {
         "check-a" => {
             let p = panel.read(cx);
-            assert!(p.open && p.client.is_none());
+            assert!(p.open && p.session().client.is_none());
             assert_eq!(p.references.len(), 1);
             assert_eq!(p.references[0].id, qa.a);
             assert!(p.read_reference(&p.references[0], cx).unwrap().markdown.contains("UNSAVEDA"));
@@ -504,9 +628,9 @@ pub(crate) fn check_references(phase: &str, cx: &mut App) {
         }
         "check-missing" => {
             let p = panel.read(cx);
-            assert!(p.error.as_ref().is_some_and(|e| e.contains("Missing reference")));
+            assert!(p.session().error.as_ref().is_some_and(|e| e.contains("Missing reference")));
             assert_eq!(p.input.read(cx).text, "missing-reference");
-            assert!(!p.busy);
+            assert!(!p.session().busy);
         }
         _ => panic!("Unknown reference QA phase: {phase}"),
     }

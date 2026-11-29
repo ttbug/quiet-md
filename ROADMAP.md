@@ -2,9 +2,11 @@
 
 ## 当前阶段
 
-Agent 面板第一版已实现，并已改为右下角浮动卡片样式（仅样式，后端未动）；已合并 main（`aa6a182`）。
+Agent 面板已支持 Codex 与 Claude Code 双后端（含独立会话保留、模型选择、流式回复、文档引用与工具审批），尚未提交。
 
 ## 已完成
+
+- 2026-11-29 15:54 Agent 面板接入 Claude Code CLI 并支持双后端切换：`src/agent/backend.rs` 抽取共享 `Control`/`Event`/`Client`/`Backend` 分发；`src/agent/claude.rs` 接入 `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio --permission-mode default`，实现握手与模型目录读取（过滤 `default` 与重复项）、`set_model` 切换与恢复默认、忽略 `thinking_delta` 的流式文本输出、`can_use_tool` 审批（允许时回传 `updatedInput`）及 `interrupt` 中断抑制报错；`src/agent.rs` 头部改为 `Codex` / `Claude Code` 切换下拉并各自保留独立会话上下文（`+` 仅重置当前后端，切换目录重置全部会话）；`crates/core/src/store.rs` 的 `Settings` 新增 `agent_backend` 持久化字段。同步更新 `docs/ARCHITECTURE.md`、`README.md`、`CONTRIBUTING.md` 及 `tools/harness/agent_panel.py`。
 
 - 2026-11-28 22:06 Agent 面板改为右下角浮动卡片：宽 420（窄窗自动收窄至下限 240）、高最多 580（矮窗随可用高度裁剪），覆盖在正文上；头部为头像、标题、「已连接」标签、新会话（`+`）和收起（`−`）；用户消息为右侧灰色气泡，AI 回复带头像；输入框为圆角 `Textarea`，下方同一行为工作目录、模型选择和 28 px 圆角发送／停止图标按钮（空输入禁用）；右下角 44 px 头像按钮负责展开收起并拦截穿透点击。去掉面板拖拽宽度、顶栏右上角入口和正文宽度避让；专注模式、画板和版本历史打开时自动隐藏入口和卡片并保留会话；全部组件迁至 `design` token 与滚动条；新增并按 `docs/ICONS.md` 规范修正自绘 `arrow-up` 图标。头像暂用应用图标；标题无会话下拉，因后端尚无多会话；左下为工作目录而非「添加上下文」。修正主合并遗留的 `new_document_window` 调用参数。`agent_width` 设置项保留以兼容旧配置但不再写入。
 - 2026-11-26 解决 main（`4a2158a`）合并冲突：`src/app.rs` 顶栏在专注模式下改用 `focus_bar`，否则用保留 Agent 面板宽度避让的 `top_bar`；窗口控件随专注条淡出并保留 Agent 面板拖拽把手；专注模式下隐藏浮在页面上的 Agent 展开按钮。`src/agent.rs` 的界面回放 `home` 阶段适配被移除的主页，改用 `View::Default`。Release workspace 测试、两种配置 Clippy、中英文指南往返及 Agent 面板界面回放通过，尚未创建合并提交。
@@ -25,7 +27,6 @@ Agent 面板第一版已实现，并已改为右下角浮动卡片样式（仅�
 - `src/agent.rs` 负责 GPUI 面板，`src/agent/codex.rs` 负责子进程与协议；文档内核不承载 Agent 逻辑。
 - 补充使用说明、架构说明、协议回归测试和模拟 Agent 的界面回放。
 - 上一轮本地 Apple Silicon DMG：`dist-release.local-233b3_rl/quiet-md-0.1.11-agent-preview-macos-arm64.dmg`，应用名为 Quiet.md Preview，临时签名、未公证，关闭 `devtools`；尚不含右上角入口调整。
-- 最新 Preview Apple Silicon DMG：`dist-release.local-c08rodqb/quiet-md-0.1.11-agent-preview-macos-arm64.dmg`，包含仅 AI 回复 Markdown 渲染、面板手工调宽和当前文档自动引用；模型选择位于输入框上方，目录与发送／停止位于输入框下方，临时签名、未公证，关闭 `devtools`。
 
 ## 进行中
 
@@ -33,7 +34,7 @@ Agent 面板第一版已实现，并已改为右下角浮动卡片样式（仅�
 
 ## 待办
 
-- 接入 Claude Code、Pi，分别保留会话上下文。
+- 接入 Pi，保留各后端独立会话上下文。
 - Agent 修改当前笔记时的保存与外部变更协调，待单独设计。
 - Windows、Linux 实机验证；跨重启恢复聊天记录尚未实现，当前只记忆工作目录。
 - 重拍指南桌面截图：`shared-mock/guides/shots/shots.sh` 本机运行失败，现有截图未修改。
@@ -44,6 +45,8 @@ Agent 面板第一版已实现，并已改为右下角浮动卡片样式（仅�
 - 指南重拍脚本的桌面捕获返回 `CGWindowListCreateImage returned null`，且系统返回的壁纸路径已失效；需要可用的系统屏幕捕获环境。面板本身已使用应用内部截图回放验证。
 
 ## 最近验证
+
+- 2026-11-29 15:54 Claude Code 接入与双后端完整检查：Release workspace 测试（`MACOSX_DEPLOYMENT_TARGET=13.0`、`gpui_platform/runtime_shaders`，沙箱外）1407 项通过、0 项失败、11 项忽略（含 6 项新增 `agent::claude::tests` 单测与 `settings_keep_agent_and_folder_look`、`l10n` 检查）；普通与 `devtools` 两种配置 Release Clippy（`--workspace --all-targets --features gpui_platform/runtime_shaders -- -D warnings`）零警告；`python3 tools/harness/agent_panel.py`（沙箱外）全套场景通过，覆盖 `Claude Code` 响应、模型切换、`can_use_tool` 允许／拒绝、`interrupt` 中断、切回 `Codex` 保持同一线程及 `agent_backend` 持久化并核对截图；`agent::claude::tests::live_claude_round_trip -- --ignored`（沙箱外，本机 `claude 2.1.332`）两轮引用文档往返通过（11.92 s）。`git diff --check` 无空白错误，无残留 `quiet_md` 进程。
 
 - 2026-11-28 22:48 本地 Apple Silicon DMG：`dist-release.local.VwWdTG/quiet-md-0.2.0-macos-arm64-unsigned.dmg`（20,098,940 字节，SHA-256 `945a8d2236e7cc6b2044af41f8d644abae0abac9fe6fd9f11a1f172bdcee0311`），使用 `dist` profile、关闭 `devtools`、启用 `gpui_platform/runtime_shaders`、ad-hoc 临时签名（未公证）。`plutil -lint`、`codesign --verify --deep --strict`、`hdiutil verify`、只读挂载验证与 `/Applications` 软链、`quiet --version`（`quiet 0.2.0`）及独立临时 `QUIET_MD_HOME` 启动存活 3 秒冒烟测试均通过，随后清理临时库并确认无残留 `quiet_md` 进程。
 

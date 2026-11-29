@@ -1,48 +1,15 @@
 //! Codex App Server over stdio. Only this module owns the child process.
 
+use super::backend::{Client, Control, Event, Model, OwnedChild, find_executable};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
-pub enum Control { Send(String, Option<String>), ListModels, Stop, Decide(Value, bool), Shutdown }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Model { pub id: String, pub name: String }
-pub enum Event {
-    Models(Vec<Model>),
-    ModelError(String),
-    Delta(String, String),
-    Message(String, String),
-    Status(String),
-    Approval(Value, String),
-    Resolved(Value),
-    Error(String),
-    Done,
-    Exited,
-}
-
-pub struct Client { pub tx: Sender<Control>, pub rx: Receiver<Event>, worker: Option<std::thread::JoinHandle<()>> }
-impl Drop for Client {
-    fn drop(&mut self) {
-        let _ = self.tx.send(Control::Shutdown);
-        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
-    }
-}
-
-pub fn executable() -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    if let Some(home) = dirs::home_dir() { dirs.extend([home.join(".local/bin"), home.join(".cargo/bin")]); }
-    dirs.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
-    dirs.into_iter().map(|d| d.join(if cfg!(windows) { "codex.exe" } else { "codex" })).find(|p| p.is_file())
-}
-
-struct OwnedChild(Child);
-impl Drop for OwnedChild {
-    fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
-}
+pub fn executable() -> Option<PathBuf> { find_executable("codex", &[]) }
 
 pub fn start(bin: &Path, cwd: &Path) -> std::io::Result<Client> {
     let mut command = Command::new(bin);
@@ -92,7 +59,7 @@ pub fn start(bin: &Path, cwd: &Path) -> std::io::Result<Client> {
             if child.0.try_wait().ok().flatten().is_some() { let _ = events.send(Event::Exited); break }
         }
     });
-    Ok(Client { tx, rx, worker: Some(worker) })
+    Ok(Client::new(tx, rx, worker))
 }
 
 struct Protocol {

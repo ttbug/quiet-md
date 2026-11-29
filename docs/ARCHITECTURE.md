@@ -16,20 +16,20 @@ main.rs — window
        ├─ store.rs — library directories and .quiet/meta/ (see FORMAT.md) [core]
        ├─ meta.rs — FORMAT 5/6: metadata, deletions and hand order split by device, merged field by field [core]
        ├─ sidebar / folder_page / search / trash / tree / docmenu / docinfo / modes
-       ├─ agent::Panel — floating Codex chat card and independent working directory
+       ├─ agent::Panel — floating local agent chat card (Codex, Claude Code) and independent working directory
        └─ editor::Editor (view.rs) — open document
             └─ editor::Core (core.rs) — document, selection and undo stack [core]
 ```
 
 ## Local Agent panel
 
-`src/agent.rs` owns the collapsible GPUI panel; `src/agent/codex.rs` manages its Codex App Server subprocess and stdio JSON protocol. The document engine remains independent of Agent protocols.
+`src/agent.rs` owns the collapsible GPUI panel with independent per-backend conversation sessions; `src/agent/backend.rs` defines the shared control/event transport and backend dispatch; `src/agent/codex.rs` manages the Codex App Server subprocess and stdio JSON protocol; and `src/agent/claude.rs` manages the Claude Code CLI subprocess (`-p --input-format stream-json --output-format stream-json`). The document engine remains independent of Agent protocols.
 
-The floating card opens from the round avatar button in the lower-right corner with a fixed width, without shifting the note, and hides while focus mode, a board, or version history is open. Working directory selection, model selection, and send/stop controls share one row below the input. Replies render as read-only Markdown; user messages remain plain text.
+The floating card opens from the round avatar button in the lower-right corner with a fixed width, without shifting the note, and hides while focus mode, a board, or version history is open. A header selector switches between Codex and Claude Code while keeping each backend's conversation intact. Working directory selection, model selection, and send/stop controls share one row below the input. Replies render as read-only Markdown; user messages remain plain text.
 
 Opening the panel on a document adds a removable reference. Sending reads the latest editor buffer, including unsaved changes, and respects the current document when previewing history. References carry document text as Markdown context without uploading images or attachments.
 
-Model and directory selection apply to the local Codex session. The panel does not restore conversation history after restart. Tool actions and file changes require approval.
+Model selection applies to the active backend session, while directory selection resets active sessions and persists alongside the selected backend. The panel does not restore conversation history after restart. Tool actions and file changes require approval.
 
 ## Layers
 
