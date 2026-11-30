@@ -453,6 +453,7 @@ pub struct Workspace {
     pub preview: Option<crate::history::Preview>,
     /// 命名版本: the row's name being typed.
     pub version_rename: Option<crate::history::VersionRename>,
+    pub(crate) synced_note_generation: u64,
     pub list_scroll: ScrollHandle,
     pub search_scroll: ScrollHandle,
     /// Lowercased titles and bodies and the last query's hits, see [`crate::search::SearchCache`].
@@ -667,16 +668,26 @@ impl Workspace {
         // agent drawing) wrote to it; a file caught half written is read again next time.
         cx.spawn(async move |this, cx| {
             let bg = cx.background_executor().clone();
-            let shape = |dirs: Vec<(String, std::path::PathBuf)>| bg.spawn(async move { dirs.into_iter().map(|(k, d)| (k, crate::store::Store::shape_at(&d))).collect::<Vec<_>>() });
+            let shape = |mut previous: HashMap<std::path::PathBuf, crate::store::FolderShape>, dirs: Vec<(String, std::path::PathBuf)>| bg.spawn(async move {
+                let mut next = HashMap::new();
+                let mut shapes = Vec::with_capacity(dirs.len());
+                for (key, dir) in dirs {
+                    let mut folder = previous.remove(&dir).unwrap_or_default();
+                    shapes.push((key, folder.poll(&dir)));
+                    next.insert(dir, folder);
+                }
+                (next, shapes)
+            });
             let dirs = |cx: &mut AsyncApp| this.update(cx, |w, _| w.store.top_keys_dirs()).unwrap_or_default();
-            let mut last = shape(dirs(cx)).await;
+            let (mut folders, mut last) = shape(HashMap::new(), dirs(cx)).await;
             let mut last_file = None;
             loop {
                 bg.timer(Duration::from_secs(2)).await;
                 // A top-level folder gone from the disk leaves the sidebar (and nothing is written
                 // there any more); one that is back returns.
                 if this.update(cx, |w, cx| { let _s = crate::devtools::span("check-folders"); w.check_folders(cx) }).is_err() { break }
-                let now = shape(dirs(cx)).await;
+                let (next, now) = shape(folders, dirs(cx)).await;
+                folders = next;
                 let Ok(path) = this.update(cx, |w, _| w.current.as_ref()
                     .filter(|id| !w.store.file_task_busy() && !w.tree_writes_pending() && w.store.kind(id) != crate::store::DocKind::Table)
                     .and_then(|id| w.store.file_path(id))) else { break };
@@ -773,6 +784,7 @@ impl Workspace {
             history: None,
             preview: None,
             version_rename: None,
+            synced_note_generation: 0,
             list_scroll: ScrollHandle::new(),
             search_scroll: ScrollHandle::new(),
             search_cache: Default::default(),
@@ -942,8 +954,16 @@ impl Workspace {
         at.sort_by(|&a, &b| { let (a, b) = (&list[a as usize], &list[b as usize]); b.meta.modified.cmp(&a.meta.modified).then_with(|| a.id.cmp(&b.id)) });
         if at.iter().enumerate().any(|(i, &j)| i as u32 != j) {
             let list = self.entries.edit();
-            let mut old: Vec<Option<crate::store::Entry>> = std::mem::take(list).into_iter().map(Some).collect();
-            *list = at.into_iter().map(|j| old[j as usize].take().expect("each place once")).collect();
+            // at[dest] is the original slot to take. Walk each cycle once, marking settled slots.
+            for start in 0..at.len() {
+                let mut dest = start;
+                loop {
+                    let src = std::mem::replace(&mut at[dest], dest as u32) as usize;
+                    if src == start { break }
+                    list.swap(dest, src);
+                    dest = src;
+                }
+            }
         }
         self.sync_note_rows();
     }
@@ -1152,6 +1172,7 @@ impl Workspace {
         }
         // A 画板 opens straight into its board, over the whole window.
         editor.update(cx, |e, cx| { e.open_board_file(window, cx); e.open_table_file(window, cx); });
+        self.hold_visit(id);
         if let Some(m) = self.store.touch(id)
             && let Some(e) = self.entries.edit().iter_mut().find(|e| e.id == id) {
                 e.meta.opened = m.opened;

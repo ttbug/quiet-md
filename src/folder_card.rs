@@ -48,6 +48,14 @@ pub(crate) struct FolderCards {
     papers: RefCell<Papers>,
 }
 
+impl FolderCards {
+    /// The list draws only the rows in view: forget the places of rows scrolled away.
+    pub(crate) fn clear_row_bounds(&self) {
+        self.bounds.borrow_mut().clear();
+        self.slots.borrow_mut().clear();
+    }
+}
+
 /// Each folder's children (indices into the entries, in their order), and
 /// each card's papers and count by (folder, front paper). Looking for a
 /// card's papers walked every entry once per folder under it, each frame.
@@ -611,7 +619,9 @@ impl Workspace {
             let [x, y, ..] = d.rect.p;
             let landing = d.slots.get(d.target).and_then(|s| s.1).map(|b| [x - f32::from(b.left()), y - f32::from(b.top())]);
             self.settle_card_motion(&order.iter().map(String::as_str).collect::<Vec<_>>());
-            if let Some(p) = landing { self.folder_page.folders.motion.borrow_mut().insert(id.clone(), (Spring { p, v: [0.; 2], target: [0., 0.] }, Instant::now())); }
+            if let Some(p) = landing {
+                self.folder_page.folders.motion.borrow_mut().insert(id.clone(), (Spring::from_to(p, [0., 0.]), Instant::now()));
+            }
             self.folder_page.folders.drag = None;
             self.reorder_page_item(&id, before, cx);
             return;
