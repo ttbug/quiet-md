@@ -399,7 +399,7 @@ mod tests {
                 _ => {}
             }
         }
-        let context = crate::agent::DocumentContext { id: "synthetic".into(), title: "Synthetic reference".into(), markdown: "# Synthetic reference\n\nQUIET_AGENT_OK".into() };
+        let context = crate::agent::DocumentContext { id: "synthetic".into(), title: "Synthetic reference".into(), markdown: "# Synthetic reference\n\nQUIET_AGENT_OK".into(), path: None, library: None };
         let first = crate::agent::compose_prompt("Read the referenced document and reply with its exact token only. Do not use any tools.", &[context], &Default::default(), None).unwrap().prompt;
         for prompt in [first, "What exact token did you just reply? Reply with it only. Do not use any tools.".into()] {
             client.tx.send(Control::Send(prompt, None)).unwrap();

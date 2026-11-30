@@ -682,12 +682,12 @@ run("reference-limits", """
 check-agent-references setup
 check-agent-references oversize
 key enter
-wait 100
+wait 800
 check-agent-references check-oversize
 shot document-limit
 check-agent-references total-limit
 key enter
-wait 100
+wait 800
 check-agent-references check-total-limit
 shot final
 """, lib=limits_lib)
@@ -736,6 +736,15 @@ codex_switch_threads = [r for r in codex_all if r.get("method") == "turn/start" 
 assert len(codex_switch_threads) == 2 and codex_switch_threads[0]["params"]["threadId"] == codex_switch_threads[1]["params"]["threadId"], codex_switch_threads
 assert "markdown" in unwrap_prompt(codex_switch_threads[0]["params"]["input"][0]["text"])[1][0]
 assert unwrap_prompt(codex_switch_threads[1]["params"]["input"][0]["text"])[1] == []
+oversize_docs = next(d for text, d in writeback_requests if text == "oversize")
+assert len(oversize_docs) == 1 and oversize_docs[0].get("read_via_cli") is True and "markdown" not in oversize_docs[0], oversize_docs
+assert isinstance(oversize_docs[0].get("path"), str) and oversize_docs[0]["path"] and isinstance(oversize_docs[0].get("library"), str) and oversize_docs[0]["library"], oversize_docs
+assert oversize_docs[0]["chars"] > 20000, oversize_docs
+total_limit_docs = next(d for text, d in writeback_requests if text == "total-limit")
+assert len(total_limit_docs) == 3, total_limit_docs
+assert all("markdown" in d and "read_via_cli" not in d for d in total_limit_docs[:2]), total_limit_docs
+assert total_limit_docs[2].get("read_via_cli") is True and "markdown" not in total_limit_docs[2], total_limit_docs
+assert isinstance(total_limit_docs[2].get("path"), str) and total_limit_docs[2]["path"] and isinstance(total_limit_docs[2].get("library"), str) and total_limit_docs[2]["library"], total_limit_docs
 claude_settings = json.loads((claude_switch_lib / ".quiet/settings.json").read_text())
 assert claude_settings["agent_backend"] == "claude", claude_settings
 for record in [*codex_all, *claude_records]:

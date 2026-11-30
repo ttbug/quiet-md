@@ -6,6 +6,8 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 
 ## 已完成
 
+- 2026-11-30 超限文档引用自动降级为 CLI 按需读取：`src/agent/context.rs` 与 `src/agent.rs` 保留单篇 2 万、总内联 4 万字符预算，并在读取文档引用时附带磁盘文件路径（`file_path`）与非本地文件的所属笔记库根目录（`library`）。当磁盘文档引用超过单篇或总内联预算时不再阻断发送，自动降级为仅发送 `id`、`title`、`read_via_cli: true`、`library`、`path`、`chars` 的指针条目，省略 `markdown` 且不占用后续小文档的内联预算，会话 hash 缓存记为 `None` 以便后续缩短时恢复内联；`document_role` 说明 `read_via_cli=true` 时不得复用旧正文，应通过 `quiet` CLI 或直接读取路径获取内容。纯文本选区引用（无磁盘路径）超限仍保持报错并保留输入，不做截断。同步更新中英文 README、`docs/ARCHITECTURE.md` 与 `tools/harness/README.md`。
+
 - 2026-11-29 Agent 流式处理与空闲唤醒优化：每个后端一次 `poll` 最多应用 256 个事件，Delta 仅更新文本并标记变更，批次结束后每条变更消息解析一次 Markdown；仍使用全文解析，不视为增量解析器。UI 通过容量为 1 的异步通知通道按需唤醒，两个后端将 stdout 行与控制命令合并到同一阻塞接收通道，移除空闲时的 50 ms／15 ms 定时轮询；仅事件批次达到上限时延迟 16 ms 继续处理。显式声明已有依赖树中的 `async-channel`，并补齐在线测试所需的 `Duration` 导入。
 
 - 2026-11-29 面板接入笔记库 CLI 上下文：新增 `src/agent/tools.rs`，通过共用的 `agent_connect::bundled_cli` 定位应用旁的 CLI，向每个后端首次发送的提示词注入绝对 CLI 路径、可用库名称／路径、当前文档所属库和按需执行 `quiet guide` 的简短指引。检索通过显式 `--library` 指定库，工作目录保持独立，不依赖全局 PATH／skill，不自动安装或附加整库正文；CLI 或库元数据变化时更新，重连、新会话、错误与中断后补发，未变化时不重复注入。CLI 缺失／无可用库时上下文明示不可用，普通聊天仍可使用；未保存正文以文档引用为准，指引要求通过回复操作处理当前未保存内容。同步 README、架构和回放说明，无新增依赖。
@@ -55,6 +57,8 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 - 指南重拍脚本的桌面捕获返回 `CGWindowListCreateImage returned null`，且系统返回的壁纸路径已失效；需要可用的系统屏幕捕获环境。面板本身已使用应用内部截图回放验证。
 
 ## 最近验证
+
+- 2026-11-30 超限文档引用自动降级 CLI 读取验证：Release `agent::` 单测（`MACOSX_DEPLOYMENT_TARGET=13.0`、`gpui_platform/runtime_shaders`）28 项通过、0 项失败、2 项在线测试按原约定忽略（新增单篇超限降级且不挤占后续小文档预算、总量超限降级第 3 篇、内联/降级/恢复/移除多轮切换及库外本地文件用例）；默认与 `devtools` 两种配置 Release Clippy（`--workspace --all-targets -- -D warnings`）均零警告；带 `devtools` 构建并运行 `python3 tools/harness/agent_panel.py` 全套回归通过，核对 `oversize` 与 `total-limit` 实际协议包含 `read_via_cli: true`、`library`、`path`、`chars` 且无 `markdown`，无残留 `quiet_md` 进程；`git diff --check` 通过。
 
 - 2026-11-29 23:32 提交前完整检查：`scripts/check.sh` 全部通过。本机通过临时 Cargo 包装器仅为 workspace 命令补上已验证的 `gpui_platform/runtime_shaders`，独立 core 与 vendor-sync 按原配置运行，未修改检查脚本或 CI。Release workspace 测试 1416 项通过、0 项失败、11 项忽略；vendor-sync 9 项通过、1 项忽略；中英文指南往返各 1 项通过，指南资源字节一致性通过，普通与 `devtools` 两种 workspace 全 targets Release Clippy 均零警告。测试使用临时 `QUIET_MD_HOME`，未修改真实笔记。`git diff --check` 通过。
 

@@ -36,7 +36,7 @@ struct Message { id: String, role: Role, text: String, references: Vec<String>, 
 struct Reference { id: String, title: String }
 
 fn document_context(id: &str, doc: &crate::model::Document) -> DocumentContext {
-    DocumentContext { id: id.into(), title: crate::model::display_title(&doc.title.text), markdown: crate::markdown::export(doc, &Default::default()).text }
+    DocumentContext { id: id.into(), title: crate::model::display_title(&doc.title.text), markdown: crate::markdown::export(doc, &Default::default()).text, path: None, library: None }
 }
 
 /// The assistant's mark: dual sparkles on a round primary badge.
@@ -162,22 +162,31 @@ impl Panel {
 
     fn read_reference(&self, reference: &Reference, cx: &App) -> anyhow::Result<DocumentContext> {
         // Reopening a document creates a new Editor entity; prefer that live buffer.
+        let mut ctx = None;
         if let Some(workspace) = self.workspace.upgrade() {
             let w = workspace.read(cx);
             if w.current.as_deref() == Some(reference.id.as_str()) && let Some(editor) = &w.editor {
-                if let Some(preview) = &w.preview { return Ok(document_context(&reference.id, &preview.core.doc)) }
-                return Ok(document_context(&reference.id, &editor.read(cx).core.doc));
+                ctx = Some(if let Some(preview) = &w.preview { document_context(&reference.id, &preview.core.doc) }
+                    else { document_context(&reference.id, &editor.read(cx).core.doc) });
             }
         }
-        for window in cx.windows().into_iter().filter_map(|w| w.downcast::<crate::app::Workspace>()) {
-            let Ok(w) = window.read(cx) else { continue };
-            if w.current.as_deref() == Some(reference.id.as_str()) && let Some(editor) = &w.editor {
-                if let Some(preview) = &w.preview { return Ok(document_context(&reference.id, &preview.core.doc)) }
-                return Ok(document_context(&reference.id, &editor.read(cx).core.doc));
+        if ctx.is_none() {
+            for window in cx.windows().into_iter().filter_map(|w| w.downcast::<crate::app::Workspace>()) {
+                let Ok(w) = window.read(cx) else { continue };
+                if w.current.as_deref() == Some(reference.id.as_str()) && let Some(editor) = &w.editor {
+                    ctx = Some(if let Some(preview) = &w.preview { document_context(&reference.id, &preview.core.doc) }
+                        else { document_context(&reference.id, &editor.read(cx).core.doc) });
+                    break;
+                }
             }
         }
-        let doc = cx.global::<crate::shared_store::SharedStore>().load(&reference.id)?;
-        Ok(document_context(&reference.id, &doc))
+        let store = cx.global::<crate::shared_store::SharedStore>();
+        let mut ctx = match ctx { Some(ctx) => ctx, None => document_context(&reference.id, &store.load(&reference.id)?) };
+        ctx.path = store.file_path(&reference.id);
+        if store.local_path(&reference.id).is_none() {
+            ctx.library = store.top_of(&reference.id).and_then(|key| store.top_path(&key));
+        }
+        Ok(ctx)
     }
 
     fn reset_active(&mut self, cx: &mut Context<Self>) {
@@ -317,7 +326,7 @@ impl Panel {
             let result = self.workspace.upgrade().ok_or(tr("原文档已关闭", "The original document was closed"))
                 .and_then(|w| selection.validate(w.read(cx), cx));
             if let Err(e) = result { self.session_mut().error = Some(e.into()); cx.notify(); return }
-            documents.push(DocumentContext { id: selection.id.clone(), title: selection.title.clone(), markdown: selection.text.clone() });
+            documents.push(DocumentContext { id: selection.id.clone(), title: selection.title.clone(), markdown: selection.text.clone(), path: None, library: None });
         }
         for reference in self.references.iter().filter(|_| self.selection.is_none()) {
             match self.read_reference(reference, cx) {
@@ -771,18 +780,28 @@ pub(crate) fn check_references(phase: &str, cx: &mut App) {
                 }).collect()
             };
             handle.update(cx, |_, window, cx| panel.update(cx, |p, cx| {
+                p.directory = Some(std::env::current_dir().unwrap());
                 p.open = true;
                 p.references = references;
                 p.input.update(cx, |f, cx| f.set_text(phase, cx));
                 window.focus(&p.input.focus_handle(cx), cx);
             })).unwrap();
         }
-        "check-oversize" | "check-total-limit" => {
+        "check-oversize" => {
             let p = panel.read(cx);
-            assert!(p.session().error.as_ref().is_some_and(|e| e.contains("limit")));
-            assert_eq!(p.input.read(cx).text, phase.strip_prefix("check-").unwrap());
-            assert!(!p.session().busy && p.session().client.is_none());
-            assert!(p.session().sent_references.is_empty());
+            assert!(p.session().error.is_none());
+            assert!(p.input.read(cx).text.is_empty());
+            assert!(!p.session().busy && p.session().client.is_some());
+            assert_eq!(p.session().sent_references.get(&qa.a), Some(&None));
+        }
+        "check-total-limit" => {
+            let p = panel.read(cx);
+            assert!(p.session().error.is_none());
+            assert!(p.input.read(cx).text.is_empty());
+            assert!(!p.session().busy && p.session().client.is_some());
+            assert_eq!(p.session().sent_references.len(), 3);
+            assert_eq!(p.session().sent_references.values().filter(|h| h.is_some()).count(), 2);
+            assert_eq!(p.session().sent_references.values().filter(|h| h.is_none()).count(), 1);
         }
         "check-missing" => {
             let p = panel.read(cx);
