@@ -345,6 +345,15 @@ impl Panel {
             Ok(prepared) => prepared,
             Err(e) => { self.session_mut().error = Some(e); cx.notify(); return }
         };
+        for &index in &prepared.pointers {
+            let doc = &documents[index];
+            let saved = cx.global::<crate::shared_store::SharedStore>().load(&doc.id).map(|saved| document_context(&doc.id, &saved));
+            if !saved.is_ok_and(|saved| saved.title == doc.title && saved.markdown == doc.markdown) {
+                self.session_mut().error = Some(format!("{}「{}」：{}", tr("无法按路径读取当前引用", "Cannot read the current reference from disk"), doc.title,
+                    tr("磁盘版本无法读取或与当前正文不一致。请先保存文档，再发送。", "The disk version cannot be read or differs from the current text. Save the document before sending.")));
+                cx.notify(); return;
+            }
+        }
         if !self.connect(cx) { return }
         let backend = self.backend;
         let model = self.session().selected_model.clone();
@@ -786,6 +795,17 @@ pub(crate) fn check_references(phase: &str, cx: &mut App) {
                 p.input.update(cx, |f, cx| f.set_text(phase, cx));
                 window.focus(&p.input.focus_handle(cx), cx);
             })).unwrap();
+        }
+        "check-oversize-unsaved" => {
+            let p = panel.read(cx);
+            assert!(p.session().error.as_ref().is_some_and(|e| e.contains("Save the document before sending")));
+            assert_eq!(p.input.read(cx).text, "oversize");
+            assert!(p.session().client.is_none());
+            assert!(p.session().sent_references.is_empty());
+        }
+        "save-oversize" => {
+            let doc = current_editor.read(cx).core.doc.clone();
+            handle.update(cx, |w, _, _| { w.store.save(&qa.a, &doc).unwrap(); }).unwrap();
         }
         "check-oversize" => {
             let p = panel.read(cx);

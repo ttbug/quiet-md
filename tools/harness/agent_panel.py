@@ -682,6 +682,10 @@ run("reference-limits", """
 check-agent-references setup
 check-agent-references oversize
 key enter
+wait 100
+check-agent-references check-oversize-unsaved
+check-agent-references save-oversize
+key enter
 wait 800
 check-agent-references check-oversize
 shot document-limit

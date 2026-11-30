@@ -24,7 +24,7 @@ FDL_BIN=/other/quiet_md python3 tools/harness/run.py my.txt
 
 `check-agent-writeback <阶段>` 同时覆盖选区菜单「问 AI」、清除旧会话与全文引用、快捷指令填入后手动发送、实际协议仅带选区、移动光标后替换原选区、一次撤销／重做、Markdown 插入，以及原文变化、关闭重开、切换文档、只读和历史视图的回写保护。
 
-引用回放核对实际协议中的正文去重、修改后补发、移除时的空清单、错误重试和断线重连补发，以及 Codex／Claude 独立缓存；`reference-limits` 场景验证单篇超限或超过总内联预算时自动降级为携带文档 ID、库路径与文件路径的 `read_via_cli` 引用并正常发送，不阻断对话且保留剩余预算给小文档。单测另外覆盖 Unicode 字符边界、选区超限拦截、改名、同名不同 ID、降级／恢复内联切换、库外本地文件、移除后重加和会话重置。
+引用回放核对实际协议中的正文去重、修改后补发、移除时的空清单、错误重试和断线重连补发，以及 Codex／Claude 独立缓存；`reference-limits` 场景先验证未保存的超限正文被拦截且保留输入，保存后单篇超限或超过总内联预算时降级为携带文档 ID、库路径与文件路径的 `read_via_cli` 引用并正常发送，保留剩余预算给小文档。单测另外覆盖 Unicode 字符边界、选区超限拦截、改名、同名不同 ID、降级／恢复内联切换、库外本地文件、移除后重加和会话重置。
 
 `library-tools` 场景通过 `check-agent-library` 在临时库创建未引用的测试笔记，让模拟 Codex 和 Claude 根据实际收到的 `quiet_library` 信息调用真实 `quiet guide`／`quiet find --library`，验证工作目录与库无关、无需 PATH 中存在 `quiet`、带空格的绝对路径、增加第二个库后的上下文更新，以及每后端首次注入后不重复发送。运行前同时构建 app 和 CLI：`cargo build --release --workspace --features devtools`（本机需要时另加 `gpui_platform/runtime_shaders`）。不使用真实模型或真实笔记库。
 

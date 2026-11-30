@@ -10,7 +10,7 @@ pub(super) const MAX_REFERENCE_CHARS: usize = 40_000;
 pub(super) type SentReferences = HashMap<String, Option<[u8; 32]>>;
 
 pub(super) struct DocumentContext { pub id: String, pub title: String, pub markdown: String, pub path: Option<PathBuf>, pub library: Option<PathBuf> }
-pub(super) struct Prepared { pub prompt: String, pub hashes: SentReferences }
+pub(super) struct Prepared { pub prompt: String, pub hashes: SentReferences, pub pointers: Vec<usize> }
 
 #[derive(serde::Serialize)]
 struct Reference<'a> {
@@ -32,12 +32,14 @@ pub(super) fn compose_prompt(text: &str, documents: &[DocumentContext], sent: &S
     let mut total = 0;
     let mut hashes = SentReferences::new();
     let mut references = vec![];
-    for doc in documents {
+    let mut pointers = vec![];
+    for (index, doc) in documents.iter().enumerate() {
         let size = doc.title.chars().count() + doc.markdown.chars().count();
         let over_doc = size > MAX_DOCUMENT_CHARS;
         let over_total = !over_doc && total + size > MAX_REFERENCE_CHARS;
         if over_doc || over_total {
             if doc.path.is_some() || doc.library.is_some() {
+                pointers.push(index);
                 references.push(Reference {
                     id: &doc.id, title: &doc.title, markdown: None, read_via_cli: Some(true),
                     library: doc.library.as_deref(), path: doc.path.as_deref(), chars: Some(size),
@@ -73,7 +75,7 @@ pub(super) fn compose_prompt(text: &str, documents: &[DocumentContext], sent: &S
         if let Some(tools) = tools { prompt["quiet_library"] = tools.prompt(); }
         prompt.to_string()
     };
-    Ok(Prepared { prompt, hashes })
+    Ok(Prepared { prompt, hashes, pointers })
 }
 
 #[cfg(test)]
@@ -158,6 +160,7 @@ mod tests {
         assert!(refs[1].get("read_via_cli").is_none());
         assert_eq!(prepared.hashes.get("big"), Some(&None));
         assert!(prepared.hashes.get("small").unwrap().is_some());
+        assert_eq!(prepared.pointers, [0]);
     }
 
     #[test]
@@ -177,6 +180,7 @@ mod tests {
         assert_eq!(refs[2]["path"], "/lib/D3.xml");
         assert!(prepared.hashes["d1"].is_some() && prepared.hashes["d2"].is_some());
         assert_eq!(prepared.hashes["d3"], None);
+        assert_eq!(prepared.pointers, [2]);
     }
 
     #[test]
