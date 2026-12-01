@@ -60,6 +60,10 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 
 ## 最近验证
 
+- 2026-12-01 本地 Apple Silicon DMG：`dist-release.YUoAsW/quiet-md-0.2.1-macos-arm64-unsigned.dmg`，18,915,269 字节，SHA-256 `9fe1334bfc920ca31066ebdd63d307a7fe08a45282db1fbec7a13227bcdd4a77`。使用 `dist` profile、关闭 `devtools`、启用 `gpui_platform/runtime_shaders`；ad-hoc 签名、未公证，仅供本地验收。脚本完成签名、镜像完整性和只读挂载验证；SHA-256、主程序及 CLI 的 arm64 架构、`quiet --version` 与临时笔记库中的 9 项应用自检通过。
+
+- 2026-11-30 本地 Apple Silicon DMG：`dist-release.vVwQFF/quiet-md-0.2.0-macos-arm64-unsigned.dmg`（18,995,798 字节，SHA-256 `bdbe5e58c4b8b1fb2fdbdb92e06b6f1e9066dd18def0cb02f9865d677cc8b84c`）。按用户确认使用 `dist` profile、关闭 `devtools`、启用 `gpui_platform/runtime_shaders`，ad-hoc 临时签名、未公证，仅供本地验收。`scripts/release.sh` 完成 Info.plist、应用与 DMG 签名、镜像完整性、只读挂载及 Applications 入口验证；DMG／更新 ZIP 的 SHA-256、主程序与 CLI 的 arm64 架构、`quiet --version` 均通过。`scripts/self-test-macos.sh` 在本次临时库中运行的 9 项应用自检全部通过，报告保存在产物目录 `self-test/report.json`；保留旧包、已安装应用和真实文档库，未公开发布。
+
 - 2026-11-30 提交前完整检查：沙箱外 `scripts/check.sh` 全部通过；使用临时 Cargo 包装器仅为 workspace 检查启用 `gpui_platform/runtime_shaders`，测试文档库为 `/private/tmp` 下的临时目录，未修改脚本或构建配置。Release workspace 测试、vendor-sync 测试、中英文指南往返与资源一致性检查、普通及 `devtools` Release Clippy 均通过。沙箱内同一脚本的存储目录和本地 HTTP 用例因 `Operation not permitted` 失败，沙箱外复跑通过。
 
 - 2026-11-30 超长引用磁盘一致性验证：Release `agent::` 单测 28 项通过、0 项失败、2 项在线测试按原约定忽略；`devtools` 配置 Release workspace 全 targets Clippy 零警告；重建 Release 应用后，沙箱外 `python3 tools/harness/agent_panel.py` 全套回放通过，新增场景确认未保存的超限正文阻止发送、保留输入且不启动后端，保存后同一输入发送 `read_via_cli` 指针，原有总量超限降级仍通过。`git diff --check` 通过，无残留测试应用进程。首次沙箱内 GUI 回放启动超时；首次沙箱外回放运行了旧二进制，重建后的第一次回放在原有对话场景出现一次请求计数不符，复跑完整通过。
