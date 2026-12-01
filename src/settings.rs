@@ -1767,7 +1767,7 @@ impl Workspace {
                 self.select("quick-note-folder", open.into_iter().map(|r| r.1).collect(), at, move |w, i, cx| { let k = keys[i].clone(); w.set_pref(|p| p.quick_note_folder = k, cx) }, cx)).into_any_element());
         }
         // A new folder is made in the system's own open panel (its 新建文件夹 button), not here.
-        folders.push(row(tr("添加文件夹", "Add a folder"), Some(tr("电脑上的文件夹原位使用，显示在侧栏里；要新的文件夹，在选择窗口里新建。", "A folder on your computer is used in place and shows in the sidebar; for a new one, make it in the picker.").into()),
+        folders.push(row(tr("添加文件夹", "Add a folder"), Some(tr("原位使用电脑上的文件夹，直接编辑里面的文件，显示在侧栏里；要新的文件夹，在选择窗口里新建。", "Uses a folder on your computer where it is, editing its files directly, and shows it in the sidebar; for a new one, make it in the picker.").into()),
             button("open-folder", tr("添加…", "Add…")).on_click(cx.listener(|w, _, window, cx| w.open_folder_dialog(window, cx)))).into_any_element());
         div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap))
             .child(group("group-folders", Some(tr("文件夹", "Folders")), folders))
@@ -1810,7 +1810,7 @@ impl Workspace {
             .child(group("group-guide", None, vec![row(tr("开始指南", "Getting started"), desc(tr("把这个版本的开始指南放进一个新文件夹，已有的指南和文档不变。", "Puts this version’s guide in a new folder; your existing guides and documents stay as they are.")),
                 button("import-guide", tr("导入最新的开始指南", "Import the latest guide")).on_click(cx.listener(|w, _, window, cx| w.import_guides(window, cx)))).into_any_element()]))
             .child(group("group-repo", None, vec![row(tr("项目主页", "Project page"), Some(REPO.trim_start_matches("https://").into()),
-                button("open-repo", tr("打开", "Open")).on_click(|_, _, cx| crate::editor::open_link(cx, REPO))).into_any_element()]))
+                button("open-repo", tr("打开", "Open")).on_click(|_, _, cx| { crate::editor::open_link(cx, REPO); })).into_any_element()]))
             .into_any_element()
     }
 }
@@ -2640,6 +2640,10 @@ fn diagnostic_for(message: &str, english: bool) -> String {
         ("回收站目录读取不完整：{}", "Could not fully read the Trash directory: {}"),
         ("无法清理过期回收站文档 {}：{}", "Could not remove expired Trash document {}: {}"),
         ("回收站索引保存失败：{}", "Could not save Trash index: {}"),
+        ("无效的文档编号", "Invalid document ID"),
+        ("回收站中的这项内容指向文档库以外，未恢复", "This Trash item points outside the library and was not restored"),
+        ("恢复的文档原是文档库以外的文件，已放进文档库", "The restored document was a file outside the library; it was put in the library"),
+        ("上次未完成的格式升级留下的记录无效，没有按它清理（记录保留为 {}）", "The record left by an unfinished format upgrade is invalid and was not used for cleanup (kept as {})"),
         ("{}还在 iCloud 上没有下载，这次没有读取", "{} is still only in iCloud and wasn't read this time"),
         ("{}还在 iCloud 上没有下载，没有写入，以免覆盖其他设备的内容", "{} is still only in iCloud and wasn't written, so as not to overwrite another device's data"),
         ("这篇文档还在从 iCloud 下载，请稍后再打开", "This document is still downloading from iCloud. Open it again in a moment."),

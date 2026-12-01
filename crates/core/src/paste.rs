@@ -59,7 +59,7 @@ fn callout(n: &Handle, ctx: &Ctx) -> Block {
     if kids.is_empty() {
         kids.push(Block::text(""));
     }
-    Block::new(BlockKind::Callout { emoji: emoji.into(), bg, border, text_color: None }, RichText::default()).with_children(kids)
+    Block::new(BlockKind::Callout { emoji: emoji.into(), bg, border, text_color: None, md: None }, RichText::default()).with_children(kids)
 }
 
 /// Unmarked runs of text blocks are read as inline Markdown.
@@ -1117,8 +1117,8 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
                 sub.push(r);
                 i += 1;
             }
-            // Not in a Markdown file edited as itself: saving would rewrite `[!NOTE]`.
-            if let Some(b) = (!off.alt).then(|| md_callout(&sub, off)).flatten() { out.push(b); continue; }
+            // In a Markdown file edited as itself too: the callout keeps its `[!type]` (`md`) to be written back.
+            if let Some(b) = md_callout(&sub, off) { out.push(b); continue; }
             let kids = md_blocks(&sub, Off { quote: true, ..off }, None);
             if !kids.is_empty() {
                 out.push(Block::new(BlockKind::Quote, RichText::default()).with_children(kids));
@@ -1130,7 +1130,7 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             i += n;
             continue;
         }
-        if off.file && let Some((alt, src, width)) = image_line(body).map(|(a, s)| (md_inline(a).text, s.to_string(), None)).or_else(|| html_image_line(body)) {
+        if off.file && let Some((alt, src, width)) = image_line(body).map(|(a, s)| { let (a, w) = alt_width(a); (md_inline(a).text, s.to_string(), w) }).or_else(|| html_image_line(body)) {
             let caption = (off.alt && !alt.is_empty()).then_some(alt);
             let mut b = Block::new(
                 BlockKind::Image { src_kind: "src".into(), src, width, height: None, caption, crop: None },
@@ -1158,6 +1158,15 @@ fn image_line(s: &str) -> Option<(&str, &str)> {
     (!src.is_empty() && !inner.contains(')')).then_some((alt, src))
 }
 
+/// Obsidian's `![alt|300](…)` / `![alt|300x200](…)`: the alt without its size, and the width.
+pub fn alt_width(alt: &str) -> (&str, Option<f32>) {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some((a, size)) = alt.rsplit_once('|') else { return (alt, None) };
+    let (w, h) = size.split_once('x').map_or((size, None), |(w, h)| (w, Some(h)));
+    if !digits(w) || h.is_some_and(|h| !digits(h)) { return (alt, None) }
+    (a.trim_end(), w.parse::<f32>().ok().filter(|w| *w > 0.))
+}
+
 /// `<img src="…" alt="…" width="…">` filling the whole line, as GitHub
 /// READMEs and some editors write a picture: its alt, src and width in px
 /// (`auto`, percentages and the height are left to the picture itself).
@@ -1173,13 +1182,15 @@ fn html_image_line(s: &str) -> Option<(String, String, Option<f32>)> {
 }
 
 /// A quote that is really a callout: GitHub's / Obsidian's `[!NOTE] Title`
-/// first line (`+` / `-` folding ignored), or the `💡 text` our own Markdown
-/// export writes. Unknown `[!TYPE]`s still become a callout, with 💡.
+/// first line, or the `💡 text` our own Markdown export writes. Unknown
+/// `[!TYPE]`s still become a callout, with 💡. The type as written and its
+/// folding sign (`+` / `-`) are kept (`md`), the title is a bold first paragraph.
 fn md_callout(lines: &[&str], off: Off) -> Option<Block> {
     let first = lines.first()?.trim_start();
-    let (emoji, hue, title, rest) = if let Some(r) = first.strip_prefix("[!") {
+    let (emoji, hue, title, rest, md) = if let Some(r) = first.strip_prefix("[!") {
         let (ty, after) = r.split_once(']')?;
-        if ty.is_empty() || !ty.chars().all(|c| c.is_ascii_alphabetic() || c == '-') { return None; }
+        // Ending in `-` it could not be told from a folding sign when written back.
+        if ty.is_empty() || ty.ends_with('-') || !ty.chars().all(|c| c.is_ascii_alphabetic() || c == '-') { return None; }
         let (emoji, hue) = match ty.to_ascii_lowercase().as_str() {
             "note" | "info" | "todo" => ("ℹ️", "blue"),
             "abstract" | "summary" | "tldr" | "example" => ("📝", "purple"),
@@ -1192,20 +1203,26 @@ fn md_callout(lines: &[&str], off: Off) -> Option<Block> {
             "quote" | "cite" => ("💬", "gray"),
             _ => ("💡", "orange"),
         };
-        let title = after.trim_start_matches(['+', '-']).trim();
-        (emoji.to_string(), hue, (!title.is_empty()).then(|| title.to_string()), lines[1..].to_vec())
+        let fold = after.chars().next().filter(|c| matches!(c, '+' | '-'));
+        let title = after[fold.map_or(0, char::len_utf8)..].trim();
+        (emoji.to_string(), hue, (!title.is_empty()).then(|| title.to_string()), lines[1..].to_vec(), Some(format!("{ty}{}", fold.map(String::from).unwrap_or_default())))
     } else {
         // Our export: `> 💡 body`, first line only. Colours aren't exported: a new callout's.
         let (e, body) = first.split_once(' ')?;
         if !crate::emoji::TSV.lines().any(|l| l.split('\t').nth(2) == Some(e)) { return None; }
         let mut rest = lines.to_vec();
         rest[0] = body;
-        (e.to_string(), "orange", None, rest)
+        (e.to_string(), "orange", None, rest, None)
     };
     let mut kids = md_blocks(&rest, Off { quote: true, ..off }, None);
-    if let Some(t) = title { kids.insert(0, Block::new(BlockKind::Text, md_inline(&format!("**{t}**")))); }
+    if let Some(t) = title {
+        let mut t = md_inline(&t);
+        let n = t.len();
+        t.update_marks(0..n, |m| m.bold = true);
+        kids.insert(0, Block::new(BlockKind::Text, t));
+    }
     if kids.is_empty() { kids.push(Block::text("")); }
-    let kind = BlockKind::Callout { emoji, bg: Some(ColorName(format!("light-{hue}"))), border: Some(ColorName(hue.into())), text_color: None };
+    let kind = BlockKind::Callout { emoji, bg: Some(ColorName(format!("light-{hue}"))), border: Some(ColorName(hue.into())), text_color: None, md };
     Some(Block::new(kind, RichText::default()).with_children(kids))
 }
 
@@ -1449,6 +1466,13 @@ pub fn md_inline(s: &str) -> RichText {
             i += end;
             continue;
         }
+        // `[^id]`: a footnote reference; `[^id]:` opening the block is its definition, text.
+        if c == '[' && prev != Some('!') && let Some((id, n)) = footnote_ref(rest) && !(i == 0 && rest[n..].starts_with(':')) && !rest[n..].starts_with('(') {
+            flush(&mut plain, &mut out);
+            out.push(crate::editor::core::EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Footnote(id.to_string()))), ..Marks::default() });
+            i += n;
+            continue;
+        }
         if c == '[' && prev != Some('!') && let Some((inside, _)) = rest.strip_prefix("[[").and_then(|s| s.split_once("]]"))
             && !inside.contains(['[', ']', '\n']) {
             let (target, label) = inside.split_once('|').unwrap_or((inside, inside));
@@ -1578,6 +1602,20 @@ pub fn md_inline(s: &str) -> RichText {
     }
     flush(&mut plain, &mut out);
     out
+}
+
+/// `[^id]` at the start of `s`: the id and the bytes used. An id is what
+/// Obsidian and GFM take: no spaces or brackets.
+pub fn footnote_ref(s: &str) -> Option<(&str, usize)> {
+    let body = s.strip_prefix("[^")?;
+    let end = body.find(']')?;
+    let id = &body[..end];
+    (!id.is_empty() && !id.contains(|c: char| c.is_whitespace() || matches!(c, '[' | '^' | '\\'))).then_some((id, end + 3))
+}
+
+/// A footnote's definition line `[^id]: text`: its id.
+pub fn footnote_def(s: &str) -> Option<&str> {
+    footnote_ref(s).filter(|(_, n)| s[*n..].starts_with(':')).map(|(id, _)| id)
 }
 
 /// Offset of the `</u>` closing an opened `<u>`: nested pairs count, escapes
@@ -1737,18 +1775,18 @@ mod tests {
     fn markdown_callouts() {
         let md = |s: &str| docxml::serialize(&Document { blocks: super::markdown_to_blocks(s, Default::default()), ..Default::default() });
         let x = md("> [!WARNING]\n> Pass a pointer.\n");
-        assert!(x.contains("<callout emoji=\"⚠️\" background-color=\"light-yellow\" border-color=\"yellow\">\n  <p>Pass a pointer.</p>\n</callout>"), "{x}");
+        assert!(x.contains("<callout emoji=\"⚠️\" background-color=\"light-yellow\" border-color=\"yellow\" md-type=\"WARNING\">\n  <p>Pass a pointer.</p>\n</callout>"), "{x}");
         let x = md("> [!tip]- Folded title\n> body\n");
         assert!(x.contains("emoji=\"💡\"") && x.contains("<p><b>Folded title</b></p>\n  <p>body</p>"), "{x}");
         // What our own export writes comes back a callout.
         let x = md("> 🌰 nut\n");
         assert!(x.contains("<callout emoji=\"🌰\"") && x.contains("<p>nut</p>"), "{x}");
         // Plain quotes, and `[!x]` that is not a marker, stay quotes.
-        for q in ["> just a quote\n", "> [!] x\n", "> [!a b] x\n", "> :) hi\n"] { assert!(md(q).contains("<blockquote>"), "{q}: {}", md(q)); }
-        // A Markdown file edited as itself keeps its text.
+        for q in ["> just a quote\n", "> [!] x\n", "> [!a b] x\n", "> [!x-] x\n", "> :) hi\n"] { assert!(md(q).contains("<blockquote>"), "{q}: {}", md(q)); }
+        // A Markdown file edited as itself too, its type kept to be written back.
         let off = super::Off { file: true, alt: true, ..Default::default() };
-        let x = docxml::serialize(&Document { blocks: super::markdown_to_blocks("> [!NOTE]\n> x\n", off), ..Default::default() });
-        assert!(x.contains("<blockquote>"), "{x}");
+        let x = docxml::serialize(&Document { blocks: super::markdown_to_blocks("> [!NOTE]+\n> x\n", off), ..Default::default() });
+        assert!(x.contains("md-type=\"NOTE+\""), "{x}");
     }
 
     #[test]

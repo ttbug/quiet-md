@@ -651,6 +651,8 @@ impl Workspace {
                     && let Err(error) = this.store.recover_later(&ed.read(cx).core.doc) {
                     crate::logging::write(&format!("Could not preserve unsaved document: {error:#}"));
                 }
+                // What was written last stays a version, as when the page is left (#488).
+                if !this.unsaved && let Some(id) = &this.current { this.store.forget_loaded(id); }
                 async {}
             }),
         ];
@@ -1057,7 +1059,8 @@ impl Workspace {
         self.downloading = None;
         // The baseline is the library's, by id: a twin through a nested top-level folder (another library) sets its own.
         let shared = cx.windows().into_iter().filter(|w| w.window_id() != window.window_handle().window_id()).filter_map(|w| w.downcast::<Workspace>())
-            .any(|w| w.update(cx, |ws, _, _| ws.current.as_deref() == Some(id)).unwrap_or(false));
+            .any(|w| w.update(cx, |ws, _, _| ws.current.as_deref() == Some(id)).unwrap_or(false))
+            || !crate::table::note_editors(id, None).is_empty();
         let doc = match self.store.load_for_edit(id, shared) {
             Ok(d) => d,
             Err(e) => {
@@ -1486,7 +1489,31 @@ impl Workspace {
             .filter_map(|w| w.update(cx, |ws, _, _| {
                 // The same file listed through two nested top-level folders is one document (workspaces.md 2.6).
                 ws.current.as_deref().is_some_and(|c| ws.preview.is_none() && ws.store.same_file(c, id)).then(|| ws.editor.clone()).flatten()
-            }).ok().flatten()).collect()
+            }).ok().flatten())
+            // A 数据库's 记录详情 showing it as a note is one document with this page too (#488).
+            .chain(crate::table::note_editors(id, None)).collect()
+    }
+
+    /// The windows (but one being updated now) whose page is `id`'s file, with their editors: a note
+    /// open in a 数据库's 记录详情 is one document with them, as two windows on one page are (#488).
+    pub(crate) fn showing(id: &str, cx: &mut App) -> Vec<(Entity<Self>, Entity<Editor>)> {
+        cx.windows().into_iter().filter_map(|h| h.downcast::<Workspace>()).filter_map(|h| h.update(cx, |ws, _, cx| {
+            let ed = ws.editor.clone().filter(|_| ws.preview.is_none() && ws.current.as_deref().is_some_and(|c| ws.store.same_file(c, id)))?;
+            Some((cx.entity(), ed))
+        }).ok().flatten()).collect()
+    }
+
+    /// A note edited in 记录详情: each window showing it as a page takes the edit, as from a
+    /// sibling window (`sync_document`), and can save it if the note's panel closes first.
+    pub(crate) fn mirror_note(id: &str, core: &crate::editor::core::Core, cx: &mut App) {
+        for (ws, ed) in Self::showing(id, cx) {
+            ed.update(cx, |e, cx| e.receive_document(core, cx));
+            ws.update(cx, |ws, cx| {
+                for entry in ws.entries.edit().iter_mut().filter(|e| e.id == id) { entry.title = core.doc.title.text.clone(); entry.icon = core.doc.icon.clone(); }
+                ws.unsaved = true;
+                cx.notify();
+            });
+        }
     }
 
     /// 阅读位置: hand the open document's scroll offset to the library, so
@@ -1652,6 +1679,7 @@ impl Workspace {
                 peer.update(cx, install);
             }
         }
+        for ed in crate::table::note_editors(id, None) { ed.update(cx, |e, cx| e.receive_markdown(&core, cx)); }
     }
 
     /// Write the open document to disk if it has unsaved changes. False when
@@ -1779,6 +1807,8 @@ impl Workspace {
             }
         } else {
             let Some(id) = self.current.clone() else { return };
+            // The edits given up stay in 版本历史 (#488): the file changed elsewhere meanwhile, say.
+            if self.unsaved && let Some(ed) = &self.editor { let _ = self.store.with(Some(&id), |s| { s.keep_unsaved(&id, &ed.read(cx).core.doc); Ok(()) }); }
             match self.store.load_for_edit(&id, false) {
                 Ok(doc) => {
                     if self.store.is_markdown(&id) { self.adopt_external(&id, doc, cx); }

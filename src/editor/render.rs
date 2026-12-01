@@ -333,6 +333,7 @@ impl R<'_> {
             spec.color = Theme::todo_done();
             spec.strike_all = st.flag("done.strike");
         }
+        footnote_def_style(b, &mut spec, Theme::text_caption());
         spec
     }
 
@@ -382,7 +383,7 @@ impl R<'_> {
                     .child(self.blocks(&b.children, Env { quote: true, width: env.width - indent, ..env }, cx))
                     .into_any_element()
             }
-            BlockKind::Callout { emoji, bg, border, text_color } => {
+            BlockKind::Callout { emoji, bg, border, text_color, .. } => {
                 let bgc = bg.as_ref().and_then(|c| theme::callout_bg(&c.0)).unwrap_or(theme::c(craft::O50));
                 let bc = border.as_ref().and_then(|c| theme::callout_border(&c.0)).unwrap_or(theme::c(craft::O200));
                 let tc = text_color.as_ref().and_then(|c| theme::text_color(&c.0)).or(env.color);
@@ -481,8 +482,8 @@ impl R<'_> {
             BlockKind::Board(bd) => self.board_block(b, bd, cx),
             BlockKind::DataTable(t) => self.datatable_block(b, t, cx),
             BlockKind::File(f) => self.file(b, f, env, cx),
-            BlockKind::Table(t) if self.ghost => self.ghost_table(b, t, cx),
-            BlockKind::Table(t) => self.table(b, t, env.root, cx),
+            BlockKind::Table(t) if self.ghost => self.ghost_table(b, t, env.width, cx),
+            BlockKind::Table(t) => self.table(b, t, env.root, env.width, cx),
             BlockKind::Grid => self.grid(b, env, cx),
             BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
             BlockKind::Raw { tag, .. } => div()
@@ -1360,6 +1361,20 @@ impl Editor {
     }
 
     /// 放大 / 缩小's percentage in the note's corner.
+    /// ⌘-wheel (Ctrl off the Mac) or a pinch over the note, as `amount` steps of 放大 (up) or
+    /// 缩小: whole steps go to the window's ZoomInText / ZoomOutText, as ⌘+ and ⌘− do; a part
+    /// waits for the rest of the gesture, and turning back starts afresh (group report).
+    pub(super) fn zoom_gesture(&mut self, amount: f32, window: &mut Window, cx: &mut App) {
+        if amount == 0. { return }
+        if amount.signum() != self.zoom_acc.signum() { self.zoom_acc = 0. }
+        self.zoom_acc += amount;
+        while self.zoom_acc.abs() >= 1. {
+            let up = self.zoom_acc > 0.;
+            self.zoom_acc -= self.zoom_acc.signum();
+            if up { window.dispatch_action(Box::new(crate::zoom::ZoomInText), cx) } else { window.dispatch_action(Box::new(crate::zoom::ZoomOutText), cx) }
+        }
+    }
+
     pub fn show_zoom_badge(&mut self, pct: u32, cx: &mut Context<Self>) {
         self.zoom_badge = Some((pct, web_time::Instant::now()));
         cx.notify();
@@ -1544,6 +1559,11 @@ impl Editor {
         let probes = std::mem::take(&mut *self.probes.borrow_mut());
         let origin0 = self.content_origin.get();
         let zoom_badge = self.zoom_badge_el(window);
+        // 框选's box: the blocks' selected fill, edged.
+        let marquee = self.marquee_box().map(|b| {
+            let o = self.rel(b.origin);
+            div().absolute().left(o.x).top(o.y).w(b.size.width).h(b.size.height).rounded(px(2.)).bg(Theme::block_selected().opacity(0.5)).border_1().border_color(Theme::block_selected())
+        });
         let find_box = self.find_box(window, cx);
         if std::mem::take(&mut self.autoscroll) && self.reveal.is_none() {
             self.reveal = Some((Reveal::Caret, 0));
@@ -1634,6 +1654,24 @@ impl Editor {
                 if !read_only {
                     window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                 }
+                // ⌘-wheel (Ctrl off the Mac) and a pinch over the note zoom its text, as ⌘+ / ⌘−
+                // do, and never scroll it: a notch or `WHEEL_STEP` points of a trackpad, `PINCH_STEP`
+                // of a pinch is one step (a board or a 数据库 in front keeps its own).
+                const WHEEL_STEP: f32 = 48.;
+                const PINCH_STEP: f32 = 0.08;
+                let e = entity.clone();
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || !ev.modifiers.secondary(cx) || !bounds.contains(&ev.position) { return }
+                    cx.stop_propagation();
+                    let steps = match ev.delta { ScrollDelta::Lines(l) => l.y, ScrollDelta::Pixels(p) => f32::from(p.y) / WHEEL_STEP };
+                    e.update(cx, |ed, cx| ed.zoom_gesture(steps, window, cx));
+                });
+                let e = entity.clone();
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || !bounds.contains(&ev.position) { return }
+                    cx.stop_propagation();
+                    e.update(cx, |ed, cx| ed.zoom_gesture(ev.delta / PINCH_STEP, window, cx));
+                });
                 // Links point (`cursor: pointer`).
                 for h in &link_hitboxes {
                     window.set_cursor_style(CursorStyle::PointingHand, h);
@@ -1849,6 +1887,7 @@ impl Editor {
             .children(block_overlay)
             .children(image_layer)
             .children(zoom_badge)
+            .children(marquee)
             .children(find_box)
             .children(lightbox)
             .children(board)
@@ -1926,8 +1965,17 @@ fn spec_for_feishu(&self, b: &Block, env: Env) -> TextSpec {
             spec.color = Theme::todo_done();
             spec.strike_all = true;
         }
+        footnote_def_style(b, &mut spec, Theme::text_caption());
         spec
     }
+}
+
+/// A Markdown footnote's `[^id]: …` line: as footnotes are set, smaller (.875em) and in the caption colour.
+fn footnote_def_style(b: &Block, spec: &mut TextSpec, caption: Hsla) {
+    if b.kind != BlockKind::Text || fdl_core::paste::footnote_def(&b.text.text).is_none() { return }
+    spec.size *= 0.875;
+    spec.line_height *= 0.875;
+    spec.color = caption;
 }
 
 impl R<'_> {
@@ -1947,7 +1995,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
                 .child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).rounded(px(1.)).bg(Theme::quote_bar()))
                 .child(self.blocks(&b.children, Env { color: Some(Theme::text_caption()), quote: true, width: env.width - 14., ..env }, cx))
                 .into_any_element(),
-            BlockKind::Callout { emoji, bg, border, text_color } => {
+            BlockKind::Callout { emoji, bg, border, text_color, .. } => {
                 let bgc = bg.as_ref().and_then(|c| theme::callout_bg(&c.0)).unwrap_or(theme::c(0xfff5eb));
                 let bc = border.as_ref().and_then(|c| theme::callout_border(&c.0)).unwrap_or(theme::c(0xfed4a4));
                 let tc = text_color.as_ref().and_then(|c| theme::text_color(&c.0)).or(env.color);
@@ -2013,8 +2061,8 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
             BlockKind::Board(bd) => self.board_block(b, bd, cx),
             BlockKind::DataTable(t) => self.datatable_block(b, t, cx),
             BlockKind::File(f) => self.file(b, f, env, cx),
-            BlockKind::Table(t) if self.ghost => self.ghost_table(b, t, cx),
-            BlockKind::Table(t) => self.table(b, t, env.root, cx),
+            BlockKind::Table(t) if self.ghost => self.ghost_table(b, t, env.width, cx),
+            BlockKind::Table(t) => self.table(b, t, env.root, env.width, cx),
             BlockKind::Grid => self.grid(b, env, cx),
             BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
             BlockKind::Raw { tag, .. } => div()

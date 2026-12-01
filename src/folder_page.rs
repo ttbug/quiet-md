@@ -222,6 +222,7 @@ fn thumb_blocks(blocks: &[crate::model::Block], budget: &mut usize, depth: usize
                 crate::model::InlineKind::Button(button) => button.text.clone(),
                 crate::model::InlineKind::Reminder(reminder) => crate::editor::reminder::reminder_label(reminder, " "),
                 crate::model::InlineKind::DocLink(doc) => display_title(&doc.title).to_string(),
+                crate::model::InlineKind::Footnote(id) => format!("[{id}]"),
                 crate::model::InlineKind::Other { tag } => tag.clone(),
             }).map(|label| label.chars().take(160).collect::<String>());
             if let Some(inline) = &marks.inline { match &inline.kind {
@@ -292,7 +293,7 @@ fn thumb_block_in(b: &crate::model::Block, depth: usize, inherited: Hsla, quote:
         BlockKind::Column { .. } => node = node.flex_1(),
         BlockKind::Quote => node = node.relative().py(px(bs::QUOTE_PAD * s)).pl(px(bs::QUOTE_INSET * s))
             .child(div().absolute().left_0().top_0().bottom_0().w(px(bs::QUOTE_BAR * s)).rounded_full().bg(color)),
-        BlockKind::Callout { emoji, bg, border, text_color } => {
+        BlockKind::Callout { emoji, bg, border, text_color, .. } => {
             let tc = text_color.as_ref().and_then(|c| theme::text_color(&c.0)).map(bs::display_ink).unwrap_or(color);
             let mut body = div().flex_1().min_w_0().flex().flex_col();
             if depth < 8 { for (i, child) in b.children.iter().enumerate() {
@@ -553,6 +554,16 @@ pub(crate) fn sort_entries(v: &mut [Entry], order: Order) {
     v.sort_by(|a, b| order.cmp(a, b));
 }
 
+/// What a folder's page shows of `parent` (`None`: the top level), in `order`: the sidebar's
+/// `Tree::with_order` sorts the same rows with the same `Order`, so the two agree (#479).
+/// A folder's 正文 is the folder's own card, not one inside it.
+pub(crate) fn level_of(entries: &[Entry], parent: Option<&str>, order: Order) -> Vec<Entry> {
+    let notes: std::collections::HashSet<&str> = entries.iter().filter_map(|e| e.note.as_deref()).collect();
+    let mut v: Vec<Entry> = entries.iter().filter(|e| e.meta.parent.as_deref() == parent && !notes.contains(e.id.as_str())).map(crate::tree::face).collect();
+    sort_entries(&mut v, order);
+    v
+}
+
 /// How pages are ordered, as one value: the folder pages' setting, used there and by the
 /// sidebar's tree so both lists always agree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,7 +585,8 @@ impl Order {
         }
         let asc = |o: std::cmp::Ordering| if self.dir == SortDir::Asc { o } else { o.reverse() };
         let order = match self.field {
-            PageSort::Title => asc(a.title.cmp(&b.title)),
+            // As the Finder lists names: `第2章` before `第10章`, `apple` beside `Apple`.
+            PageSort::Title => asc(fdl_core::natural::cmp(&a.title, &b.title)),
             PageSort::Visited => asc(visited(a).cmp(&visited(b))),
             PageSort::Modified => asc(a.meta.modified.cmp(&b.meta.modified)),
             PageSort::Created => asc(a.meta.created.cmp(&b.meta.created)),
@@ -601,7 +613,7 @@ thread_local! {
 pub(crate) fn held_generation() -> u64 { HELD.with_borrow(|h| h.0) }
 
 /// `e` sorts by the visit it has now until released; one held already keeps the first.
-fn hold(e: &Entry) {
+pub(crate) fn hold(e: &Entry) {
     let t = visited(e);
     HELD.with_borrow_mut(|h| if !h.1.contains_key(&e.id) { h.1.insert(e.id.clone(), (e.meta.parent.clone(), t)); h.0 += 1; });
 }
@@ -664,9 +676,7 @@ impl Workspace {
         let (key, order) = (self.list_key(), self.folder_page.order());
         let mut level = self.folder_page.level.borrow_mut();
         if let Some(l) = level.as_ref().filter(|l| l.key == key && l.order == order && l.parent.as_deref() == parent) { return l.entries.clone(); }
-        // A folder's 正文 is the folder's own card, not one inside it.
-        let notes: std::collections::HashSet<&str> = self.entries.iter().filter_map(|e| e.note.as_deref()).collect();
-        let entries = Rc::new(self.sorted_entries(self.entries.iter().filter(|e| e.meta.parent.as_deref() == parent && !notes.contains(e.id.as_str())).map(crate::tree::face).collect()));
+        let entries = Rc::new(level_of(&self.entries, parent, order));
         *level = Some(Level { key, parent: parent.map(str::to_string), order, entries: entries.clone() });
         entries
     }
@@ -739,12 +749,6 @@ impl Workspace {
         self.folder_page.folder_grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.folder_page.folder_list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
-    }
-
-    /// Mix folders and documents unless the user explicitly groups folders first.
-    fn sorted_entries(&self, mut v: Vec<Entry>) -> Vec<Entry> {
-        sort_entries(&mut v, self.folder_page.order());
-        v
     }
 
     fn thumb(&self, e: &Entry) -> Thumb {
@@ -1255,6 +1259,12 @@ mod sort_tests {
         assert_eq!(ids(&v), ["b", "a", "c"]);
         sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false });
         assert_eq!(ids(&v), ["c", "a", "b"]);
+        // By title as the Finder lists names: numbers by value, any case.
+        let mut v = vec![page("a", "第10章", 1, 1, 1, false), page("b", "第2章", 1, 1, 2, false), page("c", "banana", 1, 1, 3, false), page("d", "Apple", 1, 1, 4, false)];
+        sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(ids(&v), ["d", "c", "b", "a"]);
+        sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(ids(&v), ["a", "b", "c", "d"]);
     }
 
     #[test]

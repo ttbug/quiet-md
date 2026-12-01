@@ -289,6 +289,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
                 bg: e.attr("background-color").map(|s| ColorName(s.into())),
                 border: e.attr("border-color").map(|s| ColorName(s.into())),
                 text_color: e.attr("text-color").map(|s| ColorName(s.into())),
+                md: e.attr("md-type").filter(|t| !t.is_empty()).map(str::to_string),
             },
             RichText::default(),
         )
@@ -471,7 +472,7 @@ fn parse_table(e: &Element) -> Table {
                 rows[r][c] = TableCell {
                     blocks: non_empty(parse_blocks(&td.children)),
                     bg: td.attr("background-color").map(|s| ColorName(s.into())),
-                    valign: td.attr("vertical-align").map(str::to_string),
+                    valign: td.attr("vertical-align").filter(|v| matches!(*v, "top" | "center" | "middle" | "bottom")).map(str::to_string),
                     colspan: colspan as u32,
                     rowspan: rowspan as u32,
                 };
@@ -553,6 +554,7 @@ pub fn to_inline(kind: InlineKind) -> Inline {
             xml
         }
         InlineKind::DocLink(l) => format!("<cite type=\"doc\" doc-id=\"{}\" file-type=\"docx\">{}</cite>", esc_attr(&l.id), esc(&l.title)),
+        InlineKind::Footnote(id) => format!("<footnote-ref id=\"{}\"/>", esc_attr(id)),
         InlineKind::Other { tag } => format!("<{tag}/>"),
     };
     // Read back, so that both halves are exactly what a reload will give.
@@ -600,6 +602,7 @@ fn inline_of(e: &Element) -> Inline {
         "cite" if e.attr("type") == Some("doc") => {
             e.attr("doc-id").or_else(|| e.attr("href")).map(|id| InlineKind::DocLink(InlineDocLink { id: id.to_string(), title: code_text(&e.children) }))
         }
+        "footnote-ref" => e.attr("id").filter(|id| !id.is_empty()).map(|id| InlineKind::Footnote(id.to_string())),
         _ => None,
     };
     Inline { kind: kind.unwrap_or_else(|| InlineKind::Other { tag: e.name.clone() }), xml: serialize_el(e) }
@@ -881,7 +884,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             indent(s, depth);
             s.push_str("</blockquote>\n");
         }
-        BlockKind::Callout { emoji, bg, border, text_color } => {
+        BlockKind::Callout { emoji, bg, border, text_color, md } => {
             s.push_str(&format!("<callout emoji=\"{}\"", esc_attr(emoji)));
             if let Some(c) = bg {
                 s.push_str(&format!(" background-color=\"{}\"", esc_attr(&c.0)));
@@ -891,6 +894,9 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             }
             if let Some(c) = text_color {
                 s.push_str(&format!(" text-color=\"{}\"", esc_attr(&c.0)));
+            }
+            if let Some(t) = md {
+                s.push_str(&format!(" md-type=\"{}\"", esc_attr(t)));
             }
             s.push_str(">\n");
             write_blocks(&b.children, s, depth + 1);
@@ -1383,6 +1389,18 @@ mod tests {
         assert_eq!((f.name.as_str(), f.view), ("y.mp4", FileView::Card));
     }
 
+    /// A cell's 垂直对齐 is one of the four kept; anything else is not read.
+    #[test]
+    fn unknown_vertical_align_is_not_read() {
+        let cell = |v: &str| {
+            let doc = parse(&format!("<title>T</title><table><tbody><tr><td vertical-align=\"{v}\"><p>x</p></td></tr></tbody></table>")).unwrap();
+            let BlockKind::Table(t) = &doc.blocks[0].kind else { panic!("table expected") };
+            t.rows[0][0].valign.clone()
+        };
+        for v in ["top", "center", "middle", "bottom"] { assert_eq!(cell(v).as_deref(), Some(v)); }
+        for v in ["x;background:url(//e.x)", "middle&quot; onclick=&quot;x", "Middle", ""] { assert_eq!(cell(v), None, "{v}"); }
+    }
+
     /// Every block kind, in the canonical saved form: loading and saving it changes nothing.
     #[test]
     fn fixture_round_trips() {
@@ -1394,6 +1412,7 @@ mod tests {
         assert!(doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Code { .. }) && b.folded && b.text.text == "被折叠的代码"));
         let mermaid: Vec<bool> = doc.blocks.iter().filter_map(|b| match &b.kind { BlockKind::Code { lang, show_code, .. } if lang == "Mermaid" => Some(*show_code), _ => None }).collect();
         assert_eq!(mermaid, [false, true], "Mermaid blocks: the diagram by default, `view=\"code\"` for the source");
+        assert!(doc.blocks.iter().any(|b| b.text.spans().any(|(_, m)| m.inline.as_ref().and_then(|i| i.footnote()) == Some("1"))), "a footnote reference");
         let text = doc.plain_text();
         for s in ["被折叠的段落", "尾随空格 \n", "\n \n", "fn main() {\n    println!(\"<hi> & 'q'\");\n\n}", "a = 1\nb = 2", "\\frac{1}{2}", "空项下的段落", "画板 <&>"] {
             assert!(text.contains(s), "{s:?} missing from {text:?}");

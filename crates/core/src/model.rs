@@ -69,6 +69,9 @@ pub enum InlineKind {
     Button(InlineButton),
     Reminder(InlineReminder),
     DocLink(InlineDocLink),
+    /// `<footnote-ref id="1"/>`: a Markdown footnote reference `[^1]`, drawn
+    /// as a superscript that jumps to its `[^1]: …` line.
+    Footnote(String),
     /// Kept verbatim and shown as its text (`<cite type="user">`, ...).
     Other { tag: String },
 }
@@ -120,6 +123,13 @@ impl Inline {
     pub fn doc_link(&self) -> Option<&InlineDocLink> {
         match &self.kind {
             InlineKind::DocLink(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    pub fn footnote(&self) -> Option<&str> {
+        match &self.kind {
+            InlineKind::Footnote(id) => Some(id),
             _ => None,
         }
     }
@@ -444,6 +454,27 @@ impl Table {
         self.col_widths.len()
     }
 
+    /// A table nobody has sized: every column still at `DEFAULT_WIDTH`. It fills the text column
+    /// it sits in (as Feishu's do), following the page width; sizing a column fixes the others at
+    /// the widths they were drawn with (`Core::table_set_width`).
+    pub fn fits(&self) -> bool {
+        !self.col_widths.is_empty() && self.col_widths.iter().all(|w| *w == Self::DEFAULT_WIDTH)
+    }
+
+    /// The widths the table is drawn with in a text column `avail` wide: a fitting table's columns
+    /// share it equally in whole points (the last one takes what is left), never narrower than
+    /// `DEFAULT_WIDTH`, where they scroll as before; any other table's are its own.
+    pub fn widths_in(&self, avail: f32) -> Vec<f32> {
+        let n = self.col_widths.len();
+        if !self.fits() || avail.floor() <= n as f32 * Self::DEFAULT_WIDTH {
+            return self.col_widths.clone();
+        }
+        let each = (avail / n as f32).floor();
+        let mut w = vec![each; n];
+        w[n - 1] = avail.floor() - each * (n - 1) as f32;
+        w
+    }
+
     /// The visible cell whose span covers slot `(r, c)`.
     pub fn origin(&self, r: usize, c: usize) -> (usize, usize) {
         for or in (0..=r).rev() {
@@ -737,6 +768,9 @@ pub enum BlockKind {
         bg: Option<ColorName>,
         border: Option<ColorName>,
         text_color: Option<ColorName>,
+        /// Read from Markdown's `> [!tip]+ 标题`: the type as written and its folding sign
+        /// (`tip+`), written back so; DocxXML `md-type`. The title is the first paragraph, bold.
+        md: Option<String>,
     },
     Divider,
     Image {
@@ -1192,6 +1226,18 @@ mod tests {
         assert!(t.marks_at(3).bold);
         assert!(!t.marks_at(7).bold);
         assert!(t.marks_at(5).bold);
+    }
+
+    #[test]
+    fn unsized_tables_fill_their_column() {
+        let mut t = grid(2, 3);
+        assert!(t.fits());
+        assert_eq!(t.widths_in(700.5), vec![233., 233., 234.]);
+        assert_eq!(t.widths_in(250.), vec![100.; 3], "narrower than the defaults: as before, scrolling");
+        assert_eq!(t.widths_in(0.), vec![100.; 3]);
+        t.col_widths[1] = 160.;
+        assert!(!t.fits());
+        assert_eq!(t.widths_in(700.), vec![100., 160., 100.], "a sized table keeps its widths");
     }
 
     fn grid(nr: usize, nc: usize) -> Table {
