@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · 日本語 · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a>
+  <a href="../../README.md">English</a> · <a href="../../README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · 日本語 · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a>
 </p>
 
 <p align="center">
@@ -14,16 +14,16 @@
   <a href="https://github.com/s1dashu/quiet-md/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/s1dashu/quiet-md/ci.yml?branch=main&event=schedule&label=CI" alt="CI のステータス"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="macOS、Windows、Linux">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="Rust と GPUI で構築">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/s1dashu/quiet-md?color=green" alt="MIT ライセンス"></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/github/license/s1dashu/quiet-md?color=green" alt="MIT ライセンス"></a>
   <img src="https://img.shields.io/badge/status-beta-orange" alt="ベータ版">
 </p>
 
 <p align="center">
-  <a href="https://download.quiet.md/latest/quiet-md-macos-arm64.dmg"><img src="docs/images/download-macos.svg" height="56" alt="macOS 版をダウンロード"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-macos-arm64.dmg"><img src="../../docs/images/download-macos.svg" height="56" alt="macOS 版をダウンロード"></a>
   &nbsp;
-  <a href="https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe"><img src="docs/images/download-windows.svg" height="56" alt="Windows 版をダウンロード"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe"><img src="../../docs/images/download-windows.svg" height="56" alt="Windows 版をダウンロード"></a>
   &nbsp;
-  <a href="https://download.quiet.md/latest/quiet-md-x86_64.AppImage"><img src="docs/images/download-linux.svg" height="56" alt="Linux 版をダウンロード"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-x86_64.AppImage"><img src="../../docs/images/download-linux.svg" height="56" alt="Linux 版をダウンロード"></a>
 </p>
 
 <p align="center">
@@ -31,11 +31,11 @@
   <a href="#ダウンロード"><b>ダウンロード</b></a> ·
   <a href="#機能">機能</a> ·
   <a href="#パフォーマンス">パフォーマンス</a> ·
-  <a href="CONTRIBUTING.md">コントリビュート</a>
+  <a href="../../CONTRIBUTING.md">コントリビュート</a>
 </p>
 
 <p align="center">
-  <img src="docs/images/readme-home.webp" width="100%" alt="ドット絵の草原を背景にした Quiet。左のサイドバーにフォルダが並び、最上位フォルダのページでは各フォルダが画像入りのノートカードの束として表示されています。">
+  <img src="../../docs/images/readme-home.webp" width="100%" alt="ドット絵の草原を背景にした Quiet。左のサイドバーにフォルダが並び、最上位フォルダのページでは各フォルダが画像入りのノートカードの束として表示されています。">
 </p>
 
 > [!NOTE]
@@ -54,7 +54,7 @@
 ### 書く
 
 <p align="center">
-  <img src="docs/images/readme-write.webp" width="100%" alt="Quiet で開いた長いノート。見出し、インラインの数式、イオン濃度の表があります。">
+  <img src="../../docs/images/readme-write.webp" width="100%" alt="Quiet で開いた長いノート。見出し、インラインの数式、イオン濃度の表があります。">
 </p>
 
 見出し、リスト、ToDo、引用、コールアウト、段組み、セル結合できる表、シンタックスハイライト付きのコード、LaTeX 数式、画像、ファイル、カバー。書きながら Markdown のショートカットが使え、それ以外は `/` メニューにあります。別のノートをメンションするとリンクになり、相手のノートにはバックリンクが表示されます。データベースは単一選択、日付、数値、数式、ルックアップ、リンクなどのフィールドで記録を管理し、ビューで絞り込み・並べ替え・グループ化ができます。「メモ」列のセルはそれぞれ本物のノートです。「…」メニューには集中モード、タイプライターモード、段落フォーカスがあり、「表示」›「拡大」は本文だけを大きくします。
@@ -62,7 +62,7 @@
 ### 描く
 
 <p align="center">
-  <img src="docs/images/readme-board.webp" width="100%" alt="Quiet のボード。画像や地図が手書きのラベル、ボックス、つながった矢印とともに並んでいます。">
+  <img src="../../docs/images/readme-board.webp" width="100%" alt="Quiet のボード。画像や地図が手書きのラベル、ボックス、つながった矢印とともに並んでいます。">
 </p>
 
 ボードは Excalidraw から移植したホワイトボードです。図形、つながったままの矢印、フリーハンド、テキスト、付箋、フレーム、画像。ノートの中に置くことも、excalidraw.com で開ける `.excalidraw` ファイルとして保存することもできます。トラックパッドのピンチでズームでき、10,000 個の図形があってもなめらかに動きます。
@@ -79,9 +79,9 @@
 
 - **バージョン履歴**：ノートは保存のたびにスナップショットを残します（既定で 20 件、最大 30 件）。開くと変更箇所がその場でわかり、ワンクリックで復元でき、名前も付けられます。
 - **クイックノート**：macOS では、グローバルショートカット（既定は `⌥ Space`）でどのアプリの上にも小さなノートウィンドウを開けます。
-- **見た目**：Craft、Feishu、Notion、Obsidian の 4 つの組み込みスタイルに、それぞれダークモード付き。CSS で自作もできます（[docs/THEMES.md](docs/THEMES.md)）。インターフェースとドキュメントのフォントも選べます。
+- **見た目**：Craft、Feishu、Notion、Obsidian の 4 つの組み込みスタイルに、それぞれダークモード付き。CSS で自作もできます（[docs/THEMES.md](../../docs/THEMES.md)）。インターフェースとドキュメントのフォントも選べます。
 - **キー**：`⌘ /` ですべてのショートカットを表示でき、どれでも割り当てを変えたり消したりできます。Windows と Linux では ⌘ の代わりに Ctrl、⌥ の代わりに Alt を使います。
-- **コマンドラインとエージェント**：アプリに同梱のコマンドラインツール `quiet` で、Claude Code や Codex などの AI エージェントがアプリと同じエンジンでライブラリを読み書きできます。「設定 › エージェント」にはエージェントに渡す一文があり、エージェントが自分でセットアップします。macOS ではコマンドラインツールをワンクリックでインストールできます。詳しくは[英語版 README](README.md#work-with-agents) へ。
+- **コマンドラインとエージェント**：アプリに同梱のコマンドラインツール `quiet` で、Claude Code や Codex などの AI エージェントがアプリと同じエンジンでライブラリを読み書きできます。「設定 › エージェント」にはエージェントに渡す一文があり、エージェントが自分でセットアップします。macOS ではコマンドラインツールをワンクリックでインストールできます。詳しくは[英語版 README](../../README.md#work-with-agents) へ。
 - **言語**：英語、簡体字中国語、繁体字中国語、日本語、韓国語、スペイン語、フランス語、アラビア語、トルコ語。アラビア語は文字がつながり、右から左に表示されます。
 - **お掃除**：「設定 › ライブラリ」で、どのノートにも使われなくなった画像やファイルを見つけ、確認してから移動します。
 - **アップデート**：新しいバージョンは署名を検証したうえでアプリ内からインストールされます。自動確認はオフにできます。
@@ -106,11 +106,11 @@
 ## ダウンロード
 
 <p align="center">
-  <a href="https://download.quiet.md/latest/quiet-md-macos-arm64.dmg"><img src="docs/images/download-macos.svg" height="56" alt="macOS 版をダウンロード"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-macos-arm64.dmg"><img src="../../docs/images/download-macos.svg" height="56" alt="macOS 版をダウンロード"></a>
   &nbsp;
-  <a href="https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe"><img src="docs/images/download-windows.svg" height="56" alt="Windows 版をダウンロード"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe"><img src="../../docs/images/download-windows.svg" height="56" alt="Windows 版をダウンロード"></a>
   &nbsp;
-  <a href="https://download.quiet.md/latest/quiet-md-x86_64.AppImage"><img src="docs/images/download-linux.svg" height="56" alt="Linux 版をダウンロード"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-x86_64.AppImage"><img src="../../docs/images/download-linux.svg" height="56" alt="Linux 版をダウンロード"></a>
 </p>
 
 | プラットフォーム | パッケージ | 要件 |
@@ -122,7 +122,7 @@
 
 - **macOS**: `.dmg` を開き、Quiet を隣の「アプリケーション」へのショートカットにドラッグして、アプリケーションフォルダーから開きます。アプリとディスクイメージは Apple によって署名・公証されています。Releases ページの `.zip` は同じアプリで、アプリ内アップデートがダウンロードするものです。
 - **Windows**: インストーラーを実行します。デフォルトでは現在のユーザーだけにインストールされ、アンインストールしてもノートが削除されることはありません。初回の起動時に SmartScreen が表示された場合は、**詳細情報 → 実行** をクリックしてください。
-- **Linux**（試験的）: `chmod +x quiet-md-*.AppImage` を実行してから起動します。FUSE がない場合は `--appimage-extract-and-run` を付けてください。AppImage 0.1.10 以降はアプリ内更新に対応します。以前の Linux 版からは一度手動でインストールしてください。現在の対話的なテストは Wayland 上の Omarchy のみです。詳しくは [Linux の説明](CONTRIBUTING.md#linux-experimental)を参照してください。
+- **Linux**（試験的）: `chmod +x quiet-md-*.AppImage` を実行してから起動します。FUSE がない場合は `--appimage-extract-and-run` を付けてください。AppImage 0.1.10 以降はアプリ内更新に対応します。以前の Linux 版からは一度手動でインストールしてください。現在の対話的なテストは Wayland 上の Omarchy のみです。詳しくは [Linux の説明](../../CONTRIBUTING.md#linux-experimental)を参照してください。
 
 [quiet.md](https://quiet.md/?lang=en) からもダウンロードできます。すべてのリリースとその SHA-256 チェックサムは [GitHub Releases](https://github.com/s1dashu/quiet-md/releases) にあります。
 
@@ -146,11 +146,11 @@
 | Windows 版のインストーラー | 約 14 MB |
 | ランタイム | WebView なし、Electron なし、バックグラウンドサービスなし |
 
-<sub>Apple M5 Pro / 48 GiB、macOS 26.5、リリースビルド。測定方法と再現用のスクリプト：[docs/PERFORMANCE.md](docs/PERFORMANCE.md)。</sub>
+<sub>Apple M5 Pro / 48 GiB、macOS 26.5、リリースビルド。測定方法と再現用のスクリプト：[docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)。</sub>
 
 ## コントリビューター
 
-Quiet の開発に協力してくださったすべての方に感謝します。issue とプルリクエストを歓迎します。ビルド、テスト、コードの規約については [CONTRIBUTING.md](CONTRIBUTING.md) をご覧ください。
+Quiet の開発に協力してくださったすべての方に感謝します。issue とプルリクエストを歓迎します。ビルド、テスト、コードの規約については [CONTRIBUTING.md](../../CONTRIBUTING.md) をご覧ください。
 
 [![コントリビューター](https://raw.githubusercontent.com/s1dashu/quiet-md/contributors-assets/docs/images/contributors.svg?v=1)](https://github.com/s1dashu/quiet-md/graphs/contributors)
 
@@ -158,7 +158,7 @@ Quiet の開発に協力してくださったすべての方に感謝します�
 
 WeChat をお使いの方は、下の QR コードからユーザーグループに参加できます。Discord サーバーも近日公開予定です。
 
-<img src="docs/images/wechat-group.webp" alt="WeChat ユーザーグループ" width="200">
+<img src="../../docs/images/wechat-group.webp" alt="WeChat ユーザーグループ" width="200">
 
 ## 最近の更新
 
@@ -191,7 +191,7 @@ WeChat をお使いの方は、下の QR コードからユーザーグループ
 
 ## ライセンス
 
-コードは [MIT](LICENSE) のもとでライセンスされています。サードパーティーのコード、フォント、アセットは [THIRD_PARTY.md](THIRD_PARTY.md) に記載しています。
+コードは [MIT](../../LICENSE) のもとでライセンスされています。サードパーティーのコード、フォント、アセットは [THIRD_PARTY.md](../../THIRD_PARTY.md) に記載しています。
 
 次のものは MIT ライセンスの対象外で、フォークでは置き換える必要があります。
 

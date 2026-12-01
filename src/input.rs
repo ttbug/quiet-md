@@ -768,7 +768,7 @@ impl Render for TextField {
                     move |bounds, _, window, cx| {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                         if pointer_hidden {
-                            cx.hide_cursor_until_mouse_moves();
+                            crate::devtools::hide_cursor(cx);
                             let e = entity.clone();
                             window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, cx| {
                                 if phase == DispatchPhase::Bubble {

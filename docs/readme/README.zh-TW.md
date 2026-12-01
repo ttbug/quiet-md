@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · 繁體中文 · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a>
+  <a href="../../README.md">English</a> · <a href="../../README.zh-CN.md">简体中文</a> · 繁體中文 · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a>
 </p>
 
 <p align="center">
@@ -14,16 +14,16 @@
   <a href="https://github.com/s1dashu/quiet-md/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/s1dashu/quiet-md/ci.yml?branch=main&event=schedule&label=CI" alt="CI 狀態"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="macOS、Windows 與 Linux">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="以 Rust 與 GPUI 打造">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/s1dashu/quiet-md?color=green" alt="MIT 授權條款"></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/github/license/s1dashu/quiet-md?color=green" alt="MIT 授權條款"></a>
   <img src="https://img.shields.io/badge/status-beta-orange" alt="Beta 測試版">
 </p>
 
 <p align="center">
-  <a href="https://download.quiet.md/latest/quiet-md-macos-arm64.dmg"><img src="docs/images/download-macos.svg" height="56" alt="下載 macOS 版"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-macos-arm64.dmg"><img src="../../docs/images/download-macos.svg" height="56" alt="下載 macOS 版"></a>
   &nbsp;
-  <a href="https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe"><img src="docs/images/download-windows.svg" height="56" alt="下載 Windows 版"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe"><img src="../../docs/images/download-windows.svg" height="56" alt="下載 Windows 版"></a>
   &nbsp;
-  <a href="https://download.quiet.md/latest/quiet-md-x86_64.AppImage"><img src="docs/images/download-linux.svg" height="56" alt="下載 Linux 版"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-x86_64.AppImage"><img src="../../docs/images/download-linux.svg" height="56" alt="下載 Linux 版"></a>
 </p>
 
 <p align="center">
@@ -31,11 +31,11 @@
   <a href="#下載"><b>下載</b></a> ·
   <a href="#主要功能">主要功能</a> ·
   <a href="#效能表現">效能表現</a> ·
-  <a href="CONTRIBUTING.md">參與貢獻</a>
+  <a href="../../CONTRIBUTING.md">參與貢獻</a>
 </p>
 
 <p align="center">
-  <img src="docs/images/readme-home.webp" width="100%" alt="像素風草坡背景上的 Quiet：左側側邊欄列出資料夾，頂層資料夾頁將每個資料夾顯示成一疊附圖的筆記卡片。">
+  <img src="../../docs/images/readme-home.webp" width="100%" alt="像素風草坡背景上的 Quiet：左側側邊欄列出資料夾，頂層資料夾頁將每個資料夾顯示成一疊附圖的筆記卡片。">
 </p>
 
 > [!NOTE]
@@ -54,7 +54,7 @@
 ### 書寫
 
 <p align="center">
-  <img src="docs/images/readme-write.webp" width="100%" alt="在 Quiet 開啟的一篇長筆記，包含標題、行內公式與一張離子濃度表。">
+  <img src="../../docs/images/readme-write.webp" width="100%" alt="在 Quiet 開啟的一篇長筆記，包含標題、行內公式與一張離子濃度表。">
 </p>
 
 標題、清單、待辦事項、引文、提示框、分欄、可合併儲存格的表格、具語法醒目提示的程式碼、LaTeX 數學公式、圖片、附件與封面。邊寫邊用 Markdown 快速輸入，其餘的都在 `/` 選單裡。提及另一篇筆記即可建立連結，對方會列出反向引用。資料庫以單選、日期、數字、公式、查閱、關聯等欄位記錄資訊，檢視可以篩選、排序、分組，「筆記」欄的每一格都是一篇真實的筆記。「…」選單裡有專注模式、打字機模式和段落聚焦，「顯示」›「放大」只放大內文。
@@ -62,7 +62,7 @@
 ### 繪圖
 
 <p align="center">
-  <img src="docs/images/readme-board.webp" width="100%" alt="Quiet 裡的一塊白板：圖片與地圖排在一起，搭配手寫標註、方框與連接箭頭。">
+  <img src="../../docs/images/readme-board.webp" width="100%" alt="Quiet 裡的一塊白板：圖片與地圖排在一起，搭配手寫標註、方框與連接箭頭。">
 </p>
 
 白板移植自 Excalidraw：幾何圖形、始終相連的箭頭、手繪線條、文字、便利貼、畫框與圖片。可以放進筆記裡，也可以存成獨立的 `.excalidraw` 檔案，excalidraw.com 能直接開啟。用觸控式軌跡板雙指捏合即可縮放；一萬個圖形的白板依然流暢。
@@ -79,9 +79,9 @@
 
 - **版本紀錄**：每篇筆記在儲存時都會留下快照（預設 20 版，最多 30 版）。點開任一版就能在原處看到改了什麼，一鍵還原，也能為它命名。
 - **快速筆記**：在 macOS 上，全域快速鍵（預設 `⌥ Space`）會在任何應用程式上方開啟一個小筆記視窗。
-- **外觀**：內建 Craft、Feishu、Notion 與 Obsidian 四套樣式，每套皆有深色版本，也可以用 CSS 自行撰寫（見 [docs/THEMES.md](docs/THEMES.md)）。介面字型與文件字型都能選擇。
+- **外觀**：內建 Craft、Feishu、Notion 與 Obsidian 四套樣式，每套皆有深色版本，也可以用 CSS 自行撰寫（見 [docs/THEMES.md](../../docs/THEMES.md)）。介面字型與文件字型都能選擇。
 - **快速鍵**：按下 `⌘ /` 檢視所有快速鍵，每一組都能重新設定，也能清除。在 Windows 與 Linux 上，以 Ctrl 對應 ⌘、Alt 對應 ⌥。
-- **命令列與 Agent**：隨應用程式附帶的命令列工具 `quiet` 讓 Claude Code、Codex 等 AI Agent 讀寫你的文件庫，和你用的是同一個引擎。「設定 › Agent」提供一句話傳給 Agent，它會自己安裝好；macOS 上一鍵安裝命令列工具。詳見[英文 README](README.md#work-with-agents)。
+- **命令列與 Agent**：隨應用程式附帶的命令列工具 `quiet` 讓 Claude Code、Codex 等 AI Agent 讀寫你的文件庫，和你用的是同一個引擎。「設定 › Agent」提供一句話傳給 Agent，它會自己安裝好；macOS 上一鍵安裝命令列工具。詳見[英文 README](../../README.md#work-with-agents)。
 - **語言**：英文、簡體中文、繁體中文、日文、韓文、西班牙文、法文、阿拉伯文與土耳其文。阿拉伯文會正確連寫，由右至左排列。
 - **清理**：「設定 › 文件」能找出不再有任何筆記使用的圖片與檔案，確認後才會移出。
 - **更新**：新版本在應用程式內安裝，安裝前會驗證簽章。自動檢查可以關閉。
@@ -106,11 +106,11 @@
 ## 下載
 
 <p align="center">
-  <a href="https://download.quiet.md/latest/quiet-md-macos-arm64.dmg"><img src="docs/images/download-macos.svg" height="56" alt="下載 macOS 版"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-macos-arm64.dmg"><img src="../../docs/images/download-macos.svg" height="56" alt="下載 macOS 版"></a>
   &nbsp;
-  <a href="https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe"><img src="docs/images/download-windows.svg" height="56" alt="下載 Windows 版"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe"><img src="../../docs/images/download-windows.svg" height="56" alt="下載 Windows 版"></a>
   &nbsp;
-  <a href="https://download.quiet.md/latest/quiet-md-x86_64.AppImage"><img src="docs/images/download-linux.svg" height="56" alt="下載 Linux 版"></a>
+  <a href="https://download.quiet.md/latest/quiet-md-x86_64.AppImage"><img src="../../docs/images/download-linux.svg" height="56" alt="下載 Linux 版"></a>
 </p>
 
 | 平台 | 安裝套件 | 系統需求 |
@@ -122,7 +122,7 @@
 
 - **macOS**：打開 `.dmg`，將 Quiet 拖到旁邊的「應用程式」捷徑上，再從「應用程式」打開。應用程式與磁碟映像都已完成 Apple 簽章與公證。Releases 頁面上的 `.zip` 是同一個應用程式，供應用程式內更新下載。
 - **Windows**：執行安裝程式，預設僅為目前使用者安裝，解除安裝時絕不會刪除你的筆記。若首次啟動出現 SmartScreen 提示，請點選**其他資訊 → 仍要執行**。
-- **Linux**（實驗性）：執行 `chmod +x quiet-md-*.AppImage` 後即可啟動，若系統未安裝 FUSE 則加上 `--appimage-extract-and-run` 參數。AppImage 0.1.10 以上版本支援應用程式內更新，較舊的 Linux 版本需手動重新安裝一次，目前已在 Wayland 環境下的 Omarchy 完成互動實測，詳情請參閱 [Linux 說明](CONTRIBUTING.md#linux-experimental)。
+- **Linux**（實驗性）：執行 `chmod +x quiet-md-*.AppImage` 後即可啟動，若系統未安裝 FUSE 則加上 `--appimage-extract-and-run` 參數。AppImage 0.1.10 以上版本支援應用程式內更新，較舊的 Linux 版本需手動重新安裝一次，目前已在 Wayland 環境下的 Omarchy 完成互動實測，詳情請參閱 [Linux 說明](../../CONTRIBUTING.md#linux-experimental)。
 
 你也可以前往 [quiet.md](https://quiet.md/?lang=zh-Hant) 官方網站下載，所有發行版本與對應的 SHA-256 雜湊值皆公布於 [GitHub Releases](https://github.com/s1dashu/quiet-md/releases)。
 
@@ -146,11 +146,11 @@
 | Windows 安裝檔 | ~14 MB |
 | 執行時期環境 | 無 WebView、無 Electron、無背景常駐服務 |
 
-<sub>測試環境：Apple M5 Pro / 48 GiB，macOS 26.5，release 建置版本。測試方法與重現腳本請見 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。</sub>
+<sub>測試環境：Apple M5 Pro / 48 GiB，macOS 26.5，release 建置版本。測試方法與重現腳本請見 [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)。</sub>
 
 ## 參與貢獻
 
-感謝每一位協助打造 Quiet 的貢獻者。歡迎提交 Issue 與 Pull Request，建置流程、測試方式與程式碼規範請參閱 [CONTRIBUTING.md](CONTRIBUTING.md)。
+感謝每一位協助打造 Quiet 的貢獻者。歡迎提交 Issue 與 Pull Request，建置流程、測試方式與程式碼規範請參閱 [CONTRIBUTING.md](../../CONTRIBUTING.md)。
 
 [![Contributors](https://raw.githubusercontent.com/s1dashu/quiet-md/contributors-assets/docs/images/contributors.svg?v=1)](https://github.com/s1dashu/quiet-md/graphs/contributors)
 
@@ -158,7 +158,7 @@
 
 微信使用者可以掃描下方 QR Code，加入 Quiet 使用者群組。Discord 社群也即將推出。
 
-<img src="docs/images/wechat-group.webp" alt="微信使用者群組" width="200">
+<img src="../../docs/images/wechat-group.webp" alt="微信使用者群組" width="200">
 
 ## 近期更新
 
@@ -191,7 +191,7 @@
 
 ## 授權條款
 
-程式碼以 [MIT](LICENSE) 授權條款釋出，第三方程式碼、字型與素材清單詳列於 [THIRD_PARTY.md](THIRD_PARTY.md)。
+程式碼以 [MIT](../../LICENSE) 授權條款釋出，第三方程式碼、字型與素材清單詳列於 [THIRD_PARTY.md](../../THIRD_PARTY.md)。
 
 以下項目不包含在 MIT 授權範圍內，建立衍生分支（Fork）時請自行替換：
 

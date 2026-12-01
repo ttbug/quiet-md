@@ -60,10 +60,7 @@ pub(crate) fn page_header_with(ws: &Workspace, title: impl IntoElement, left: f3
                     .ml(px(4.))
                     .icon("sidebar")
                     .tip(crate::settings::tr("展开侧栏", "Show sidebar"), Some(crate::shortcuts::hint("workspace::ToggleSidebar", "⌘ + ]")))
-                    .on_click(cx.listener(|w, _, _, cx| {
-                        w.sidebar_open = true;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|w, _, _, cx| w.set_sidebar(true, cx))),
             )
             .child(div().mx(px(12.)).child(crate::design::Separator::new().vertical().h(px(18.))))
         })

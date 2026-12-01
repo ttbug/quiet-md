@@ -99,6 +99,13 @@ pub(crate) fn checkbox(state: Check, disabled: bool) -> crate::design::Checkbox 
 }
 
 impl Workspace {
+    /// The sidebar shown or hidden by hand: new main windows open as it was left (#510). A window
+    /// too narrow for it, 专注模式 and a rename revealing a row change it for the moment only.
+    pub(crate) fn set_sidebar(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.sidebar_open = open;
+        if crate::settings::prefs().sidebar_closed == open { self.set_pref(|p| p.sidebar_closed = !open, cx) } else { cx.notify() }
+    }
+
     /// Sidebar width for the current window: the dragged width, kept between
     /// 268 and min(800, window − 540).
     pub(crate) fn sidebar_w(&self, window: &Window) -> f32 {
@@ -128,10 +135,7 @@ impl Workspace {
                 .child(first)
                 .child(crate::ui::header_icon("collapse-sidebar", "sidebar")
                     .tip(crate::settings::tr("收起侧栏", "Hide sidebar"), Some(crate::shortcuts::hint("workspace::ToggleSidebar", "⌘ + ]")))
-                    .on_click(cx.listener(|w, _, _, cx| {
-                        w.sidebar_open = false;
-                        cx.notify();
-                    }))))
+                    .on_click(cx.listener(|w, _, _, cx| w.set_sidebar(false, cx)))))
     }
 
     pub(crate) fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

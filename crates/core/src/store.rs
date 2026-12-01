@@ -505,7 +505,7 @@ struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, 
 /// are this machine's mtimes, so it lives in the cache folder, not in the
 /// (possibly synced) library. Bump `PARSED_CACHE` when what `list` takes from
 /// a file changes; a release discards it anyway.
-const PARSED_CACHE: u32 = 5;
+const PARSED_CACHE: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 struct ParsedCache { version: String, docs: HashMap<PathBuf, CachedDoc> }
@@ -523,9 +523,10 @@ struct CachedDoc {
     files: Vec<String>,
 }
 
-/// A document's plain links to files, each once.
+/// A document's plain links to files, and its `[[…]]` links (`quiet-wiki:`, which a move may
+/// have to rewrite too, #522), each once.
 fn file_links(doc: &Document) -> Vec<String> {
-    let mut out: Vec<String> = doc.links().into_iter().filter(|l| layout::file_link(l)).collect();
+    let mut out: Vec<String> = doc.links().into_iter().filter(|l| layout::file_link(l) || l.starts_with("quiet-wiki:")).collect();
     out.sort();
     out.dedup();
     out
@@ -2500,6 +2501,38 @@ impl Store {
         let moved = |p: &str| old_rel.get(p).cloned().or_else(|| dirs.iter().find_map(|(d, to)| p.strip_prefix(d.as_str()).map(|r| format!("{to}/{r}"))));
         // Where what moves was, by id (the index says where it is, from the rename on).
         let was_at: HashMap<String, String> = new_rel.keys().map(|k| (k.clone(), self.index[k].rel.clone())).collect();
+        // `[[…]]` links in Markdown files name a page, by name, by its path in the vault or from the
+        // file (Obsidian's three ways): one naming what moves reads elsewhere now (#522). Cheap
+        // first, from the links as listed: the last part of the name is a moving page's file name,
+        // or the file moves and the link goes from it (`./`, `../`).
+        let stems: HashSet<String> = new_rel.keys().filter(|k| self.index[*k].folder.is_none())
+            .filter_map(|k| Path::new(&self.index[k].rel).file_stem().map(|s| s.to_string_lossy().to_lowercase())).collect();
+        let target_of = |raw: &str| -> String { raw[..raw.find(['#', '|']).unwrap_or(raw.len())].trim().to_string() };
+        let wiki_hit = |raw: &str, here: bool| {
+            let t = target_of(raw);
+            let name = Path::new(&t).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            !t.is_empty() && (stems.contains(name.strip_suffix(".md").unwrap_or(&name)) || here && (t.starts_with("./") || t.starts_with("../")))
+        };
+        // Then the link as Obsidian reads it now, before the move, and how to write where its page
+        // goes, in the way it was written (`.md` or not); None when it reads the same.
+        let wiki_to = |file: &Path, vault: &Path, new_dir: &str, t: &str| -> Option<String> {
+            let found = crate::markdown::resolve_wiki(t, file, vault)?;
+            let rel = crate::paths::portable_in(&found, &self.top_dir)?;
+            let now = moved(&rel).unwrap_or(rel);
+            let keep_ext = t.to_lowercase().ends_with(".md");
+            let bare = |p: String| if keep_ext { p } else { p.strip_suffix(".md").map(str::to_string).unwrap_or(p) };
+            let new = if t.starts_with("./") || t.starts_with("../") {
+                let r = layout::relative(new_dir, &now);
+                bare(if r.starts_with("..") { r } else { format!("./{r}") })
+            } else if t.contains('/') {
+                let base = crate::paths::portable_in(vault, &self.top_dir).unwrap_or_default();
+                let inside = if base.is_empty() { now.as_str() } else { now.strip_prefix(&format!("{base}/"))? };
+                bare(inside.to_string())
+            } else {
+                bare(Path::new(&now).file_name()?.to_string_lossy().into_owned())
+            };
+            (!new.eq_ignore_ascii_case(t)).then_some(new)
+        };
         // Only files with something to rewrite are read: a mention, link or picture is written
         // relative to its file (a DocxXML page's pictures to the library), so inside a folder
         // that moves whole, what points inside it reads the same afterwards.
@@ -2512,11 +2545,21 @@ impl Store {
             let mentions = !m.markdown && parsed.is_none_or(|p| p.links.iter().any(|l| self.index.get(&l.target).zip(after(&l.target)).is_some_and(|(t, now)| layout::relative(dir, &t.rel) != layout::relative(to, now))));
             // Links to files and the pictures not in `.assets` (`file_refs`), as paths from the file.
             let files = parsed.is_none_or(|p| p.files.iter().any(|h| if here { layout::rebase_link(dir, to, h, &moved).is_some() } else { layout::link_path(dir, h).is_some_and(|t| moved(&t).is_some()) }));
-            if !mentions && !files { continue; }
+            let wikis = m.markdown && parsed.is_none_or(|p| p.files.iter().filter_map(|h| h.strip_prefix("quiet-wiki:")).any(|raw| wiki_hit(raw, here)));
+            if !mentions && !files && !wikis { continue; }
             let Ok(text) = crate::vfs::read_to_string(self.path(k)) else { continue };
-            if !files && !text.contains("type=\"doc\"") { continue; }
+            if !files && !wikis && !text.contains("type=\"doc\"") { continue; }
             let Ok(doc) = self.parse_doc(k, &text) else { continue };
-            docs.push((k.clone(), text, doc, dir.to_string()));
+            // Each `[[…]]` target that reads elsewhere after the move, and how it is written then.
+            let mut wiki: HashMap<String, String> = HashMap::new();
+            if wikis && let Some((_, vault)) = self.wiki_dirs(k) {
+                let file = self.path(k);
+                for raw in doc.links().iter().filter_map(|l| l.strip_prefix("quiet-wiki:")).filter(|raw| wiki_hit(raw, here)) {
+                    let t = target_of(raw);
+                    if let Some(new) = wiki_to(&file, &vault, to, &t) { wiki.insert(t, new); }
+                }
+            }
+            docs.push((k.clone(), text, doc, dir.to_string(), wiki));
         }
         let mut done: Vec<(PathBuf, PathBuf)> = vec![];
         for (id, to) in moves {
@@ -2545,9 +2588,10 @@ impl Store {
         let mut synced: Vec<PathBuf> = vec![];
         // Each page whose links are rewritten keeps what it was as a version (#488).
         let mut kept = false;
-        for (k, text, mut doc, was) in docs {
+        for (k, text, mut doc, was, wiki) in docs {
             let dir = parent_rel(&self.index[&k].rel).to_string();
             let relinked = doc.map_links(&mut |h| layout::rebase_link(&was, &dir, h, &moved));
+            let relinked = (!wiki.is_empty() && crate::markdown::retarget_wiki(&mut doc.blocks, &mut |t| wiki.get(t.trim()).cloned())) | relinked;
             let markdown = self.is_markdown(&k);
             // Pictures and attachments were read as paths on disk: what moved is elsewhere
             // now. A Markdown file writes them relative to itself, a DocxXML page to the library.
@@ -7761,6 +7805,36 @@ mod tests {
     /// Plain links to files (#67), in DocxXML and in Markdown, follow a move
     /// of the file, of what they point at or of a folder holding either; an
     /// open editor takes the rewritten links before it saves.
+    /// #522: moving and renaming a page rewrites the `[[…]]` links to it in Markdown files as it does
+    /// the standard ones: by path in the vault, from the file, and by name; an alias and a heading
+    /// stay; `[[…]]` in code is text and stays; undoing the move and rename puts the old links back.
+    #[test]
+    fn moves_rewrite_wiki_links() {
+        let lib = Lib::new("wiki-moves");
+        let w = |rel: &str, text: &str| { let p = lib.0.join(rel); crate::vfs::create_dir_all(p.parent().unwrap()).unwrap(); crate::vfs::write(p, text).unwrap(); };
+        // The whole library is the vault.
+        crate::vfs::create_dir_all(lib.0.join(".obsidian")).unwrap();
+        w("projects/Plan.md", "plan\n");
+        w("archive/Old.md", "old\n");
+        let index = "# Index\n\n- [[projects/Plan|the plan]]\n- [[projects/Plan#Goals]]\n- [[Plan]]\n- [[../projects/Plan.md]]\n- [standard](../projects/Plan.md)\n- `[[Plan]]` in code\n\n```\n[[projects/Plan]]\n```\n";
+        w("notes/Index.md", index);
+        let mut s = lib.open();
+        s.list();
+        let by_rel = |rel: &str, s: &Store| s.index.iter().find(|(_, m)| m.rel == rel).map(|(k, _)| k.clone()).unwrap();
+        let text = || crate::vfs::read_to_string(lib.0.join("notes/Index.md")).unwrap();
+        let journal = s.track_file_changes();
+        let plan = by_rel("projects/Plan.md", &s);
+        s.set_parent(&plan, Some(&by_rel("archive", &s))).unwrap();
+        assert_eq!(text(), "# Index\n\n- [[archive/Plan|the plan]]\n- [[archive/Plan#Goals]]\n- [[Plan]]\n- [[../archive/Plan.md]]\n- [standard](../archive/Plan.md)\n- `[[Plan]]` in code\n\n```\n[[projects/Plan]]\n```\n");
+        s.rename(&plan, "Roadmap").unwrap();
+        assert_eq!(text(), "# Index\n\n- [[archive/Roadmap|the plan]]\n- [[archive/Roadmap#Goals]]\n- [[Roadmap]]\n- [[../archive/Roadmap.md]]\n- [standard](../archive/Roadmap.md)\n- `[[Plan]]` in code\n\n```\n[[projects/Plan]]\n```\n");
+        // The folder renamed: the vault paths through it follow, the name alone reads the same.
+        s.rename(&by_rel("archive", &s), "Done").unwrap();
+        assert_eq!(text(), "# Index\n\n- [[Done/Roadmap|the plan]]\n- [[Done/Roadmap#Goals]]\n- [[Roadmap]]\n- [[../Done/Roadmap.md]]\n- [standard](../Done/Roadmap.md)\n- `[[Plan]]` in code\n\n```\n[[projects/Plan]]\n```\n");
+        s.apply_file_history(&journal.take(), false).unwrap();
+        assert_eq!(text(), index, "undo puts the links back");
+    }
+
     #[test]
     fn moves_keep_file_links() {
         let lib = Lib::new("file-links");

@@ -623,6 +623,40 @@ fn wiki_walk(blocks: &mut [Block], find: &mut dyn FnMut(&str) -> Option<PathBuf>
     }
 }
 
+/// `[[…]]` links (`quiet-wiki:` as read) whose page moved or was renamed (#522): `to` gives a link's
+/// new target (the page and its path, as written before any `#heading` or `|alias`), or None to leave
+/// it. The heading and alias stay; a link shown as written (no alias) shows the new target too, so it
+/// writes back as `[[new]]`. Code never holds one (it isn't read as a link). True if any changed.
+pub fn retarget_wiki(blocks: &mut [Block], to: &mut dyn FnMut(&str) -> Option<String>) -> bool {
+    let mut changed = false;
+    for b in blocks.iter_mut() {
+        changed |= retarget_wiki(&mut b.children, to);
+        if let BlockKind::Table(t) = &mut b.kind {
+            for cell in t.rows.iter_mut().flatten() { changed |= retarget_wiki(&mut cell.blocks, to); }
+        }
+        if !b.text.spans().any(|(_, m)| m.link.as_deref().is_some_and(|l| l.starts_with("quiet-wiki:"))) { continue }
+        let mut fresh = RichText::default();
+        for (r, m) in b.text.spans() {
+            let shown = &b.text.text[r];
+            let new = m.link.as_deref().and_then(|l| l.strip_prefix("quiet-wiki:")).and_then(|raw| {
+                let cut = raw.find(['#', '|']).unwrap_or(raw.len());
+                to(&raw[..cut]).map(|target| (format!("{target}{}", &raw[cut..]), raw))
+            });
+            match new {
+                Some((raw2, raw)) => {
+                    changed = true;
+                    let mut m = m.clone();
+                    m.link = Some(format!("quiet-wiki:{raw2}"));
+                    fresh.push(if !raw.contains('|') && shown == raw { &raw2 } else { shown }, m);
+                }
+                None => fresh.push(shown, m.clone()),
+            }
+        }
+        b.text = fresh;
+    }
+    changed
+}
+
 /// A `quiet-wiki:` link (`[[page#heading|alias]]` as read) split into the
 /// page and the heading: the last of nested `#a#b`, none for a `#^block`.
 pub fn wiki_parts(raw: &str) -> (&str, &str) {
