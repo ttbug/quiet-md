@@ -952,28 +952,31 @@ impl R<'_> {
         // the caption grey, centred.
         let caption_el = show_caption.then(|| {
             let wrap = div().id(("image-caption", id.0)).mt(px(6.)).w_full().flex().font_family(theme::DOC_UI_FONT);
-            match ed.caption_field(id).filter(|_| !self.ghost) {
-                Some(f) => wrap
-                    .child(f)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|e, _, _, cx| {
-                            cx.stop_propagation();
-                            e.core.clear_block_sel();
-                            e.menu = None;
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element(),
-                None => wrap
+            if self.ghost {
+                return wrap
                     .justify_center()
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .font_weight(FontWeight::LIGHT)
                     .text_color(Theme::caption())
                     .child(caption.clone().unwrap_or_default())
-                    .into_any_element(),
+                    .into_any_element();
             }
+            wrap
+                .child(ed.caption_view(id, super::caption::CaptionKind::Image, bw, cx))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|e, _, _, cx| {
+                        // Keep the image selected while its caption field is
+                        // clicked: an empty caption is only drawn while the
+                        // image is active, so clearing it would remove the
+                        // field before the click can focus it.
+                        cx.stop_propagation();
+                        e.menu = None;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
         });
         div()
             .w_full()
@@ -1538,7 +1541,7 @@ impl Editor {
     }
 
     /// 添加描述 / 编辑描述: shows the description and puts the caret in it.
-    fn edit_caption(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit_caption(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
         if self.img.crop.is_some() {
             self.save_crop(false, window, cx);
         }
@@ -2278,6 +2281,11 @@ fn adopt_file(cached: &Path) -> Option<PathBuf> {
     store_image(&bytes, ext).ok()
 }
 
+/// Some image hosts refuse requests that don't look like a browser — 知乎's
+/// zhimg.com answers `curl/8.x` with 403 before it even looks at the path — so
+/// the fetch goes out with a browser's User-Agent.
+const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
 fn download(url: &str, dest: &Path) -> bool {
     let Some(dir) = dest.parent() else { return false };
     let Some(assets) = dir.parent() else { return false };
@@ -2286,7 +2294,7 @@ fn download(url: &str, dest: &Path) -> bool {
     let tmp = dest.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
     let Ok(file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) else { return false };
     let mut curl = std::process::Command::new("curl");
-    curl.args(["-q", "-gfsSL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "60", "--"])
+    curl.args(["-q", "-gfsSL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "60", "-A", BROWSER_UA, "--"])
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(file)
@@ -2546,6 +2554,38 @@ mod tests {
         let im = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8]));
         image::DynamicImage::ImageRgb8(im).save_with_format(&p, image::ImageFormat::Jpeg).unwrap();
         p
+    }
+
+    /// Hosts that refuse non-browser agents (zhimg.com answers `curl/8.x`
+    /// with 403) must see a browser's User-Agent on the fetch; a served
+    /// picture comes back and lands in the cache.
+    #[test]
+    #[cfg(unix)]
+    fn downloads_go_out_with_a_browser_user_agent() {
+        use fdl_core::vfs::PathExt as _;
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("qmd-img-dl-{}", fdl_core::vfs::process_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = std::fs::read(photo(&dir, 8, 8)).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut req = [0u8; 2048];
+            let n = s.read(&mut req).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
+            let ua = req.lines().find(|l| l.starts_with("user-agent:")).unwrap_or_default().trim().to_string();
+            let _ = tx.send(ua);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(&body);
+        });
+        let dest = dir.join("out");
+        assert!(super::download(&format!("http://127.0.0.1:{port}/x"), &dest));
+        let ua = rx.recv().unwrap();
+        assert!(ua.starts_with("user-agent: mozilla/5.0"), "got: {ua:?}");
+        assert!(dest.fs_is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

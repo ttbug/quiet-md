@@ -120,6 +120,7 @@ static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// A scripted window's options with it opening where `park` puts it first: past the right
 /// edge of the rightmost display, a sliver showing. It never shows at the remembered spot
 /// (mid-screen) while it waits to be parked. `park` still tries the other spots after.
+#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
 pub fn parked(mut options: WindowOptions, cx: &App) -> WindowOptions {
     let _ = cx;
     if std::env::var_os("FDL_SCRIPT").is_none() || std::env::var_os("FDL_NOPARK").is_some() { return options }

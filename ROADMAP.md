@@ -6,6 +6,8 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 
 ## 已完成
 
+- 2026-12-02 解决 main（`9124e41a`）合并冲突：`src/app.rs` 同时保留当前分支的 Agent 面板和 main 的快速笔记路径／名称字段初始化与事件订阅。未解决索引项与冲突标记已清除，完整检查通过，尚未创建合并提交。
+
 - 2026-11-30 修复超长引用指向旧磁盘正文：`src/agent/context.rs` 在准备 `read_via_cli` 指针时记录对应引用；`src/agent.rs` 发送前重新加载这些文档并比较标题与导出的 Markdown，磁盘版本不同或读取失败时保留输入、阻止发送并提示先保存。未降级的正文引用不增加磁盘读取；保存后仍可发送指针。同步中英文 README、架构说明与 Agent 回放。
 
 - 2026-11-30 超限文档引用自动降级为 CLI 按需读取：`src/agent/context.rs` 与 `src/agent.rs` 保留单篇 2 万、总内联 4 万字符预算，并在读取文档引用时附带磁盘文件路径（`file_path`）与非本地文件的所属笔记库根目录（`library`）。当磁盘文档引用超过单篇或总内联预算时不再阻断发送，自动降级为仅发送 `id`、`title`、`read_via_cli: true`、`library`、`path`、`chars` 的指针条目，省略 `markdown` 且不占用后续小文档的内联预算，会话 hash 缓存记为 `None` 以便后续缩短时恢复内联；`document_role` 说明 `read_via_cli=true` 时不得复用旧正文，应通过 `quiet` CLI 或直接读取路径获取内容。纯文本选区引用（无磁盘路径）超限仍保持报错并保留输入，不做截断。同步更新中英文 README、`docs/ARCHITECTURE.md` 与 `tools/harness/README.md`。
@@ -59,6 +61,8 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 - 指南重拍脚本的桌面捕获返回 `CGWindowListCreateImage returned null`，且系统返回的壁纸路径已失效；需要可用的系统屏幕捕获环境。面板本身已使用应用内部截图回放验证。
 
 ## 最近验证
+
+- 2026-12-02 合并验证：沙箱外 `scripts/check.sh` 全部通过；Release workspace 测试 1508 项通过、0 项失败、12 项按原约定忽略，vendor-sync 测试 9 项通过、1 项忽略，中英文指南往返及资源一致性检查通过，普通与 `devtools` 两种配置 Release Clippy 均零警告。仅通过临时 Cargo 包装器为 workspace 检查启用 `gpui_platform/runtime_shaders`，设置 `MACOSX_DEPLOYMENT_TARGET=13.0`，使用临时 `QUIET_MD_HOME`／`QUIET_MD_ROOTS`，未修改检查脚本、CI 或真实笔记库。沙箱内两项存储测试因权限失败，沙箱外复跑通过。本次修改文件空白检查通过；全量暂存的两处空白提示来自与 `MERGE_HEAD` 内容哈希相同的 `vendor/zed/patches/0038-windows-rtl.patch`，保留原样。
 
 - 2026-12-01 本地 Apple Silicon DMG：`dist-release.YUoAsW/quiet-md-0.2.1-macos-arm64-unsigned.dmg`，18,915,269 字节，SHA-256 `9fe1334bfc920ca31066ebdd63d307a7fe08a45282db1fbec7a13227bcdd4a77`。使用 `dist` profile、关闭 `devtools`、启用 `gpui_platform/runtime_shaders`；ad-hoc 签名、未公证，仅供本地验收。脚本完成签名、镜像完整性和只读挂载验证；SHA-256、主程序及 CLI 的 arm64 架构、`quiet --version` 与临时笔记库中的 9 项应用自检通过。
 

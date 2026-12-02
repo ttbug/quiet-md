@@ -256,6 +256,15 @@ impl TextField {
         cx.notify();
     }
 
+    /// Put the caret after the last character (a rendered caption opening its
+    /// source has no click position to map).
+    pub(crate) fn caret_to_end(&mut self, cx: &mut Context<Self>) {
+        self.sel = self.text.len()..self.text.len();
+        self.reversed = false;
+        self.marked = None;
+        cx.notify();
+    }
+
     /// Selects `r` (byte offsets, clamped; a caret when empty).
     pub fn select_range(&mut self, r: Range<usize>, cx: &mut Context<Self>) {
         let (a, b) = (r.start.min(self.text.len()), r.end.min(self.text.len()));
