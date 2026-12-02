@@ -57,7 +57,7 @@
   <img src="../../docs/images/readme-write.webp" width="100%" alt="Une longue note ouverte dans Quiet, avec des titres, des formules en ligne et un tableau de concentrations ioniques.">
 </p>
 
-Titres, listes, tâches, citations, encadrés, colonnes, tableaux avec cellules fusionnées, code avec coloration syntaxique, formules LaTeX, images, fichiers et couvertures. Les raccourcis Markdown fonctionnent pendant la frappe, et le menu `/` propose tout le reste. Mentionnez une autre note pour y faire un lien ; elle affichera ses rétroliens. Les bases de données rangent des fiches avec des champs de choix, date, nombre, formule, recherche et lien, dans des vues que vous filtrez, triez et groupez ; chaque cellule d'une colonne Notes est une vraie note. Le menu … propose Mode concentration, Mode machine à écrire et Focus sur le paragraphe, et Présentation › Zoom avant agrandit le texte seul.
+Titres, listes, tâches, citations, encadrés, colonnes, tableaux avec cellules fusionnées, code avec coloration syntaxique, formules LaTeX, images, fichiers et couvertures. Les raccourcis Markdown fonctionnent pendant la frappe, et le menu `/` propose tout le reste. Mentionnez une autre note pour y faire un lien ; elle affichera ses rétroliens. Les bases de données rangent des fiches avec des champs de choix, date, nombre, formule, recherche et lien, dans des vues que vous filtrez, triez et groupez ; chaque cellule d'une colonne Notes est une vraie note. Le menu … propose Mode concentration et Mode machine à écrire, ⌘⇧F active Focus sur le paragraphe, et Présentation › Zoom avant agrandit le texte seul.
 
 ### Dessiner
 
@@ -150,7 +150,7 @@ Un écran 120 Hz laisse 8,3 ms par image. Même à P95 sur un document d'un mill
 
 ## Contributeurs
 
-Merci à toutes les personnes qui ont contribué à construire Quiet. Issues et pull requests sont bienvenues : compilation, tests et conventions de code sont dans [CONTRIBUTING.md](../../CONTRIBUTING.md).
+Merci à toutes les personnes qui ont contribué à construire Quiet. Les issues sont bienvenues ; pour l’instant, nous les préférons aux pull requests. Compilation, tests et conventions de code sont dans [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
 [![Contributeurs](https://raw.githubusercontent.com/s1dashu/quiet-md/contributors-assets/docs/images/contributors.svg?v=1)](https://github.com/s1dashu/quiet-md/graphs/contributors)
 

@@ -17,6 +17,7 @@
 //!   window <n> (the steps after it play in the n-th window, 0 the main one, in the order they opened) |
 //!   windows <n> (that many windows are open; else the run ends with exit code 3) |
 //!   caret (logs `caret <y> of <height> at <top>`: the caret line's middle on the page, the page's top in the window) |
+//!   sel [label] (logs the caret's unit, offset, x/y on the page, goal column and the text after it) |
 //!   showing <title> (the document or folder page in front has that title; else the run ends with exit code 3) |
 //!   frame (logs `frame <w> <h> sidebar <open> <width>`: the window's size and its sidebar) |
 //!   url <quietmd://…> | url @<file> (a link handed over as `quiet open` hands one, or the one in that file; logs the block selected after it) |
@@ -336,6 +337,15 @@ pub fn start(window: &mut Window, cx: &mut App) {
                     continue
                 }
                 // `caret`: logs where the caret's line sits on the page (`caret <y> of <height>`).
+                // `sel`: logs the caret's unit, offset, place and goal column (`sel <label> unit …`).
+                "sel" => {
+                    let at = handle.update(cx, |root, _, cx| {
+                        let ws = root.downcast::<crate::app::Workspace>().ok()?;
+                        Some(ws.read(cx).editor.as_ref()?.read(cx).sel_probe())
+                    }).ok().flatten();
+                    eprintln!("devtools: sel {} {}", rest.trim(), at.unwrap_or_else(|| "none".into()));
+                    continue
+                }
                 "caret" => {
                     let at = handle.update(cx, |root, _, cx| {
                         let ws = root.downcast::<crate::app::Workspace>().ok()?;
@@ -1210,7 +1220,9 @@ fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
             for k in rest.split_whitespace() {
                 match crate::shortcuts::parse_key(k) {
                     Ok(ks) => {
-                        let handled = window.dispatch_keystroke(ks, cx);
+                        let handled = window.dispatch_keystroke(ks.clone(), cx);
+                        // and let it go, as a keyboard does: a focused button clicks on the key's release (GPUI's)
+                        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: ks }), cx);
                         if std::env::var_os("FDL_TRACE").is_some() {
                             eprintln!("devtools: key {k} handled={handled} focused={:?}", window.focused(cx).is_some());
                         }

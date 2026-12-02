@@ -6,6 +6,8 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 
 ## 已完成
 
+- 2026-12-03 解决 main（`6034b27e`）合并冲突：`src/app.rs` 保留 Agent 面板的显示条件，并接入 main 的窗口根焦点管理与侧栏键盘分区。Release workspace 测试和普通／devtools 两种配置 Clippy 通过，未创建合并提交。
+
 - 2026-12-02 解决 main（`9124e41a`）合并冲突：`src/app.rs` 同时保留当前分支的 Agent 面板和 main 的快速笔记路径／名称字段初始化与事件订阅。未解决索引项与冲突标记已清除，完整检查通过，尚未创建合并提交。
 
 - 2026-11-30 修复超长引用指向旧磁盘正文：`src/agent/context.rs` 在准备 `read_via_cli` 指针时记录对应引用；`src/agent.rs` 发送前重新加载这些文档并比较标题与导出的 Markdown，磁盘版本不同或读取失败时保留输入、阻止发送并提示先保存。未降级的正文引用不增加磁盘读取；保存后仍可发送指针。同步中英文 README、架构说明与 Agent 回放。
@@ -61,6 +63,8 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 - 指南重拍脚本的桌面捕获返回 `CGWindowListCreateImage returned null`，且系统返回的壁纸路径已失效；需要可用的系统屏幕捕获环境。面板本身已使用应用内部截图回放验证。
 
 ## 最近验证
+
+- 2026-12-03 合并验证：沙箱外 Release workspace 测试（`devtools`）1555 项通过、0 项失败、12 项忽略；普通与 `devtools` 两种配置 Release Clippy（`--workspace --all-targets -- -D warnings`）通过。均启用 `gpui_platform/runtime_shaders`，设置 `MACOSX_DEPLOYMENT_TARGET=13.0`；测试使用临时 `QUIET_MD_HOME`／`QUIET_MD_ROOTS`。沙箱内存储与本地 HTTP 用例失败，沙箱外完整重跑通过。本次修改文件空白检查通过；暂存区 6 处空白提示来自与 `MERGE_HEAD` 完全一致的两个 vendor 补丁，保持原样。未进行桌面界面回放。
 
 - 2026-12-02 合并验证：沙箱外 `scripts/check.sh` 全部通过；Release workspace 测试 1508 项通过、0 项失败、12 项按原约定忽略，vendor-sync 测试 9 项通过、1 项忽略，中英文指南往返及资源一致性检查通过，普通与 `devtools` 两种配置 Release Clippy 均零警告。仅通过临时 Cargo 包装器为 workspace 检查启用 `gpui_platform/runtime_shaders`，设置 `MACOSX_DEPLOYMENT_TARGET=13.0`，使用临时 `QUIET_MD_HOME`／`QUIET_MD_ROOTS`，未修改检查脚本、CI 或真实笔记库。沙箱内两项存储测试因权限失败，沙箱外复跑通过。本次修改文件空白检查通过；全量暂存的两处空白提示来自与 `MERGE_HEAD` 内容哈希相同的 `vendor/zed/patches/0038-windows-rtl.patch`，保留原样。
 

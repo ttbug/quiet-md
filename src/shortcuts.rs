@@ -157,6 +157,16 @@ mod tests {
         let md = pc_binding(KeyBinding::new("cmd-shift-c", crate::editor::keymap::CopyMarkdown, Some("Editor"))).unwrap();
         assert_eq!(md.keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["ctrl-shift-m"]);
     }
+    /// Vim 编辑模式's switch: ⌘⇧J, Ctrl+Shift+J on PCs, apart from 复制为 Markdown's Ctrl+Shift+M.
+    #[test]
+    fn vim_toggle_is_shift_j_on_every_platform() {
+        let vim = KeyBinding::new("cmd-shift-j", crate::editor::vim::ToggleVim, None);
+        assert_eq!(pc_binding(vim).unwrap().keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["ctrl-shift-j"]);
+        let md = pc_binding(KeyBinding::new("cmd-shift-c", crate::editor::keymap::CopyMarkdown, Some("Editor"))).unwrap();
+        assert_eq!(md.keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["ctrl-shift-m"]);
+        assert_eq!(super::keys("⌘ + Shift + J"), if cfg!(target_os = "macos") { "⌘ + Shift + J" } else { "Ctrl + Shift + J" });
+        assert_eq!(super::info("workspace::ToggleVim").map(|i| i.0), Some(2));
+    }
     /// 后退 / 前进: Alt+← / Alt+→ on PCs, which no PC-mapped key takes (word
     /// moves become Ctrl+←/→ there).
     #[test]
@@ -322,12 +332,15 @@ fn info(name: &str) -> Option<(usize, &'static str, &'static str)> {
         "ToggleFullScreen" => (0, "进入 / 退出全屏", "Enter / exit full screen"),
         "OpenSettings" => (0, "打开设置", "Open Settings"),
         "ToggleSidebar" => (0, "展开 / 收起侧栏", "Show / hide sidebar"),
+        "RevealInSidebar" => (0, "在侧栏中显示", "Reveal in sidebar"),
         "ToggleFocus" => (1, "进入 / 退出专注模式", "Enter / exit Focus Mode"),
         "ToggleDarkMode" => (0, "切换深色 / 浅色", "Toggle dark mode"),
         "GoBack" => (0, "后退", "Back"),
         "GoForward" => (0, "前进", "Forward"),
         "FocusSearch" => (0, "搜索文档", "Search documents"),
         "ToggleShortcuts" => (0, "查看快捷键", "Show shortcuts"),
+        "FocusNextPart" => (0, "焦点移到下一个区域", "Focus next part"),
+        "FocusPrevPart" => (0, "焦点移到上一个区域", "Focus previous part"),
         "OpenFile" => (1, "打开 Markdown 文件", "Open Markdown file"),
         "OpenFolder" => (1, "添加文件夹", "Add folder"),
         "ImportDoc" => (1, "导入文档", "Import documents"),
@@ -345,6 +358,7 @@ fn info(name: &str) -> Option<(usize, &'static str, &'static str)> {
         "Redo" => (2, "重做", "Redo"),
         "Copy" => (2, "复制", "Copy"),
         "CopyMarkdown" => (2, "复制为 Markdown", "Copy as Markdown"),
+        "ToggleVim" => (2, "Vim 编辑模式", "Vim mode"),
         "Cut" => (2, "剪切", "Cut"),
         "Paste" => (2, "粘贴", "Paste"),
         "SelectAll" => (2, "全选", "Select all"),

@@ -249,7 +249,7 @@ pub(super) fn written(p: &Path, m: Option<&crate::vfs::Metadata>, dataless: bool
     { let _ = m; if !dataless && let Ok(b) = crate::vfs::read(p) { b.hash(&mut h); } }
     // The web build's files change only through this process.
     #[cfg(target_family = "wasm")]
-    { let _ = (p, m, dataless); }
+    { let _ = (p, m, dataless); 0u8.hash(&mut h); }
     h.finish()
 }
 
