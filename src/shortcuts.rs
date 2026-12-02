@@ -71,6 +71,8 @@ fn yield_to_custom(base: &[KeyBinding], mut custom: BTreeMap<String, String>) ->
 
 #[cfg(any(test, not(target_os = "macos")))]
 fn pc_binding(binding: KeyBinding) -> Option<KeyBinding> {
+    // Vim's Ctrl keys (and its Ctrl+[ Esc) are Vim's on every platform.
+    if binding.predicate().is_some_and(|p| p.to_string().contains("EditorVim")) && !binding.keystrokes().iter().any(|k| k.modifiers().platform) { return Some(binding) }
     let keys = binding.keystrokes().iter().map(|k| unparse(k).replace("win-", "cmd-").replace("super-", "cmd-")).collect::<Vec<_>>().join(" ");
     // Cocoa's control-key navigation conflicts with PC editing shortcuts.
     if matches!(keys.as_str(), "ctrl-a" | "ctrl-b" | "ctrl-d" | "ctrl-e" | "ctrl-f" | "ctrl-h" | "ctrl-n" | "ctrl-p" | "ctrl-backspace") { return None; }
@@ -170,6 +172,20 @@ mod tests {
             assert_ne!(pc_binding(words).unwrap().keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["alt-left"]);
         }
     }
+    /// Vim's Ctrl keys stay Ctrl everywhere (Ctrl+D is not dropped as Cocoa's delete, Ctrl+[ is
+    /// not 后退); its ⌘Z becomes the platform's undo key as the editor's does.
+    #[test]
+    fn vim_ctrl_keys_stay_as_written_on_pcs() {
+        use crate::editor::keymap::{Escape, Undo, VimCtrlD, VimCtrlO};
+        let v = Some("EditorVim");
+        let keys = |b: KeyBinding| pc_binding(b).unwrap().keystrokes().iter().map(unparse).collect::<Vec<_>>();
+        assert_eq!(keys(KeyBinding::new("ctrl-d", VimCtrlD, v)), ["ctrl-d"]);
+        assert_eq!(keys(KeyBinding::new("ctrl-o", VimCtrlO, v)), ["ctrl-o"]);
+        assert_eq!(keys(KeyBinding::new("ctrl-[", Escape, v)), ["ctrl-["]);
+        assert_eq!(keys(KeyBinding::new("cmd-z", Undo, v)), ["ctrl-z"]);
+        // The Editor's own Ctrl+D (Cocoa's delete) still goes off the Mac.
+        assert!(pc_binding(KeyBinding::new("ctrl-d", crate::editor::keymap::Delete, Some("Editor"))).is_none());
+    }
     /// Keys the user set are kept by action name: moving 展开 / 收起侧栏 to
     /// ⌘⌥B and giving ⌘[ / ⌘] to 后退 / 前进 leaves them as they were, and a
     /// new default landing on one of them yields.
@@ -183,8 +199,11 @@ mod tests {
         let mine = custom(&[("workspace::ToggleSidebar", "cmd-shift-s"), ("workspace::FocusSearch", "")]);
         let s = Shortcuts { custom: yield_to_custom(&base, mine.clone()), base: base.clone() };
         assert_eq!(s.custom, mine);
-        assert_eq!(default_key(&s, "workspace::ToggleSidebar"), "alt-cmd-b");
-        assert_eq!(default_key(&s, "nav_history::GoBack"), "cmd-[");
+        // default_key renders in the host's notation (gpui unparse for
+        // HOST_OS): cmd on macOS, win on Windows, super on Linux.
+        let host = |mac_key: &str| if cfg!(target_os = "macos") { mac_key.to_string() } else if cfg!(target_os = "windows") { mac_key.replace("cmd", "win") } else { mac_key.replace("cmd", "super") };
+        assert_eq!(default_key(&s, "workspace::ToggleSidebar"), host("alt-cmd-b"));
+        assert_eq!(default_key(&s, "nav_history::GoBack"), host("cmd-["));
         // 搜索文档 moved by the user to ⌘[: 后退 gives it up, 前进 keeps ⌘].
         let mine = custom(&[("workspace::FocusSearch", "cmd-[")]);
         let s = Shortcuts { custom: yield_to_custom(&base, mine), base };

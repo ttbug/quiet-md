@@ -95,6 +95,17 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The 快捷新建 type for a document made under `parent`: Markdown in a
+    /// folder where it is at home (`markdown_by_default`), as Settings say otherwise.
+    pub(crate) fn quick_markdown(&self, parent: Option<&str>) -> bool {
+        let dir = match parent.map(|p| (p, crate::shared_store::top_of_row(p))) {
+            Some((_, Some(key))) => self.store.top_path(key),
+            Some((p, None)) => self.store.folder_dir(Some(p)),
+            None => self.store.folder_dir(None),
+        };
+        crate::settings::quick_new_markdown_in(dir.is_some_and(|d| fdl_core::markdown::markdown_by_default(&d)))
+    }
+
     pub(crate) fn creation_parent(&self) -> Option<String> {
         if self.view == View::Folder { self.folder_current.clone() }
         // Beside the open page; beside its folder when it is the folder's 正文 (#357).
@@ -150,7 +161,7 @@ impl Workspace {
     }
 
     pub(crate) fn render_create_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (parent, pos) = self.create_menu.clone()?;
+        let (parent, pos, _) = self.create_menu.clone()?;
         // A header "+" sits at the right edge, so its menu hangs by its right edge.
         let header_new = self.folder_page.anchor("create-folder").is_some_and(|b| crate::design::hang(b, crate::design::Align::End, None).0 == pos);
         let corner = if header_new { Anchor::TopRight } else { Anchor::TopLeft };
