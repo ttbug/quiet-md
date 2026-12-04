@@ -421,7 +421,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .rounded(px(ROW_RADIUS))
-                .cursor_pointer()
+                .cursor_default()
                 .when(selected, |d| d.bg(Theme::fill_hover_strong()))
                 .when(!selected, |d| d.hover(|s| s.bg(Theme::fill_hover())))
         };

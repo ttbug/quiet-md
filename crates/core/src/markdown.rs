@@ -147,7 +147,42 @@ pub fn export(doc: &Document, opts: &Options) -> Export {
     let trimmed = out.trim_end().len();
     out.truncate(trimmed);
     out.push('\n');
-    Export { text: out, files: w.files, generated: w.generated, missing: w.missing }
+    Export { text: not_front_matter(out), files: w.files, generated: w.generated, missing: w.missing }
+}
+
+/// A text opening with a `---` line (a divider first) would read back as front matter
+/// when a second `---` line follows: the first is written `***`.
+fn not_front_matter(text: String) -> String {
+    match text.strip_prefix("---\n").filter(|_| !front_matter(&text).0.is_empty()) {
+        Some(rest) => format!("***\n{rest}"),
+        None => text,
+    }
+}
+
+/// 下载为 → Markdown, written out: the text to `path`; with `all` (所有内容) a 画板's SVG and
+/// `.excalidraw` and the pictures and files of `library` it uses go into `<name>.assets/`
+/// beside it. How many of those could not be copied (each loses only itself).
+pub fn export_to(doc: &Document, path: &Path, sub_pages: &[String], all: bool, library: &Path) -> anyhow::Result<usize> {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc").to_string();
+    let assets = format!("{stem}.assets");
+    let out = export(doc, &Options { sub_pages, assets: all.then_some(assets.as_str()), library_dir: Some(library), ..Default::default() });
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut missing = out.missing;
+    crate::vfs::write(path, &out.text)?;
+    for (rel, text) in &out.generated {
+        let to = dir.join(rel);
+        if let Some(p) = to.parent() { crate::vfs::create_dir_all(p)?; }
+        crate::vfs::write(&to, text)?;
+    }
+    for (src, rel) in &out.files {
+        let to = dir.join(rel);
+        if let Some(p) = to.parent() { crate::vfs::create_dir_all(p)?; }
+        let copied = crate::store::export_path_in(library, &src.to_string_lossy()).ok_or_else(|| anyhow::anyhow!("Asset outside library"))
+            .and_then(|p| crate::store::read_bounded(&p, crate::store::EXPORT_FILE_LIMIT))
+            .and_then(|bytes| Ok(crate::vfs::write(&to, bytes)?));
+        if copied.is_err() { missing += 1; }
+    }
+    Ok(missing)
 }
 
 /// What of `blocks` a Markdown file can keep, for pasting into one: 高亮块
@@ -188,7 +223,7 @@ pub fn clipboard(title: Option<&str>, blocks: &[Block], library_dir: &Path) -> S
     let trimmed = out.trim_end().len();
     out.truncate(trimmed);
     out.push('\n');
-    out
+    not_front_matter(out)
 }
 
 /// One top-level block as written, and the separator before it. `para`:
@@ -234,23 +269,38 @@ impl Writer<'_> {
         let mut prev_list = false;
         let mut prev: Option<&BlockKind> = None;
         let mut seq = 0u32;
-        for b in bs.iter() {
+        // A grid is what its columns hold, one after another, as it reads back: with the blocks around it.
+        fn flat<'a>(bs: &'a [Block], out: &mut Vec<&'a Block>) {
+            for b in bs {
+                if b.kind == BlockKind::Grid { b.children.iter().for_each(|c| flat(&c.children, out)) } else { out.push(b) }
+            }
+        }
+        let mut blocks = vec![];
+        flat(bs, &mut blocks);
+        for b in blocks {
             let list = b.kind.is_list();
             // Different kinds of list are separate lists.
             // An item numbered on its own starts a new list (read back, a tight one would continue the last).
             // Bullets and to-dos are both `- ` items: one list (Obsidian's `- [/]` read as a bullet among to-dos stays in it).
             let dash = |k: &BlockKind| matches!(k, BlockKind::Bullet | BlockKind::Todo { .. });
             let same = prev.is_some_and(|p| std::mem::discriminant(p) == std::mem::discriminant(&b.kind) || dash(p) && dash(&b.kind)) && !matches!(b.kind, BlockKind::Ordered { seq: Some(_) });
-            prev = Some(&b.kind);
-            match &b.kind {
-                BlockKind::Ordered { seq: Some(n) } => seq = *n,
-                BlockKind::Ordered { seq: None } => seq = if prev_list && seq > 0 { seq + 1 } else { 1 },
-                _ => seq = 0,
-            }
-            let s = self.block(b, seq);
+            let n = match &b.kind {
+                BlockKind::Ordered { seq: Some(n) } => *n,
+                BlockKind::Ordered { seq: None } => if prev_list && seq > 0 { seq + 1 } else { 1 },
+                _ => 0,
+            };
+            let s = self.block(b, n);
+            // A block written as nothing (a countdown) leaves the list around it as it was.
             if s.is_empty() && !list {
                 continue;
             }
+            // Under a list, a paragraph's first space would make it the last item's (a file keeps the
+            // others; an export, which keeps no spaces at a block's ends, none).
+            let s = match s.strip_prefix(' ') {
+                Some(rest) if prev_list && !list && b.kind == BlockKind::Text => if self.opts.file { format!("&#32;{rest}") } else { rest.trim_start_matches(' ').to_string() },
+                _ => s,
+            };
+            (prev, seq) = (Some(&b.kind), n);
             let sep = if out.is_empty() { "" } else if list && prev_list && same { "\n" } else { "\n\n" };
             out.push(Piece { sep, text: s, para: b.kind == BlockKind::Text && b.children.is_empty(), list });
             prev_list = list;
@@ -259,23 +309,44 @@ impl Writer<'_> {
     }
 
     fn block(&mut self, b: &Block, seq: u32) -> String {
-        let text = inline(&b.text, &mut |k| self.object_link(k));
+        // In a file, an equation of several lines among words is written on one: `$$` lines of
+        // its own there would split the paragraph (each of a file's lines is one), and the
+        // equation read back as words.
+        let mut one_line = b.text.clone();
+        if self.opts.file && b.text.text.chars().count() > 1 {
+            let eqs: Vec<_> = b.text.spans().filter_map(|(r, m)| m.inline.as_ref().and_then(Inline::equation).filter(|s| s.contains('\n')).map(|s| (r, s.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")))).collect();
+            for (r, src) in eqs { one_line.update_marks(r, |m| m.inline = Some(crate::docxml::to_inline(InlineKind::Equation(src.clone())))) }
+        }
+        let text = inline(&one_line, &mut |k| self.object_link(k));
         let text = if !self.opts.file { text } else if b.kind == BlockKind::Text && b.text.is_empty() { BLANK.into() } else if text == BLANK { format!("\\{BLANK}") } else { hold_end(text) };
         let nested = |w: &mut Self, head: String| -> String {
-            if b.children.is_empty() {
+            // (children written as nothing, a 电子表格 alone, add no line)
+            let kids = if b.children.is_empty() { String::new() } else { w.blocks(&b.children) };
+            if kids.is_empty() {
                 return head;
             }
-            format!("{head}\n{}", indent(&w.blocks(&b.children), "    "))
+            format!("{head}\n{}", indent(&kids, "    "))
         };
         // A centred paragraph of one equation is a display equation (`$$` on lines of its own, as read), one line or several.
         let lone = (b.kind == BlockKind::Text && b.align == Align::Center && b.text.text.chars().count() == 1)
-            .then(|| b.text.spans().next().and_then(|(_, m)| m.inline.as_ref().and_then(Inline::equation).map(str::to_string))).flatten();
+            .then(|| b.text.spans().next().and_then(|(_, m)| m.inline.as_ref().and_then(Inline::equation).map(str::to_string))).flatten()
+            .filter(|src| !src.trim().is_empty());
         let text = match lone { Some(src) => format!("$$\n{src}\n$$"), None => text };
+        let text = match &b.kind {
+            BlockKind::Text | BlockKind::Heading { .. } | BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } if self.opts.file => hold_lead(text, b.kind != BlockKind::Text),
+            _ => text,
+        };
         // A paragraph or item whose words open like another block would read back as that block.
         let text = if matches!(b.kind, BlockKind::Text | BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. }) { hold_start(text) } else { text };
         match &b.kind {
             BlockKind::Text => nested(self, text),
-            BlockKind::Heading { level, .. } => nested(self, format!("{} {text}", "#".repeat((*level).clamp(1, 6) as usize))),
+            BlockKind::Heading { level, .. } => {
+                // `#`s at its end after a space (or alone) would be the heading's closing ones: escaped.
+                let mut text = text;
+                let words = text.trim_end_matches('#').len();
+                if words < text.len() && (words == 0 || text[..words].ends_with([' ', '\t'])) { text.insert(words, '\\') }
+                nested(self, format!("{} {text}", "#".repeat((*level).clamp(1, 6) as usize)))
+            }
             BlockKind::Bullet => nested(self, format!("- {text}")),
             BlockKind::Ordered { .. } => nested(self, format!("{seq}. {text}")),
             BlockKind::Todo { done } => nested(self, format!("- [{}] {text}", if *done { "x" } else { " " })),
@@ -289,17 +360,23 @@ impl Writer<'_> {
             BlockKind::Quote => indent(&self.blocks(&b.children), "> "),
             // Read from `> [!tip]+ 标题`: written so again, a bold first paragraph its title.
             BlockKind::Callout { md: Some(ty), .. } => {
-                let (title, body) = match b.children.split_first() {
-                    Some((t, rest)) if callout_title(t) => {
+                // (the first block written, as read back: blocks Markdown has nothing for are none)
+                let first = b.children.iter().position(|c| !self.pieces(std::slice::from_ref(c)).is_empty());
+                let (title, body) = match first.map(|k| (k, &b.children[k])) {
+                    Some((k, t)) if callout_title(t) => {
                         let mut t = t.text.clone();
                         let n = t.len();
                         t.update_marks(0..n, |m| m.bold = false);
-                        (format!(" {}", inline(&t, &mut |k| self.object_link(k))), rest)
+                        let rest: Vec<Block> = b.children.iter().enumerate().filter(|&(i, _)| i != k).map(|(_, c)| c.clone()).collect();
+                        // (its spaces at the ends are none of it: a reader trims them)
+                        (format!(" {}", inline(&t, &mut |k| self.object_link(k)).trim()), rest)
                     }
-                    _ => (String::new(), &b.children[..]),
+                    _ => (String::new(), b.children.clone()),
                 };
-                // A body of one empty paragraph is no body (`> [!tip]` alone).
-                let body = if matches!(body, [only] if only.kind == BlockKind::Text && only.text.is_empty() && only.children.is_empty()) { String::new() } else { self.callout_body(body) };
+                // A body of one empty paragraph is no body (`> [!tip]` alone), with blocks Markdown
+                // has nothing for (written as nothing) too.
+                let body = self.callout_body(&body);
+                let body = if body.trim() == BLANK { String::new() } else { body };
                 // `md` is the type and its folding sign: `[!tip]+`.
                 let (ty, fold) = match ty.strip_suffix(['+', '-']) { Some(t) => (t, &ty[t.len()..]), None => (ty.as_str(), "") };
                 let head = format!("[!{ty}]{fold}{title}");
@@ -323,7 +400,8 @@ impl Writer<'_> {
             }
             BlockKind::Image { src, caption, width: Some(w), .. } if self.opts.in_place => {
                 let attr = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
-                let alt = caption.as_deref().filter(|c| !c.is_empty()).map(|c| format!(" alt=\"{}\"", attr(c))).unwrap_or_default();
+                // (`alt`'s spaces at its ends are the attribute's, not words: a reader trims them)
+                let alt = caption.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(|c| format!(" alt=\"{}\"", attr(c))).unwrap_or_default();
                 format!("<img src=\"{}\"{alt} width=\"{}\">", attr(&self.keep(src, true)), w.round())
             }
             BlockKind::Image { src, caption, .. } if self.opts.in_place => {
@@ -336,7 +414,7 @@ impl Writer<'_> {
                 }
                 None => String::new(),
             },
-            BlockKind::Table(t) => table(t, &mut |k| self.object_link(k)),
+            BlockKind::Table(t) => table(t, self.opts.file, &mut |k| self.object_link(k)),
             BlockKind::Grid | BlockKind::Column { .. } => self.blocks(&b.children),
             // An add-on block: Markdown has nothing for it.
             BlockKind::Countdown(_) => String::new(),
@@ -360,7 +438,12 @@ impl Writer<'_> {
                 self.opts.sub_pages.iter().map(|t| format!("- {}", escape(&crate::model::display_title(t)))).collect::<Vec<_>>().join("\n")
             }
             BlockKind::Raw { xml, .. } => match crate::docxml::raw_summary(xml) {
-                (text, Some(link)) if crate::paste::link_ok(&link) => format!("[{}]({})", escape(if text.is_empty() { &link } else { &text }), link.replace(' ', "%20")),
+                // written as a link in the text is (a bare address when it is its own words)
+                (text, Some(link)) if crate::paste::link_ok(&link) => {
+                    let mut t = RichText::default();
+                    t.push(if text.is_empty() { &link } else { &text }, Marks { link: Some(link.clone()), ..Default::default() });
+                    inline(&t, &mut |_| None)
+                }
                 (text, _) => escape(&text).replace('\n', "<br>"),
             },
         }
@@ -527,6 +610,58 @@ pub fn apply_table_widths(blocks: &mut [Block], widths: &[Vec<f32>]) {
     walk(blocks, widths, &mut 0);
 }
 
+/// The folded blocks of `blocks` for a Markdown file's Meta (#531), which its text cannot hold.
+/// Its blocks have no ids, so each is known by what it says: its kind and text, numbered among
+/// blocks that say the same (`fold_keys`). An edit elsewhere, here or in another editor, leaves a
+/// fold where it was; one to the block's own text opens it again.
+pub fn folds(blocks: &[Block]) -> Vec<String> {
+    let mut out = vec![];
+    fold_keys(blocks, &mut std::collections::HashMap::new(), &mut |b, key| if b.folded { out.push(key) });
+    out
+}
+
+/// `folds` given back to the blocks of `blocks` that still say the same, and can still fold.
+pub fn apply_folds(blocks: &mut [Block], folds: &[String]) {
+    fn walk(blocks: &mut [Block], seen: &mut std::collections::HashMap<String, usize>, folds: &std::collections::HashSet<&str>) {
+        for b in blocks {
+            if let Some(key) = fold_key(b, seen) && folds.contains(key.as_str()) && fold_holds(b) { b.folded = true; }
+            walk(&mut b.children, seen, folds);
+        }
+    }
+    walk(blocks, &mut std::collections::HashMap::new(), &folds.iter().map(String::as_str).collect());
+}
+
+/// Every block that could be folded, in reading order, with its key.
+fn fold_keys(blocks: &[Block], seen: &mut std::collections::HashMap<String, usize>, f: &mut impl FnMut(&Block, String)) {
+    for b in blocks {
+        if let Some(key) = fold_key(b, seen) { f(b, key); }
+        fold_keys(&b.children, seen, f);
+    }
+}
+
+/// A block's key in `folds`: 16 hex digits of the SHA-1 of its kind and text, then `#n` for the
+/// n-th block before it that says the same (from 1). Blocks of kinds that never fold have none.
+fn fold_key(b: &Block, seen: &mut std::collections::HashMap<String, usize>) -> Option<String> {
+    let kind = match b.kind {
+        BlockKind::Heading { .. } => "h",
+        BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => "l",
+        BlockKind::Text => "p",
+        BlockKind::Code { .. } => "c",
+        _ => return None,
+    };
+    let digest = sha1_smol::Sha1::from(format!("{kind}\n{}", b.text.text)).digest().bytes();
+    let base: String = digest[..8].iter().map(|x| format!("{x:02x}")).collect();
+    let n = seen.entry(base.clone()).or_insert(0);
+    *n += 1;
+    Some(if *n == 1 { base } else { format!("{base}#{}", *n - 1) })
+}
+
+/// Whether a fold on `b` hides anything: a heading's section and a code block's code always; a
+/// list item or paragraph only its children.
+fn fold_holds(b: &Block) -> bool {
+    matches!(b.kind, BlockKind::Heading { .. } | BlockKind::Code { .. }) || !b.children.is_empty()
+}
+
 /// A link target that survives the parser: spaces and parentheses escaped.
 /// `b` (or a block in it) is a picture whose relative source is not beside the
 /// file (`resolve_present` left it) but is the library's own; `absolute`: instead one an older
@@ -561,7 +696,8 @@ pub fn resolve_present(blocks: &mut [Block], dir: &Path) {
 
 /// A callout's first paragraph that is its `[!type] title`: a line all in bold.
 fn callout_title(b: &Block) -> bool {
-    b.kind == BlockKind::Text && b.children.is_empty() && !b.text.text.trim().is_empty() && !b.text.text.contains('\n') && b.text.spans().all(|(_, m)| m.bold && m.inline.is_none())
+    // (an object in it, written as its words, is so read back: no object keeps it from being one)
+    b.kind == BlockKind::Text && b.children.is_empty() && !b.text.text.trim().is_empty() && !b.text.text.contains('\n') && b.text.spans().all(|(_, m)| m.bold)
 }
 
 /// `text` sizes a picture Obsidian's way somewhere (`![alt|300](…)`).
@@ -1060,8 +1196,13 @@ pub fn write_file_with(doc: &Document, front: &str, opts: &Options) -> Export {
     let opts = Options { in_place: true, file: true, library_dir: opts.library_dir, base: opts.base, name: opts.name, copied: opts.copied, original: opts.original, wiki: opts.wiki, dir: opts.dir, mentions: opts.mentions, attach: opts.attach, ..Default::default() };
     let mut w = Writer { opts: &opts, files: vec![], generated: vec![], missing: 0 };
     let mut pieces = w.pieces(&doc.blocks);
-    // Empty lines at the very end show nothing (the editor adds one for a click below the text).
-    while pieces.last().is_some_and(|p| p.text == BLANK) { pieces.pop(); }
+    // Empty lines at the very end show nothing (the editor adds one for a click below the text),
+    // nor does an empty one with only empty ones indented under it.
+    // Those the file being saved ends with are its own, though (`&nbsp;` written last; a line of
+    // spaces is none).
+    let blank = |p: &Piece| p.text.lines().all(|l| l.trim() == BLANK);
+    let own = opts.original.map_or(0, |o| front_matter(o.trim_start_matches('\u{feff}')).1.lines().map(str::trim).filter(|l| !l.is_empty()).rev().take_while(|l| *l == BLANK).count());
+    while pieces.iter().rev().take_while(|p| blank(p)).count() > own { pieces.pop(); }
     let canonical = joined(&pieces);
     // Kept lines must still read back as the document; if a kept spacing
     // changes what a neighbour means, try again more strictly, then give up
@@ -1076,10 +1217,9 @@ pub fn write_file_with(doc: &Document, front: &str, opts: &Options) -> Export {
             .unwrap_or_else(|| if reads_as(&canonical, &canonical, &opts) { canonical } else { preserve(original, &pieces, &opts, false, true) }),
         None => canonical,
     };
-    // A file opening with a `---` line would read back as front matter.
-    let misread = front.is_empty() && !front_matter(&body).0.is_empty();
-    let body = match body.strip_prefix("---\n").filter(|_| misread) { Some(rest) => format!("***\n{rest}"), None => body };
-    let text = if body.trim().is_empty() { front.to_string() } else { format!("{front}{body}") };
+    let body = if front.is_empty() { not_front_matter(body) } else { body };
+    // (front matter whose closing `---` ends the file has no line break after it to start the body on)
+    let text = if body.trim().is_empty() { front.to_string() } else if front.is_empty() || front.ends_with('\n') { format!("{front}{body}") } else { format!("{front}\n{body}") };
     Export { text, files: w.files, generated: vec![], missing: 0 }
 }
 
@@ -1115,6 +1255,8 @@ fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, leas
             }
             let s = w.block(b, seq);
             if s.is_empty() && !list { continue; }
+            // (as `pieces` writes it: a space first under a list held)
+            let s = match s.strip_prefix(' ') { Some(rest) if prev_list && !list && opts.file && b.kind == BlockKind::Text => format!("&#32;{rest}"), _ => s };
             // A picture found only from the library (the file moved, or an older build
             // wrote `.assets/…` or an absolute path) is written again, relative to the file: never kept as it was.
             let s = if absolute || (opts.dir.is_some() && stale(b, opts, false)) { format!("{s}\u{0}") } else { s };
@@ -1352,11 +1494,18 @@ fn match_pieces(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
     out
 }
 
-fn table(t: &Table, files: &mut impl FnMut(&InlineKind) -> Option<String>) -> String {
+fn table(t: &Table, file: bool, files: &mut impl FnMut(&InlineKind) -> Option<String>) -> String {
     let cols = t.rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
     let mut cell = |c: &TableCell| {
-        let parts: Vec<String> = c.blocks.iter().map(|b| inline(&b.text, files)).filter(|s| !s.is_empty()).collect();
-        parts.join("<br>").replace('|', "\\|")
+        // Its paragraphs are lines of one (`<br>` between), as read back: written as one, escaped alike.
+        let mut text = RichText::default();
+        for b in c.blocks.iter().filter(|b| !inline(&b.text, files).is_empty()) {
+            if !text.is_empty() { text.push("\n", Marks::default()) }
+            text.append(&b.text);
+        }
+        // A reader drops the spaces around a cell's words: a file holds them (`&#32;`).
+        let s = inline(&text, files).replace('|', "\\|");
+        if file { hold_end(hold_lead(s, true)) } else { s }
     };
     let mut row = |r: &Vec<TableCell>| {
         let mut cells: Vec<String> = r.iter().map(&mut cell).collect();
@@ -1388,8 +1537,19 @@ fn table(t: &Table, files: &mut impl FnMut(&InlineKind) -> Option<String>) -> St
     // 表注: Markdown has no caption slot of its own; a plain line above the
     // table, then a blank line, keeps the text (and its `$…$` source) beside
     // the table without claiming a new syntax.
+    // Its words are escaped as a paragraph's are, reading back as one (its `$…$` as they are).
     match t.caption.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        Some(c) => format!("{c}\n\n{body}"),
+        Some(c) => {
+            static MATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\$[^$\r\n]+\$").unwrap());
+            let (mut out, mut end) = (String::new(), 0);
+            for m in MATH.find_iter(c) {
+                out.push_str(&escape(&c[end..m.start()]));
+                out.push_str(m.as_str());
+                end = m.end();
+            }
+            out.push_str(&escape(&c[end..]));
+            format!("{}\n\n{body}", hold_start(out))
+        }
         None => body,
     }
 }
@@ -1415,9 +1575,22 @@ fn hold_end(s: String) -> String {
     }
 }
 
+/// `s` with the spaces and tabs it starts with as character references where a reader drops
+/// them: all of them (no-break spaces too) after a heading's or an item's marker (`all`), a
+/// paragraph's tabs (its spaces a file keeps).
+fn hold_lead(s: String, all: bool) -> String {
+    let n = s.len() - if all { s.trim_start() } else { s.trim_start_matches([' ', '\t']) }.len();
+    if n == 0 || !all && !s[..n].contains('\t') { return s }
+    format!("{}{}", s[..n].chars().map(|c| format!("&#{};", c as u32)).collect::<String>(), &s[n..])
+}
+
 /// `s` (a block's text as written) with what would open another block at
-/// its start escaped: `# `, `> `, `- `, `+ `, `1. `, `1) `, `---`.
+/// its start escaped: `# `, `> `, `- `, `+ `, `1. `, `1) `, `---`; after spaces too, which a
+/// file keeps at a paragraph's start but are no indentation to a reader.
 fn hold_start(s: String) -> String {
+    // (no-break spaces too: a reader trims a line of them)
+    let lead = s.len() - s.trim_start().len();
+    if lead > 0 { return format!("{}{}", &s[..lead], hold_start(s[lead..].to_string())) }
     let rest = |n: usize| s[n..].chars().next().is_none_or(|c| c == ' ' || c == '\t');
     let digits = s.bytes().take_while(u8::is_ascii_digit).count();
     let hashes = s.bytes().take_while(|&b| b == b'#').count();
@@ -1429,9 +1602,28 @@ fn hold_start(s: String) -> String {
 }
 
 fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for (i, c) in s.char_indices() {
-        if matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~') || c == '&' && crate::paste::char_ref(&s[i..]).is_some() {
+    escape_in(s, 0..s.len())
+}
+
+/// `escape` for `line[r]`, with the words around it in the line.
+fn escape_in(line: &str, r: std::ops::Range<usize>) -> String {
+    let mut out = String::with_capacity(r.len());
+    for (i, c) in line[r.clone()].char_indices().map(|(i, c)| (r.start + i, c)) {
+        // (a `$` wherever it might open an equation, the marks written around these words being
+        // where one may start or end: money too, `$5` being one up to a `$` after it)
+        // (a line break is written `<br>`: no space)
+        // (and one only where a `$` after it might close it)
+        let opens = |i: usize| (i == r.start || crate::paste::math_boundary(line[..i].chars().last())) && !line[i + 1..].starts_with(' ')
+            && line[i + 1..].contains('$');
+        // (but money, `$5 and $10`, stays as typed: the words up to the next `$` are this run's,
+        // with no marks between, that `$` is written bare, and the reader takes `$5` for money)
+        let money = || line[i + 1..].starts_with(|c: char| c.is_ascii_digit())
+            && line[i + 1..].find('$').map(|k| i + 1 + k).is_some_and(|j| j < r.end && !opens(j) && !line[..j].ends_with('$')
+                && crate::paste::math_at(line[..i].chars().last(), &line[i..]).is_none());
+        let math = || opens(i) && !money()
+            // (right after an equation's, it would keep that one from closing)
+            || line[..i].ends_with('$');
+        if matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~') || c == '&' && crate::paste::char_ref(&line[i..]).is_some() || c == '$' && math() {
             out.push('\\');
         }
         out.push(c);
@@ -1456,11 +1648,14 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
     let mut runs: Vec<(Md, String)> = vec![];
     let mut display_math = false;
     for (r, m) in t.spans() {
+        let mut button = None;
         let s = match m.inline.as_ref().and_then(Inline::equation) {
             Some(src) if src.contains('\n') => {
                 display_math = true;
                 t.text[r].chars().map(|_| format!("$$\n{src}\n$$")).collect()
             }
+            // (an empty one has no Markdown: `$$` is words, or opens one that takes in what follows)
+            Some(src) if src.trim().is_empty() => String::new(),
             Some(src) => t.text[r].chars().map(|_| format!("${src}$")).collect(),
             None => match &m.inline {
                 Some(Inline { kind: InlineKind::Footnote(id), .. }) => t.text[r].chars().map(|_| format!("[^{id}]")).collect(),
@@ -1468,11 +1663,9 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
                 Some(obj) => {
                     // An 打开超链接 button exports as a link.
                     let (text, link) = crate::docxml::raw_summary(&obj.xml);
-                    let s = match link.filter(|l| matches!(obj.kind, InlineKind::Button(_)) && crate::paste::link_ok(l)) {
-                        Some(l) => format!("[{text}]({l})"),
-                        None => text,
-                    };
-                    t.text[r].chars().map(|_| s.clone()).collect()
+                    // (its words written as a link's, not as words with brackets in them)
+                    button = link.filter(|l| matches!(obj.kind, InlineKind::Button(_)) && crate::paste::link_ok(l));
+                    t.text[r].chars().map(|_| text.clone()).collect()
                 }
                 None => t.text[r].to_string(),
             },
@@ -1484,7 +1677,7 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
             strike: m.strike,
             underline: m.underline,
             code: m.code,
-            link: file_link.or_else(|| m.link.clone().filter(|url| crate::paste::link_ok(url) || crate::paste::relative_link(url) || url.starts_with("quiet-wiki:"))),
+            link: file_link.or(button).or_else(|| m.link.clone().filter(|url| crate::paste::link_ok(url) || crate::paste::relative_link(url) || url.starts_with("quiet-wiki:"))),
             math: m.inline.as_ref().and_then(Inline::equation).is_some(),
         };
         match runs.last_mut() {
@@ -1493,31 +1686,64 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
         }
     }
     let mut out = String::new();
+    // (the spaces the last run kept outside its markers, to take back in when the next goes on with them)
+    let mut held_next = 0;
+    // (where the words the last runs wrote start: an address running on is looked for there)
+    let mut last_at = 0;
+    // (the line's words, for what they hold across runs: an equation's `$`s)
+    let line: String = runs.iter().map(|(_, s)| s.as_str()).collect();
+    let mut off = 0;
     for (m, s) in runs {
+        let at = off;
+        off += s.len();
+        // (only just after it: a run written other than below keeps none)
+        let mut held = std::mem::take(&mut held_next);
+        // (none after a run written other than below, or as a link or code: no words of an address)
+        let from = std::mem::replace(&mut last_at, usize::MAX);
         if s.is_empty() {
             continue;
         }
+        // A `!` just before a link would make it a picture (`![…](…)`, `![[…]]`).
+        let bang = |out: &mut String| if out.ends_with('!') && out.bytes().rev().skip(1).take_while(|&c| c == b'\\').count() % 2 == 0 { out.insert(out.len() - 1, '\\') };
         if let Some(raw) = m.link.as_deref().and_then(|l| l.strip_prefix("quiet-wiki:")) {
+            bang(&mut out);
             let (target, label) = raw.split_once('|').unwrap_or((raw, raw));
             if s == label { out.push_str(&format!("[[{raw}]]")); }
             else { out.push_str(&format!("[[{target}|{s}]]")); }
             continue;
         }
-        // Emphasis markers must hug the text: keep outer spaces outside.
-        let body = s.trim();
-        let lead = &s[..s.len() - s.trim_start().len()];
-        let trail = &s[s.trim_end().len()..];
+        // Emphasis markers must hug the text: keep outer spaces outside (code's are its own).
+        let own = m.code && !s.trim().is_empty();
+        let body = if own { s.as_str() } else { s.trim() };
+        let mut lead = if own { "" } else { &s[..s.len() - s.trim_start().len()] };
+        let trail = if own { "" } else { &s[s.trim_end().len()..] };
         if m.math {
+            // (an address before it would run on into its `$`)
+            let _ = run_on(&mut out, from, &s);
             out.push_str(&s);
             continue;
         }
         if body.is_empty() {
             out.push_str(&s);
+            // (emphasised spaces alone: between two runs of it, which take them in)
+            if m.bold || m.italic || m.strike || m.underline { held_next = held + s.len() }
             continue;
         }
-        let mut x = if m.code {
-            let tick = if body.contains('`') { "``" } else { "`" };
-            format!("{tick}{body}{tick}")
+        // A bare address reads back as this link (in bold or the like too): written so again.
+        // (an address with `)` in it, as written in a link, `%29`, is the same address)
+        let bare = m.link.as_ref().map(|url| url.replace("%29", ")")).is_some_and(|url| !m.code && !body.contains(char::is_whitespace)
+            && (url == body && (body.starts_with("https://") || body.starts_with("http://")) || body.starts_with("www.") && url == format!("https://{body}")));
+        // (an address in it written as a link: no words of one after for the next run to look at)
+        let mut wrapped = false;
+        let mut x = if bare {
+            body.to_string()
+        } else if m.code {
+            // Longer than any run of backticks inside, set off by spaces where one is at an end.
+            let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let tick = "`".repeat(longest + 1);
+            // (a reader takes one space off each end where both have one)
+            let pad = if body.starts_with('`') || body.ends_with('`') || body.starts_with(' ') && body.ends_with(' ') { " " } else { "" };
+            format!("{tick}{pad}{body}{pad}{tick}")
         } else {
             // Embeds, and footnotes (`[^1]`, a definition's `[^1]:`), stay as written: escaped they would be text.
             static EMBED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"!\[\[[^\[\]\r\n]+\]\]|!\[[^\[\]\r\n]*\]\([^()\r\n]+\)|\[\^[^\[\]\^\\\s]+\]").unwrap());
@@ -1525,11 +1751,12 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
             let mut end = 0;
             // `[^1](x)` would read back as a link: that one is escaped.
             for span in EMBED.find_iter(body).filter(|m| !(m.as_str().starts_with("[^") && body[m.end()..].starts_with('('))) {
-                escaped.push_str(&escape(&body[end..span.start()]));
+                escaped.push_str(&escape_in(&line, at + lead.len() + end..at + lead.len() + span.start()));
+                wrapped |= run_on(&mut escaped, 0, span.as_str()).is_some();
                 escaped.push_str(span.as_str());
                 end = span.end();
             }
-            escaped.push_str(&escape(&body[end..]));
+            escaped.push_str(&escape_in(&line, at + lead.len() + end..at + lead.len() + body.len()));
             escaped
         };
         if m.underline {
@@ -1544,20 +1771,69 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
         if m.bold {
             x = format!("**{x}**");
         }
-        if let Some(url) = &m.link {
-            // A bare address reads back as this link: written so again.
-            let bare = !m.bold && !m.italic && !m.strike && !m.underline && !body.contains(char::is_whitespace)
-                && (url == body && (body.starts_with("https://") || body.starts_with("http://")) || body.starts_with("www.") && *url == format!("https://{body}"));
-            x = if bare { body.to_string() } else { format!("[{x}]({})", url.replace(' ', "%20").replace(')', "%29")) };
+        if let Some(url) = m.link.as_ref().filter(|_| !bare) {
+            x = format!("[{x}]({})", url.replace(' ', "%20").replace(')', "%29"));
+            if lead.is_empty() { bang(&mut out) }
         }
+        // Bold right after bold (italic after italic, a strike after one) that differs inside stays
+        // open (`**d<u>中</u>**`): closed and opened again, the delimiters would run together into
+        // `****`, which no reader takes apart. So does an underline, though `</u><u>` would read.
+        // (outside in: bold and italic, a strike, an underline; with the spaces between, both runs'
+        // own, inside: an address in it ends there as it did)
+        loop {
+            let base = out.len() - held;
+            // (closing the last run's markers: the spaces after them, then this run's, held for the next kind in)
+            let close = |out: &mut String, n: usize| { let gap = format!("{}{lead}", &out[base..]); out.truncate(base - n); out.push_str(&gap); gap.len() };
+            if let Some(c) = x.chars().next().filter(|c| matches!(c, '*' | '~')) {
+                let (mut a, b) = (base - out[..base].trim_end_matches(c).len(), x.len() - x.trim_start_matches(c).len());
+                // (an escaped first one is the words', `*\**`)
+                if out[..base - a].bytes().rev().take_while(|&c| c == b'\\').count() % 2 == 1 { a -= 1 }
+                if a == b && (c == '*' && a <= 3 || c == '~' && a == 2) {
+                    held = close(&mut out, a);
+                    lead = "";
+                    x.drain(..b);
+                    continue;
+                }
+            } else if x.starts_with("<u>") && out[..base].ends_with("</u>") && out[..base - 4].bytes().rev().take_while(|&c| c == b'\\').count() % 2 == 0 {
+                held = close(&mut out, 4);
+                lead = "";
+                x.drain(..3);
+                continue;
+            }
+            break;
+        }
+        let from = run_on(&mut out, from, &format!("{lead}{x}")).unwrap_or(from);
+        if !(m.code || m.link.is_some() && !bare || wrapped) { last_at = from.min(out.len()) }
         out.push_str(lead);
         out.push_str(&x);
         out.push_str(trail);
+        held_next = trail.len();
     }
     if display_math {
         return out.replace("$$<br>", "$$\n").replace("<br>$$", "\n$$");
     }
     out.replace('\n', "<br>")
+}
+
+/// An address `out` ends with, from `from` on (a bare link's, or one in words, which reads back
+/// as a link anyway; punctuation after it is none of it), that `next` would run on into when
+/// read, written as a link, `[…](…)`, to end where it does.
+fn run_on(out: &mut String, from: usize, next: &str) -> Option<usize> {
+    let start = (out.len() - (out.len() - out.trim_end_matches(|c: char| !c.is_whitespace()).len())).max(from);
+    let (p, n) = out.get(start..).into_iter().flat_map(|w| w.char_indices()).map(|(p, _)| start + p)
+        .filter(|&p| !out[..p].ends_with(char::is_alphanumeric))
+        .find_map(|p| crate::paste::bare_url(&out[p..]).filter(|&n| out[p + n..].chars().all(|c| ".,;:!?)]}*_~".contains(c))).map(|n| (p, n)))?;
+    if crate::paste::bare_url(&format!("{}{next}", &out[p..])) == Some(n) { return None }
+    let rest = out.split_off(p + n);
+    let url = out.split_off(p);
+    let href = if url.starts_with("www.") { format!("https://{url}") } else { url.clone() };
+    // (a `!` before would make it a picture)
+    if out.ends_with('!') && out.bytes().rev().skip(1).take_while(|&c| c == b'\\').count() % 2 == 0 { out.insert(out.len() - 1, '\\') }
+    out.push_str(&format!("[{}]({})", escape(&url), href.replace(' ', "%20").replace(')', "%29")));
+    // (where the link ends: no words of an address before it)
+    let end = out.len();
+    out.push_str(&rest);
+    Some(end)
 }
 
 /// What a document holds that a Markdown file of it (`write_file`, read back
@@ -1654,6 +1930,9 @@ mod tests {
         // Empty lines at the very end are not written: they show nothing.
         assert_eq!(write_file(&doc(&["a", "", "b", "", ""]), "", None), "a\n\n&nbsp;\n\nb\n");
         assert_eq!(write_file(&doc(&["", ""]), "", None), "");
+        // (found by the format fuzzer: an empty paragraph indented under one read back as two, left out)
+        let nested = Document { blocks: vec![Block::text("a"), Block::text("").with_children(vec![Block::text("")])], ..Default::default() };
+        assert_eq!(write_file(&nested, "", None), "a\n");
         // Inside a quote too.
         let mut q = Block::new(BlockKind::Quote, RichText::default());
         q.children = doc(&["a", "", "b  "]).blocks;
@@ -2111,7 +2390,8 @@ mod tests {
         assert_eq!(preserved("- [/] half\n- [ ] open\n", |d| d.blocks[1].text.push(" Z", Marks::default())), "- [/] half\n- [ ] open Z\n");
         // A callout inside a callout, as Obsidian nests them: still nested after an edit.
         assert_eq!(typed("> [!note] Outer\n> > [!tip] Inner\n> > inner body\n"), "> [!note] Outer Z\n> > [!tip] Inner\n> > inner body\n");
-        assert_eq!(preserved("> [!note] Outer\n> > [!tip] Inner\n> > inner body\n", |d| d.blocks[0].children[2].text.push(" Z", Marks::default())), "> [!note] Outer\n> > [!tip] Inner\n> > inner body Z\n");
+        assert_eq!(preserved("> [!note] Outer\n> > [!tip] Inner\n> > inner body\n", |d| d.blocks[0].children[1].children[1].text.push(" Z", Marks::default())), "> [!note] Outer\n> > [!tip] Inner\n> > inner body Z\n");
+        assert!(matches!(parse_file("> [!note] Outer\n> > [!tip] Inner\n", "t", None).blocks[0].children[1].kind, BlockKind::Callout { .. }));
         assert_eq!(typed("####### seven\n"), "####### seven Z\n");
         // A display equation of one line, its block written again: still a display equation.
         let eq = |d: &mut Document| { let b = &mut d.blocks[1]; let m = Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation("x^2".into()))), ..Default::default() }; b.text = RichText::default(); b.text.push(crate::editor::core::EQUATION, m); };
@@ -2179,6 +2459,596 @@ mod tests {
         }
     }
 
+    /// Found by the format fuzzer: an address in bold (italics, a strike) with words after it
+    /// across a tab or a space read back as a link and the rest, written apart the next time.
+    #[test]
+    fn emphasis_stays_open_across_spaces_after_an_address() {
+        for md in ["- [x] ***<u>)\thttp://a.b/</u>***\n", "*http://a.b/c?d=1&e=2\t\\`*\n", "###### **http://a.b/c?d=1&e=2+ \u{200b}**\n", "~~#\u{a0}http://a.b/~~\n", "**a** b **c**\n"] {
+            assert_eq!(write_file(&parse_file(md, "", None), "", None), md);
+        }
+    }
+
+    /// Found by the format fuzzer: a paragraph a space in, after a list and an empty line, read
+    /// back as the last item's (CommonMark: it has to be in as far as the item's words).
+    #[test]
+    fn a_paragraph_less_in_than_an_items_words_is_not_the_items() {
+        let doc = parse_file("- [ ] \n    -\n\n    [x](y.md)\n\n é\n", "t", None);
+        assert_eq!(crate::docxml::serialize(&doc), "<title>t</title>\n<checkbox done=\"false\">\n  <ul>\n    <li></li>\n  </ul>\n  <p><a href=\"y.md\">x</a></p>\n</checkbox>\n<p> é</p>\n");
+        let kids = |md: &str| parse_file(md, "t", None).blocks[0].children.len();
+        assert_eq!((kids("1. a\n\n  b\n"), kids("1. a\n\n   b\n"), kids("- a\n\n  b\n")), (0, 1, 1));
+    }
+
+    /// Found by the format fuzzer: an Obsidian callout whose body was an empty paragraph and
+    /// blocks Markdown has nothing for was written with that paragraph, `> &nbsp;`, read back as
+    /// no body; one whose title started with a space had two after its type.
+    #[test]
+    fn an_obsidian_callouts_empty_body_and_title_read_back() {
+        let doc = crate::docxml::parse("<title></title><callout emoji=\"💡\" md-type=\"note+\"><datatable src=\"a.sqlite\" height=\"258\"/><p></p></callout><callout emoji=\"💡\" md-type=\"warning-\"><p><b> -</b></p></callout>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "> [!note]+\n\n> [!warning]- -\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+        // a bold paragraph first after such blocks is its title, as read back
+        let doc = crate::docxml::parse("<title></title><callout emoji=\"💡\" md-type=\"warning-\"><datatable src=\"a.sqlite\" height=\"258\"/><p><a href=\"https://a.com/\"><b>'</b></a></p></callout>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "> [!warning]- ['](https://a.com/)\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: 下载为 Markdown wrote a paragraph after a list starting with
+    /// spaces and then marked words (`  **^**x`) as it was, read back as the list's last item's.
+    #[test]
+    fn an_exported_paragraph_after_a_list_starts_with_no_space() {
+        let doc = crate::docxml::parse("<title></title><checkbox done=\"false\">a</checkbox><p>  <b>^</b>x</p>").unwrap();
+        assert_eq!(export(&doc, &Options::default()).text, "- [ ] a\n\n**^**x\n");
+    }
+
+    /// Found by the format fuzzer: a file of front matter alone, its closing `---` last with no
+    /// line break, saved with words added had them on that line (`--- 改`): no front matter then.
+    #[test]
+    fn words_after_front_matter_ending_the_file_start_a_line() {
+        let src = "---\na: 1\n---";
+        let mut doc = parse_file(src, "t", None);
+        doc.blocks = vec![Block::new(BlockKind::Text, RichText::plain("改"))];
+        let out = write_file_with(&doc, front_matter(src).0, &Options { original: Some(src), ..Default::default() }).text;
+        assert_eq!(out, "---\na: 1\n---\n改\n");
+        assert_eq!(front_matter(&out).0, "---\na: 1\n---\n");
+    }
+
+    /// Found by the format fuzzer: an Obsidian callout's first line all in bold with an object in
+    /// it (a citation, written as its words) was written as its body, and as its title the next
+    /// time, read back as words.
+    #[test]
+    fn a_callouts_bold_first_line_with_an_object_is_its_title() {
+        let doc = crate::docxml::parse("<title></title><callout emoji=\"📌\" md-type=\"tip\"><p><b><cite type=\"doc\" doc-id=\"doc-1\" file-type=\"docx\">`</cite> <latex>x</latex></b></p></callout>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "> [!tip] \\` $x$\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: a `$` right after an equation, `$x$$`, kept it from closing
+    /// when read.
+    #[test]
+    fn a_dollar_after_an_equation_is_escaped() {
+        let doc = crate::docxml::parse("<title></title><p><latex>E=mc^2</latex>$ a</p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "$E=mc^2$\\$ a\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+    }
+
+    /// Found by the format fuzzer: emphasis around code, after an escaped backtick, closed at its
+    /// marker inside the code (the escaped one was taken for the only backtick before it).
+    #[test]
+    fn code_after_an_escaped_backtick_is_passed_over() {
+        for md in ["- *<u>\\`</u>`中文*`*\n", "*\\`x^2`]*`*\n"] {
+            assert_eq!(write_file(&parse_file(md, "", None), "", None), md);
+        }
+    }
+
+    /// Found by the format fuzzer: code's spaces at its ends were written outside it, as
+    /// emphasis's are, and the file was written afresh on saving untouched.
+    #[test]
+    fn codes_spaces_at_its_ends_are_its_own() {
+        let doc = crate::docxml::parse("<title></title><p>a<code> ``a</code>b <b><code> x </code></b> <code>y </code></p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "a``` ``a```b **`  x  `** `y `\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+        let src = "` ``a`b`` a_b_c\n";
+        assert_eq!(write_file_with(&parse_file(src, "t", None), "", &Options { original: Some(src), ..Default::default() }).text, src);
+    }
+
+    /// Found by the format fuzzer: a line starting with an equation, `$$y$$ words`, opened a
+    /// display equation that went on to a line ending in `$$` further down, taking all between.
+    #[test]
+    fn an_equation_in_a_line_of_words_opens_no_display_one() {
+        let doc = parse_file("$$y$$  &amp;  $$y$$\n", "t", None);
+        assert_eq!(crate::docxml::serialize(&doc).matches("<latex>y</latex>").count(), 2);
+        let src = "$$y$$ 红\n\n* a\n\n> b $$y$$\n";
+        let doc = parse_file(src, "t", None);
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(write_file_with(&doc, "", &Options { original: Some(src), ..Default::default() }).text, src);
+    }
+
+    /// Found by the format fuzzer: words typed after a display equation (an equation of several
+    /// lines) were written after its closing `$$`, which then closed nothing: the equation read
+    /// back as words.
+    #[test]
+    fn an_equation_of_several_lines_among_words_is_written_on_one() {
+        let src = "a\n\n$$\n\\frac{a}{b}\n+ c\n$$\n";
+        let mut doc = parse_file(src, "t", None);
+        doc.blocks[1].text.push(" 改", Marks::default());
+        let out = write_file_with(&doc, "", &Options { original: Some(src), ..Default::default() }).text;
+        assert_eq!(out, "a\n\n$\\frac{a}{b} + c$ 改\n");
+        assert_eq!(write_file(&parse_file(&out, "t", None), "", None), out);
+    }
+
+    /// Found by the format fuzzer: a paragraph starting with spaces under a list (an item a tab
+    /// in) wasn't kept as the file had it when saved untouched, but written afresh.
+    #[test]
+    fn a_paragraph_with_spaces_under_a_list_is_kept() {
+        let src = "\t* a\n\n    code line\n    b\n";
+        let doc = parse_file(src, "t", None);
+        assert_eq!(write_file_with(&doc, "", &Options { original: Some(src), ..Default::default() }).text, src);
+    }
+
+    /// Found by the format fuzzer: a file ending in an empty paragraph (`\t&nbsp;`) lost it on
+    /// saving untouched, as though it were the empty line the editor keeps at the end.
+    #[test]
+    fn a_files_own_last_empty_paragraph_stays() {
+        let src = "a\n\n\t&nbsp;\n";
+        let doc = parse_file(src, "t", None);
+        assert_eq!(write_file_with(&doc, "", &Options { original: Some(src), ..Default::default() }).text, src);
+        // (one the editor added is none of the file's)
+        let mut more = doc.clone();
+        more.blocks.push(Block::new(BlockKind::Text, RichText::default()));
+        assert_eq!(write_file_with(&more, "", &Options { original: Some(src), ..Default::default() }).text, src);
+        assert_eq!(write_file(&more, "", None), "a\n");
+        let src = "---\na: 1\n---\n \n";
+        assert_eq!(write_file_with(&parse_file(src, "t", None), "---\na: 1\n---\n", &Options { original: Some(src), ..Default::default() }).text, "---\na: 1\n---\n");
+    }
+
+    /// Found by the format fuzzer: a table cell's paragraphs were written each on its own, then
+    /// joined (`<br>`): read back as one, its `$`s were escaped otherwise; and a `$` before a
+    /// no-break space opens an equation as read.
+    #[test]
+    fn a_cells_paragraphs_are_written_as_one() {
+        let doc = crate::docxml::parse("<title></title><table><tr><td><p><b>$</b></p><p>$</p><p></p><p>a</p></td></tr></table><p>$\u{a0}!<a href=\"#标题\">é*1.$</a></p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "| **\\$**<br>$<br>a |\n| --- |\n\n\\$\u{a0}\\![é\\*1.$](#标题)\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: a `$` before a line break in a table's cell (`$<br>**$**`).
+    #[test]
+    fn a_dollar_before_a_line_break_is_escaped() {
+        let mut t = RichText::plain("$\n");
+        t.push("$", Marks { bold: true, ..Default::default() });
+        let mut table = crate::docxml::parse("<title></title><table><tr><td><p></p></td></tr></table>").unwrap();
+        let BlockKind::Table(tb) = &mut table.blocks[0].kind else { panic!() };
+        tb.rows[0][0].blocks[0].text = t;
+        let md = write_file(&table, "", None);
+        assert_eq!(md, "| \\$<br>**$** |\n| --- |\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: an empty equation was written `$$`, which read back as an
+    /// equation of what came after it up to a `$`.
+    #[test]
+    fn an_empty_equation_is_written_as_nothing() {
+        let doc = crate::docxml::parse("<title></title><p>a<latex/><a href=\"https://a.com/\"><b><em>$</em></b></a></p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "a[***$***](https://a.com/)\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+        // a display one too (a centred paragraph of it alone)
+        let doc = crate::docxml::parse("<title></title><p align=\"center\"><latex/></p><p>b</p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+        assert!(!md.contains('$'), "{md}");
+    }
+
+    /// Found by the format fuzzer: a picture's caption with `](` in it, escaped, ended its alt there.
+    #[test]
+    fn a_pictures_caption_may_hold_brackets() {
+        let doc = crate::docxml::parse("<title></title><img path=\"/lib/.assets/a b.png\" caption=\"]((\" align=\"left\"/>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "![\\]((](/lib/.assets/a%20b.png)\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: an empty item after one with children read back as a paragraph
+    /// line, `-` (an empty item can't interrupt a paragraph, but those lines were the item's).
+    #[test]
+    fn an_empty_item_after_one_with_children_stays_an_item() {
+        let doc = crate::docxml::parse("<title></title><ul><li><p></p><p></p></li><li></li></ul>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "- \n    &nbsp;\n-\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+        assert_eq!(parse_file("a\n-\n", "", None).blocks[1].kind, BlockKind::Text);
+    }
+
+    /// Found by the format fuzzer: emphasised spaces alone between two runs of the same emphasis
+    /// (code, then an address) were written outside it, the emphasis closed and opened again.
+    #[test]
+    fn emphasised_spaces_alone_stay_inside() {
+        let doc = crate::docxml::parse("<title></title><p><em><code>&lt;</code>  http://a.b/</em> <b>a</b><span text-color=\"red\"><b> </b></span><b>b</b> <b>c</b> <i>d</i></p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "*`<`  http://a.b/* **a b** **c** *d*\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: a heading's words ending in `#`s after a space, or only `#`s,
+    /// read back without them, as its closing `#`s.
+    #[test]
+    fn a_headings_closing_hashes_are_its_words() {
+        let doc = crate::docxml::parse("<title></title><h5>#</h5><h2>a #</h2><h3>C#</h3><h1>a ##</h1>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "##### \\#\n\n## a \\#\n\n### C#\n\n# a \\##\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+    }
+
+    /// Found by the format fuzzer: an underline ending in a backslash (`\\`) was taken for an
+    /// escaped `</u>` and closed and opened again before more of it.
+    #[test]
+    fn an_underline_ending_in_a_backslash_stays_open() {
+        for md in ["<u>\\\\http://a.b/</u>\n", "<u>a\\\\</u> b\n"] {
+            assert_eq!(write_file(&parse_file(md, "", None), "", None), md);
+        }
+    }
+
+    /// Found by the format fuzzer: a 打开超链接 button, meant to be written as a link, was written
+    /// as words with brackets escaped, `\[é'\](https://…)`, whose address ran on into what followed.
+    #[test]
+    fn a_link_button_is_written_as_a_link() {
+        let doc = crate::docxml::parse("<title></title><p><button action=\"OpenLink\" src=\"https://x.cn/?a=1&amp;b\" background-color=\"light-blue\">é'*</button><em>h</em> <button action=\"FollowPage\">跟</button></p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "[é'\\*](https://x.cn/?a=1&b)*h* 跟\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: words like an equation, `$…$`, read back as one.
+    #[test]
+    fn words_like_an_equation_stay_words() {
+        let doc = crate::docxml::parse("<title></title><ol><li><em>$http://a.b/c?d=1&amp;e=2]1.$</em> $x$ costs $5 and $$y$$</li></ol>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "1. *\\$http://a.b/c?d=1&e=2\\]1.$* \\$x$ costs \\$5 and \\$\\$y$\\$\n");
+        // (with no `$` after it, none: it can't open one)
+        let doc = crate::docxml::parse("<title></title><p>costs $5</p>").unwrap();
+        assert_eq!(write_file(&doc, "", None), "costs $5\n");
+        // (nor money with a price after it, which the reader takes for money too)
+        let doc = crate::docxml::parse("<title></title><p>costs $5 and $10</p>").unwrap();
+        assert_eq!(write_file(&doc, "", None), "costs $5 and $10\n");
+        assert!(!crate::docxml::serialize(&parse_file("costs $5 and $10\n", "", None)).contains("<latex"));
+        let doc = crate::docxml::parse("<title></title><ol><li><a href=\"mailto:a@b.c\"><b><del>$é$</del></b></a><code>é</code></li></ol>").unwrap();
+        assert_eq!(write_file(&doc, "", None), "1. [**~~\\$é$~~**](mailto:a@b.c)`é`\n");
+        // (the address gets its link, as any in words)
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+        assert!(!crate::docxml::serialize(&parse_file(&md, "", None)).contains("<latex"));
+    }
+
+    /// Found by the format fuzzer: a run written apart (spaces alone, a wiki link) after one that
+    /// kept spaces outside its markers left those counted, and the next cut into a character.
+    #[test]
+    fn spaces_kept_outside_markers_count_only_for_the_next_run() {
+        let mut t = RichText::default();
+        t.push("a\u{a0}", Marks { bold: true, ..Default::default() });
+        t.push("页", Marks { link: Some("quiet-wiki:页".into()), ..Default::default() });
+        t.push("\u{a0}", Marks { bold: true, ..Default::default() });
+        t.push("b", Marks { bold: true, ..Default::default() });
+        let doc = Document { blocks: vec![Block::new(BlockKind::Text, t)], ..Default::default() };
+        assert_eq!(write_file(&doc, "", None), "**a**\u{a0}[[页]]\u{a0}**b**\n");
+    }
+
+    /// Found by the format fuzzer: a sized picture's caption with spaces at an end was written so
+    /// in `alt`, which reads back without them.
+    #[test]
+    fn a_pictures_alt_is_written_trimmed() {
+        let doc = crate::docxml::parse("<title></title><img href=\"pics/a.jpg\" width=\"330\" caption=\"  =$\"/><img href=\"pics/a.jpg\" width=\"330\" caption=\" \"/>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "<img src=\"pics/a.jpg\" alt=\"=$\" width=\"330\">\n\n<img src=\"pics/a.jpg\" width=\"330\">\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: emphasis around code holding its delimiter ended inside the code.
+    #[test]
+    fn emphasis_around_code_with_its_marker_reads_back() {
+        let doc = crate::docxml::parse("<title></title><ul><li><em><u><code>*</code></u></em> <b><code>a**b</code></b> <del><code>~~</code></del></li></ul>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "- *<u>`*`</u>* **`a**b`** ~~`~~`~~\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+    }
+
+    /// Found by the format fuzzer: emphasis ending in an escaped `*` was closed and opened again
+    /// before more of it (`*\***…*`), which reads otherwise.
+    #[test]
+    fn emphasis_ending_in_an_escaped_star_stays_open() {
+        for md in ["*\\*http://a.b/*\n", "**a\\*b** c\n", "~~a\\~http://a.b/~~\n"] {
+            assert_eq!(write_file(&parse_file(md, "", None), "", None), md);
+        }
+    }
+
+    /// Found by the format fuzzer: a link's words of code holding `]` ended the link there.
+    #[test]
+    fn a_links_code_may_hold_a_bracket() {
+        let doc = crate::docxml::parse("<title></title><ul><li><a href=\"#标题\"><b><code>]</code></b></a> <a href=\"https://a.b\"><code>a]`b</code>c</a></li></ul>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "- [**`]`**](#标题) [``a]`b``](https://a.b)[c](https://a.b)\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+        // (a code span going past the bracket is code, CommonMark too)
+        assert_eq!(crate::docxml::serialize(&parse_file("[a`](https://a.b) `b]\n", "", None)), "<title></title>\n<p>[a<code>](https://a.b) </code>b]</p>\n");
+    }
+
+    /// Found by the format fuzzer: a bare address with words right after it that it would run on
+    /// into (`#**$**`, `*Z*`) read back longer.
+    #[test]
+    fn an_address_the_words_after_would_run_into_is_a_link() {
+        let doc = crate::docxml::parse("<title></title><p><a href=\"http://a.b/c?d=1&amp;e=2#\">http://a.b/c?d=1&amp;e=2#</a><b>$</b> x <a href=\"http://a.b/c\">http://a.b/c</a><em>Z</em> <a href=\"http://a.b/d\">http://a.b/d</a>, <a href=\"http://a.b/e_f\">http://a.b/e_f</a> y</p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "[http://a.b/c?d=1&e=2#](http://a.b/c?d=1&e=2#)**$** x [http://a.b/c](http://a.b/c)*Z* http://a.b/d, http://a.b/e_f y\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+        // An address in words, not yet a link, is written as the link it reads back as.
+        for (xml, md) in [("http://a.b/c?d=1&amp;e=2#<b>$</b>", "[http://a.b/c?d=1&e=2#](http://a.b/c?d=1&e=2#)**$**\n"), ("see www.a.bc<em>x</em> y", "see [www.a.bc](https://www.a.bc)*x* y\n"),
+            ("http://a.b/c?d=1&amp;e=2<a href=\"https://a.com\"><code>=</code></a>", "[http://a.b/c?d=1&e=2](http://a.b/c?d=1&e=2)[`=`](https://a.com)\n"), ("http://a.b/c <b>x</b>", "http://a.b/c **x**\n"),
+            // (in emphasis going on, before a footnote)
+            ("<em>http://a.b/c^|<del>-</del></em>", "*[http://a.b/c^|](http://a.b/c^|)~~-~~*\n"), ("http://a.b/c2a<footnote-ref id=\"note\"/>", "[http://a.b/c2a](http://a.b/c2a)[^note]\n"),
+            ("http://a.b/c2a<footnote-ref id=\"1\"/><b>x</b>", "[http://a.b/c2a](http://a.b/c2a)[^1]**x**\n"),
+            ("http://a.b/c21.<latex>a&lt;b &amp; c</latex>", "[http://a.b/c21](http://a.b/c21).$a<b & c$\n"),
+            // (punctuation after it is none of it; one in a link before is no address in words)
+            ("http://a.b/c?d=1&amp;e=2)<a href=\"../工作/周报.xml\"><u>=</u></a>", "[http://a.b/c?d=1&e=2](http://a.b/c?d=1&e=2))[<u>=</u>](../工作/周报.xml)\n"),
+            ("<a href=\"https://a.com/?x=1&amp;y=2\">.</a>http://a.b/c?d=1&amp;e=2&amp;<a href=\"https://a.com/\"><b>x</b></a>", "[.](https://a.com/?x=1&y=2)[http://a.b/c?d=1&e=2&](http://a.b/c?d=1&e=2&)[**x**](https://a.com/)\n"),
+            // (one written so is a link, no address in words to look at again; nor is a `!` before it a picture's)
+            ("http://a.b/c?d=1&amp;e=2<b>1.http://a.b/</b>", "[http://a.b/c?d=1&e=2](http://a.b/c?d=1&e=2)**1.http://a.b/**\n"), ("!http://a.b/c<em><del>|</del></em>", "\\![http://a.b/c](http://a.b/c)*~~|~~*\n"),
+            // (with a `)` in it, `%29` in the link)
+            ("<em>http://a.b/c)|</em>(", "*[http://a.b/c)|](http://a.b/c%29|)*(\n")] {
+            let once = write_file(&crate::docxml::parse(&format!("<title></title><p>{xml}</p>")).unwrap(), "", None);
+            assert_eq!(once, md);
+            assert_eq!(write_file(&parse_file(&once, "", None), "", None), md);
+        }
+    }
+
+    /// Found by the format fuzzer: an item whose only child Markdown has nothing for was followed
+    /// by an empty line too many.
+    #[test]
+    fn children_written_as_nothing_add_no_line() {
+        let doc = crate::docxml::parse("<title></title><checkbox done=\"true\">a<sheet token=\"shtabc\"/></checkbox><ol><li seq=\"9\"><sheet token=\"shtabc\"/></li></ol><hr/>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "- [x] a\n\n9. \n\n---\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: a link right after a `!` was written `![…](…)`, a picture's syntax,
+    /// and read back as words.
+    #[test]
+    fn a_link_after_an_exclamation_mark_stays_a_link() {
+        let doc = crate::docxml::parse("<title></title><p>Wow!<a href=\"https://a.com\">x</a> !<a href=\"#标题\"><b>!</b></a> \\!<a href=\"https://b.com\">y</a></p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "Wow\\![x](https://a.com) \\![**!**](#标题) \\\\\\![y](https://b.com)\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+        let mut t = RichText::plain("a!");
+        t.push("页", Marks { link: Some("quiet-wiki:页".into()), ..Default::default() });
+        let doc = Document { blocks: vec![Block::new(BlockKind::Text, t)], ..Default::default() };
+        assert_eq!(write_file(&doc, "", None), "a\\![[页]]\n");
+    }
+
+    /// Found by the format fuzzer: a quote or callout inside a quote or callout, written `> > …`,
+    /// read back as words starting with `>` (Obsidian nests them so too).
+    #[test]
+    fn quotes_and_callouts_nest_in_a_file() {
+        let doc = crate::docxml::parse("<title></title><blockquote><blockquote><p>a</p></blockquote></blockquote><blockquote><blockquote><p></p></blockquote><p>b</p></blockquote><callout emoji=\"💡\" background-color=\"light-orange\" border-color=\"orange\"><p>x</p><blockquote><p>q</p></blockquote><callout emoji=\"📌\" background-color=\"light-orange\" border-color=\"orange\"><p>y</p></callout></callout>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "> > a\n\n> > &nbsp;\n>\n> b\n\n> 💡 x\n>\n> > q\n>\n> > 📌 y\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+        // pasted, a quote's `>` lines are words in it, as before
+        assert_eq!(crate::paste::markdown_to_blocks("> > a\n", Default::default())[0].children[0].kind, BlockKind::Text);
+    }
+
+    /// Found by the format fuzzer: a grid was written apart from the blocks around it, list items
+    /// in it and next to it as separate lists, which read back (the grid gone) as one.
+    #[test]
+    fn a_grid_is_written_with_the_blocks_around_it() {
+        let doc = crate::docxml::parse("<title></title><checkbox done=\"false\">a</checkbox><grid><column width-ratio=\"0.5\"><checkbox done=\"true\">b</checkbox></column><column width-ratio=\"0.5\"><ol><li>c</li></ol></column></grid><ol><li>d</li></ol>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "- [ ] a\n- [x] b\n\n1. c\n2. d\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: a table's caption was written as it is, `_=` or `*a*` read back
+    /// otherwise (as the paragraph it becomes) and was escaped at the next save.
+    #[test]
+    fn a_tables_caption_is_escaped_as_words() {
+        let doc = |c: &str| crate::docxml::parse(&format!("<title></title><table caption=\"{c}\"><tr><td><p></p></td></tr></table>")).unwrap();
+        let md = write_file(&doc("_= *a* # $x_1^2$ [b]"), "", None);
+        assert_eq!(md, "\\_= \\*a\\* # $x_1^2$ \\[b\\]\n\n|  |\n| --- |\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+        assert!(write_file(&doc("# x"), "", None).starts_with("\\# x\n"));
+    }
+
+    /// Found by the format fuzzer: an underlined address in italics read back as a link and an
+    /// underlined `?`, written apart the next time (`*<u>…</u><u>?</u>*`); and one followed by a
+    /// no-break space, the space outside the underline.
+    #[test]
+    fn underlines_stay_open_inside_emphasis() {
+        let doc = crate::docxml::parse("<title></title><p><em><u>http://a.b/c?</u></em> <u>http://a.b/c?d=1\u{a0}x</u> <u>a </u>b</p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "*<u>http://a.b/c?</u>* <u>http://a.b/c?d=1\u{a0}x</u> <u>a</u> b\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: a paragraph starting with spaces, then words a block opens
+    /// with, read back as that block.
+    #[test]
+    fn words_like_a_block_after_spaces_stay_words() {
+        let doc = crate::docxml::parse("<title></title><p> # x</p><p>    - y</p><p>  &gt; z</p><p> 1. w</p><p> #</p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, " \\# x\n\n    \\- y\n\n  \\> z\n\n 1\\. w\n\n \\#\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+        // after a no-break space
+        let doc = crate::docxml::parse("<title></title><p>\u{a0}&gt;</p>").unwrap();
+        assert_eq!(write_file(&doc, "", None), "\u{a0}\\>\n");
+    }
+
+    /// Found by the format fuzzer: inline code of a backtick was written `` ````` ``, which reads
+    /// as a code fence; a line opening with three backticks and holding more read as one too.
+    #[test]
+    fn inline_code_with_backticks_reads_back() {
+        let doc = crate::docxml::parse("<title></title><p><code>`</code></p><p><code>``x</code> and <code>a```b</code></p><p><code>x`</code></p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "`` ` ``\n\n``` ``x ``` and ````a```b````\n\n`` x` ``\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+        assert_eq!(parse_file("```rust\nx\n```\n", "", None).blocks[0].kind, BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false });
+    }
+
+    /// Found by the format fuzzer: spaces around a table cell's words were lost on reading.
+    #[test]
+    fn spaces_around_a_cells_words_stay() {
+        let doc = crate::docxml::parse("<title></title><table><tbody><tr><td><p> </p></td><td><h4>\u{a0}</h4></td><td><p> x  y </p></td></tr></tbody></table>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "| &#32; | &#160; | &#32;x  y&#32; |\n| --- | --- | --- |\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+        assert_eq!(export(&doc, &Options::default()).text, "|   | \u{a0} |  x  y  |\n| --- | --- | --- |\n");
+    }
+
+    /// Found by the format fuzzer: a paragraph starting with a space under a list read back as
+    /// the last item's.
+    #[test]
+    fn a_paragraph_starting_with_a_space_under_a_list_stays_apart() {
+        let doc = crate::docxml::parse("<title></title><ul><li></li></ul><p> x</p><ol><li>a</li></ol><p>  b</p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "- \n\n&#32;x\n\n1. a\n\n&#32; b\n");
+        let back = parse_file(&md, "", None);
+        assert_eq!(write_file(&back, "", None), md);
+        assert_eq!(back.blocks.iter().map(|b| b.text.text.as_str()).collect::<Vec<_>>(), ["", " x", "a", "  b"]);
+    }
+
+    /// Found by the format fuzzer: a link whose words hold a bracket, written escaped, read the
+    /// escaped bracket as the end of the words.
+    #[test]
+    fn a_bracket_in_a_links_words_reads_back() {
+        let doc = crate::docxml::parse("<title></title><p><a href=\"https://a.com/?x=1&amp;y=2\">]</a> <a href=\"../a.md\">a [b] c\\</a></p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "[\\]](https://a.com/?x=1&y=2) [a \\[b\\] c\\\\](../a.md)\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+    }
+
+    /// Found by the format fuzzer: a code block in a list item lost its blank lines, and with two in
+    /// a row the item ended there, the rest of the code read as paragraphs and a fence.
+    #[test]
+    fn a_code_block_in_an_item_keeps_its_blank_lines() {
+        let doc = crate::docxml::parse("<title></title><ul><li>a<pre lang=\"bash\"><code>x\n\n\ny\n\nz</code></pre><p>b</p></li></ul><p>c</p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "- a\n    ```bash\n    x\n\n\n    y\n\n    z\n    ```\n\n    b\n\nc\n");
+        let back = parse_file(&md, "", None);
+        assert_eq!(crate::docxml::serialize(&back), crate::docxml::serialize(&doc));
+    }
+
+    /// Found by the format fuzzer: a block Markdown has nothing for (a countdown) between two list
+    /// items split them into two lists, which read back (without it) as one.
+    #[test]
+    fn a_block_written_as_nothing_leaves_its_list_alone() {
+        let doc = crate::docxml::parse("<title></title><checkbox done=\"true\">a</checkbox><countdown duration=\"60\" start-time=\"0\" notify=\"true\" color=\"#FF8800\" timing=\"duration\"/><ul><li>b</li></ul><ol><li>c</li></ol><sub-page-list/><ol><li>d</li></ol>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "- [x] a\n- b\n\n1. c\n2. d\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: bold text then bold underlined text was written `**d****<u>中</u>**`,
+    /// which reads (here and in CommonMark) as one bold run with asterisks in it; and an escaped
+    /// `\*` closed emphasis.
+    #[test]
+    fn emphasis_next_to_the_same_emphasis_reads_back() {
+        let doc = crate::docxml::parse("<title></title><p><b>d</b><b><u>中</u></b> <em>a</em><em><del>b</del></em> <del>x</del><del><u>y</u></del> <b>p</b><em>q</em></p>\
+            <p><em><u>*</u></em> <b>*</b>|<b>\\</b><b><em>*</em></b></p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "**d<u>中</u>** *a~~b~~* ~~x<u>y</u>~~ **p***q*\n\n*<u>\\*</u>* **\\***|**\\\\*****\\****\n");
+        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
+        // Bold italic next to bold italic, an underline next to one: an address there (a link once
+        // read back) is written as it was before.
+        let doc = crate::docxml::parse("<title></title><p><u>http://a.b/c?</u> <b><em>http://a.b/c?d=1*</em></b> <b><em>a</em></b><b><em><u>b</u></em></b></p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "<u>http://a.b/c?</u> ***http://a.b/c?d=1\\**** ***a<u>b</u>***\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: a bookmark without a title was written `[url](url)`, read back
+    /// as a link in a paragraph, then written as the bare address.
+    #[test]
+    fn a_bookmark_is_written_as_its_link_would_be() {
+        let doc = crate::docxml::parse("<title></title><bookmark href=\"https://e.com/?a&amp;b\"/><bookmark href=\"https://e.com/x y\" title=\"书 [签]\"/>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "https://e.com/?a&b\n\n[https://e.com/x y](https://e.com/x%20y)\n");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    /// Found by the format fuzzer: an address followed by an escaped character took the
+    /// backslash into the link; a bold address (a link once read back) was written as a link
+    /// the next time.
+    #[test]
+    fn addresses_in_text_read_back_alike() {
+        let doc = crate::docxml::parse("<title></title><p>http://a.b/c?d=1&amp;e=2~ x</p><p><b>http://a.b/</b> and <a href=\"https://a.b/c\"><em>https://a.b/c</em></a></p>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "http://a.b/c?d=1&e=2\\~ x\n\n**http://a.b/** and *https://a.b/c*\n");
+        let back = parse_file(&md, "", None);
+        assert_eq!(back.blocks[0].text.runs.iter().map(|r| r.marks.link.as_deref()).collect::<Vec<_>>(), [Some("http://a.b/c?d=1&e=2"), None]);
+        assert_eq!(back.blocks[0].text.text, "http://a.b/c?d=1&e=2~ x");
+        assert_eq!(back.blocks[1].text.runs[0].marks.link.as_deref(), Some("http://a.b/"));
+        assert_eq!(write_file(&back, "", None), md);
+    }
+
+    /// Found by the format fuzzer: spaces and tabs a heading, an item or (tabs) a paragraph
+    /// starts with were dropped on reading, or a tab read as a space; tabs inside a paragraph
+    /// read as one space.
+    #[test]
+    fn leading_spaces_and_tabs_stay() {
+        let doc = crate::docxml::parse("<title></title><p>\t&amp;</p><p>a\t\tb</p><p>   lead</p><h2> 中</h2><h3>\u{a0}-</h3><ul><li>  </li><li>\t a</li></ul><checkbox done=\"false\">  x</checkbox><blockquote><p>\tq</p></blockquote>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "&#9;&\n\na\t\tb\n\n   lead\n\n## &#32;中\n\n### &#160;-\n\n- &#32;&#32;\n- &#9;&#32;a\n- [ ] &#32;&#32;x\n\n> &#9;q\n");
+        let back = parse_file(&md, "", None);
+        assert_eq!(crate::docxml::serialize(&back), crate::docxml::serialize(&doc));
+        assert_eq!(write_file_with(&back, "", &Options { original: Some(&md), ..Default::default() }).text, md);
+    }
+
+    /// Found by the format fuzzer: an empty item last in a file is written `1.`, `-` or `- [x]`
+    /// (nothing after the marker at the end of the file), which read back as words.
+    #[test]
+    fn an_empty_item_last_stays_an_item() {
+        for x in ["<ol><li></li></ol>", "<ul><li></li></ul>", "<checkbox done=\"true\"></checkbox>", "<checkbox done=\"false\"></checkbox>", "<p>a</p><ul><li>b</li><li></li></ul>"] {
+            let doc = crate::docxml::parse(&format!("<title></title>{x}")).unwrap();
+            let md = write_file(&doc, "", None);
+            assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc), "{md}");
+        }
+        let kinds = |md: &str| parse_file(md, "", None).blocks.iter().map(|b| b.kind.clone()).collect::<Vec<_>>();
+        assert_eq!(kinds("-\n\n*\n\n2)\n"), [BlockKind::Bullet, BlockKind::Bullet, BlockKind::Ordered { seq: Some(2) }]);
+        // a marker alone right under a paragraph's line doesn't interrupt it, nor is `[x]` alone a task
+        assert_eq!(kinds("a\n-\n\n[x]\n"), [BlockKind::Text, BlockKind::Text, BlockKind::Text]);
+    }
+
+    /// Found by the format fuzzer: an empty heading, written `### `, read back as a paragraph
+    /// of `###`, and was saved as words from then on.
+    #[test]
+    fn an_empty_heading_stays_a_heading() {
+        let doc = crate::docxml::parse("<title></title><h3></h3><p>###</p><p>#</p><h1>x</h1>").unwrap();
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "### \n\n\\###\n\n\\#\n\n# x\n");
+        let back = parse_file(&md, "", None);
+        assert_eq!(crate::docxml::serialize(&back), crate::docxml::serialize(&doc));
+        assert!(matches!(parse_file("#\n\n###### \n", "", None).blocks.iter().map(|b| b.kind.clone()).collect::<Vec<_>>()[..],
+            [BlockKind::Heading { level: 1, .. }, BlockKind::Heading { level: 6, .. }]));
+        assert_eq!(parse_file("＃\n", "", None).blocks[0].kind, BlockKind::Text);
+    }
+
+    /// Found by the format fuzzer: 下载为 Markdown of a page opening with two dividers (no title)
+    /// gave `---` … `---`, which reads back as front matter, everything between gone; a file
+    /// already wrote the first `***`.
+    #[test]
+    fn a_divider_first_is_not_front_matter() {
+        let doc = crate::docxml::parse("<title></title><hr/><p>a</p><hr/><p>b</p>").unwrap();
+        let file = write_file(&doc, "", None);
+        for text in [export(&doc, &Options::default()).text, clipboard(None, &doc.blocks, Path::new("/")), file.clone()] {
+            assert!(text.starts_with("***\n"), "{text}");
+            assert_eq!(write_file(&parse_file(&text, "", None), "", None), file);
+        }
+        // with front matter of its own, a divider is `---` as ever
+        assert!(write_file(&doc, "---\nx: 1\n---\n", None).starts_with("---\nx: 1\n---\n---\n"));
+    }
+
     #[test]
     fn front_matter_needs_a_closing_line() {
         assert_eq!(front_matter("---\na: 1\n---\n\nbody"), ("---\na: 1\n---\n\n", "body"));
@@ -2190,11 +3060,11 @@ mod tests {
     fn exports_tables() {
         let cell = |s: &str| TableCell { blocks: vec![Block::text(s)], ..TableCell::empty() };
         let t = Table { col_widths: vec![], header_rows: 1, header_col: false, caption: None, rows: vec![vec![cell("a"), cell("b|c")], vec![cell("1")]] };
-        assert_eq!(table(&t, &mut |_| None), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
+        assert_eq!(table(&t, false, &mut |_| None), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
         // 表注写在表格上一行,与表格隔一个空行;公式仍是 $…$ 源码。
         let mut captioned = t.clone();
         captioned.caption = Some("材料 $x^2$".into());
-        assert_eq!(table(&captioned, &mut |_| None), "材料 $x^2$\n\n| a | b\\|c |\n| --- | --- |\n| 1 |  |");
+        assert_eq!(table(&captioned, false, &mut |_| None), "材料 $x^2$\n\n| a | b\\|c |\n| --- | --- |\n| 1 |  |");
         // Column alignment reads back from the delimiter row.
         let src = "| a | b | c |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |";
         let doc = parse_file(src, "t", None);

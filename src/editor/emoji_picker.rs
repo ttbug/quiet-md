@@ -231,7 +231,7 @@ impl Editor {
                             .items_center()
                             .justify_center()
                             .rounded(px(ROW_RADIUS))
-                            .cursor_pointer()
+                            .cursor_default()
                             .text_size(px(24.))
                             .line_height(px(CELL))
                             .when(lit, |d| d.bg(hover_bg))

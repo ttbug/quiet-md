@@ -888,9 +888,10 @@ impl Workspace {
         container.into_any_element()
     }
 
-    /// A click on a row. A folder opens its page and unfolds, like a page does;
-    /// its chevron (or clicking the folder already shown) only folds and unfolds
-    /// it, and ⌥ on the chevron does the same to every folder inside.
+    /// A click on a row. A folder's row folds or unfolds it in one click, as Obsidian's do, and
+    /// opens its page if another is shown (#470: a folder left open over the page you came from
+    /// used to take a click to open it and another to fold it); its chevron only folds and
+    /// unfolds it, and ⌥ on the chevron does the same to every folder inside.
     pub(crate) fn sidebar_click(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let on_icon = std::mem::take(&mut self.folder_drag.icon_press) && self.folder_drag.has_children(id);
         let all = std::mem::take(&mut self.folder_drag.icon_alt);
@@ -904,17 +905,14 @@ impl Workspace {
         }
         if self.entries.iter().any(|e| e.id == id && e.meta.folder.is_some()) {
             let shown = self.view == crate::app::View::Folder && self.folder_current.as_deref() == Some(id);
-            if on_icon || shown {
-                let opening = !self.expanded.contains(id);
-                let folders: Vec<String> = if on_icon && all {
-                    crate::tree::Tree::new(&self.entries).subtree(id).into_iter()
-                        .filter(|k| self.entries.iter().any(|e| &e.id == k && e.meta.folder.is_some())).collect()
-                } else { vec![id.to_string()] };
-                // Unfolded again: what was opened in it moves to its latest visit (`HELD`).
-                for f in folders { if opening { crate::folder_page::release_visits(Some(&f)); self.expanded.insert(f); } else { self.expanded.remove(&f); } }
-            } else if !self.open_folder(id, window, cx) { return; }
-            // Its own row clicked: opened and unfolded (opening a folder elsewhere leaves the tree, #556).
-            else { self.expanded.insert(id.to_string()); }
+            let (open_page, opening) = folder_click(on_icon, shown, self.expanded.contains(id));
+            if open_page && !self.open_folder(id, window, cx) { return; }
+            let folders: Vec<String> = if on_icon && all {
+                crate::tree::Tree::new(&self.entries).subtree(id).into_iter()
+                    .filter(|k| self.entries.iter().any(|e| &e.id == k && e.meta.folder.is_some())).collect()
+            } else { vec![id.to_string()] };
+            // Unfolded again: what was opened in it moves to its latest visit (`HELD`).
+            for f in folders { if opening { crate::folder_page::release_visits(Some(&f)); self.expanded.insert(f); } else { self.expanded.remove(&f); } }
             self.folder_drag.kick(id, 3.5);
             cx.notify();
         } else { self.open(id, window, cx); }
@@ -960,9 +958,30 @@ impl Workspace {
     }
 }
 
+/// What a click on a folder's row does, from where it landed (`on_icon`: the chevron), whether the
+/// folder's page is the one shown and whether it is unfolded: (open its page, unfold it — else fold).
+/// Every click flips the fold; the row also opens the page when another is shown (opening a folder
+/// elsewhere, by search, links or back, leaves the tree alone, #556).
+fn folder_click(on_icon: bool, shown: bool, unfolded: bool) -> (bool, bool) { (!on_icon && !shown, !unfolded) }
+
 #[cfg(test)]
 mod tests {
-    use super::{Entry, PITCH, Row, Spring, group_gaps, slot_depth, takes_drop, top_slot};
+    use super::{Entry, PITCH, Row, Spring, folder_click, group_gaps, slot_depth, takes_drop, top_slot};
+
+    /// #470: a folder unfolded while a page inside it is open folds at the first click on its row
+    /// (and its page opens), as Obsidian's do; a folded one unfolds and opens; on the folder's own
+    /// page, and from the chevron, a click only flips the fold.
+    #[test]
+    fn one_click_on_a_folder_row_flips_its_fold() {
+        assert_eq!(folder_click(false, false, true), (true, false));
+        assert_eq!(folder_click(false, false, false), (true, true));
+        assert_eq!(folder_click(false, true, true), (false, false));
+        assert_eq!(folder_click(false, true, false), (false, true));
+        for shown in [false, true] {
+            assert_eq!(folder_click(true, shown, true), (false, false));
+            assert_eq!(folder_click(true, shown, false), (false, true));
+        }
+    }
 
     /// A row thousands of rows down settles as one at the top does, in the same frames: its last
     /// substeps used to be smaller than one float step at that y, and it asked for frames forever.

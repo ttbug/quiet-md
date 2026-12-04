@@ -158,7 +158,7 @@ impl RenderOnce for Segment {
         under(self.base, |d| {
             let d = super::focus::member(d, g.button_r, on, off, pick, window, cx);
             let d = d.flex_1().h(px(g.seg_h - 2. * g.seg_pad - 1.)).px(px(8.)).flex().items_center().justify_center().gap(px(6.)).rounded(px(g.button_r)).border_1().border_color(gpui::transparent_black())
-                .whitespace_nowrap().text_size(px(g.text)).text_color(fg).when(off, |d| d.opacity(0.5)).when(!off, |d| d.cursor_pointer())
+                .whitespace_nowrap().text_size(px(g.text)).text_color(fg).when(off, |d| d.opacity(0.5)).when(!off, |d| d.cursor_default())
                 .when_some(ic, |d, n| d.child(icon(&n, 16., fg))).when(!t.is_empty(), |d| d.child(label(t)));
             if !on { return d.when(!off, |d| d.hover(|s| s.text_color(color::foreground()))) }
             if dark { d.bg(super::alpha(color::input(), 0.3)).border_color(color::input()) } else { d.bg(color::background()).shadow(shadow::sm()) }
@@ -203,7 +203,7 @@ impl Swatch {
 impl RenderOnce for Swatch {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let (fill, size, picked) = (self.fill, self.size, self.picked);
-        under(self.base, |d| d.flex_none().relative().size(px(size)).rounded(px(geo().menu_row_r)).bg(fill).cursor_pointer()
+        under(self.base, |d| d.flex_none().relative().size(px(size)).rounded(px(geo().menu_row_r)).bg(fill).cursor_default()
             .when(picked, |d| d.border_2().border_color(color::ring())).when(!picked, |d| d.border_1().border_color(color::border())))
     }
 }
@@ -257,7 +257,7 @@ impl RenderOnce for Slider {
         let mut hover_sh = vec![halo];
         hover_sh.append(&mut thumb_sh.clone());
         let group = SharedString::from("design-slider");
-        under(self.base, |d| d.relative().w_full().h(px(t)).flex().items_center().group(group.clone()).when(off, |d| d.opacity(0.5)).when(!off, |d| d.cursor_pointer())
+        under(self.base, |d| d.relative().w_full().h(px(t)).flex().items_center().group(group.clone()).when(off, |d| d.opacity(0.5)).when(!off, |d| d.cursor_default())
             .child(div().w_full().h(px(6.)).rounded_full().bg(color::muted()).overflow_hidden()
                 .when(!mixed, |d| d.child(div().h_full().w(relative(v)).bg(color::primary()))))
             // the thumb's centre runs from half a thumb in to half a thumb short of the end

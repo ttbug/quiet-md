@@ -310,7 +310,7 @@ impl R<'_> {
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor_pointer()
+                .cursor_default()
                 .on_hover(cx.listener(set_hover(true)))
                 .on_mouse_down(
                     MouseButton::Left,

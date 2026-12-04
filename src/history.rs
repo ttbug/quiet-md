@@ -476,7 +476,7 @@ impl Workspace {
                     .flex().flex_row().items_center().gap(px(10.)).rounded(px(crate::design::G.menu_row_r))
                     .when(on, |d| d.bg(crate::design::color::accent()))
                     .when(!editing && !on, |d| d.hover(|s| s.bg(Theme::fill_hover())))
-                    .when(!editing, |d| d.cursor_pointer().on_click(cx.listener(move |w: &mut Workspace, _, window, cx| w.preview_version(&click_name, window, cx))))
+                    .when(!editing, |d| d.cursor_default().on_click(cx.listener(move |w: &mut Workspace, _, window, cx| w.preview_version(&click_name, window, cx))))
                     .when(editing, |d| d.bg(Theme::fill_hover()))
                     .child(div().flex_none().w(px(40.)).text_size(px(13.)).text_color(crate::design::color::foreground())
                         .when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(hhmm(v.ms / 1000)))

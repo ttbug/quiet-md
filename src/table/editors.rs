@@ -124,7 +124,7 @@ pub(crate) fn select_popup(v: &TableView, t: &Table, rec: RecId, fid: FieldId, e
         let mut swatches = div().px(px(12.)).py(px(8.)).flex().flex_wrap().gap(px(8.));
         for slot in 0..SLOTS as u8 {
             let (bg, fg) = tag_colors(slot);
-            swatches = swatches.child(div().id(("tb-swatch", slot as usize)).size(px(20.)).rounded(px(4.)).bg(bg).flex().items_center().justify_center().cursor_pointer()
+            swatches = swatches.child(div().id(("tb-swatch", slot as usize)).size(px(20.)).rounded(px(4.)).bg(bg).flex().items_center().justify_center().cursor_default()
                 .when(opt.color == slot, |d| d.child(icon("check", 12., fg)))
                 .on_click(cx.listener(move |v, _, _, cx| edit_option(v, fid, cx, |o| if let Some(o) = o.iter_mut().find(|o| o.id == oid) { o.color = slot; }))));
         }
@@ -145,7 +145,7 @@ pub(crate) fn select_popup(v: &TableView, t: &Table, rec: RecId, fid: FieldId, e
     let mut list = crate::design::scroll::make_room(div().id("tb-select-list").max_h(px(280.)).overflow_y_scroll().track_scroll(&crate::design::scroll::handle("tb-select-list")).flex().flex_col(), "tb-select-list", crate::design::menu::PAD);
     for o in shown {
         let (oid, on, name) = (o.id, chosen.contains(&o.id), o.name.clone());
-        list = list.child(div().id(("tb-opt", oid)).group("tb-opt").flex_none().h(px(32.)).mx(px(4.)).px(px(8.)).flex().items_center().gap(px(8.)).rounded(px(crate::design::geo().menu_row_r)).cursor_pointer()
+        list = list.child(div().id(("tb-opt", oid)).group("tb-opt").flex_none().h(px(32.)).mx(px(4.)).px(px(8.)).flex().items_center().gap(px(8.)).rounded(px(crate::design::geo().menu_row_r)).cursor_default()
             .hover(|s| s.bg(Theme::fill_hover()))
             .child(div().flex_1().min_w_0().flex().child(if person { super::style::person(&o.name, o.color).into_any_element() } else { tag(&o.name, o.color).into_any_element() }))
             .when(on, |d| d.child(icon("check", 14., crate::design::color::foreground())))
@@ -210,7 +210,7 @@ pub(crate) fn date_popup(_v: &TableView, t: &Table, rec: RecId, fid: FieldId, ye
             if d < 1 || d > days { row = row.child(div().size(px(32.))); continue; }
             let d = d as u32;
             let (today, on) = ((year, month, d) == (ty, tm, td), cur_day == Some((year, month, d)));
-            row = row.child(div().id(("tb-day", d as usize)).size(px(32.)).flex().items_center().justify_center().cursor_pointer()
+            row = row.child(div().id(("tb-day", d as usize)).size(px(32.)).flex().items_center().justify_center().cursor_default()
                 .child(div().size(px(28.)).rounded_full().flex().items_center().justify_center()
                     .when(on, |x| x.bg(crate::design::color::primary()).text_color(crate::design::color::primary_foreground()))
                     .when(today && !on, |x| x.border_1().border_color(crate::design::color::foreground()).text_color(crate::design::color::foreground()))
@@ -287,7 +287,7 @@ pub(crate) fn files_popup(_v: &TableView, t: &Table, rec: RecId, fid: FieldId, c
     let mut list = div().flex().flex_col();
     for (i, a) in files.iter().enumerate() {
         let path = a.path.clone();
-        list = list.child(div().id(("tb-file", i)).group("tb-file").h(px(34.)).mx(px(4.)).px(px(8.)).flex().items_center().gap(px(8.)).rounded(px(crate::design::geo().menu_row_r)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+        list = list.child(div().id(("tb-file", i)).group("tb-file").h(px(34.)).mx(px(4.)).px(px(8.)).flex().items_center().gap(px(8.)).rounded(px(crate::design::geo().menu_row_r)).cursor_default().hover(|s| s.bg(Theme::fill_hover()))
             .child(icon("paperclip", 14., Theme::icon()))
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(a.name.clone())))
             .child(div().id(("tb-file-del", i)).size(px(22.)).rounded(px(4.)).flex().items_center().justify_center().invisible().group_hover("tb-file", |s| s.visible())

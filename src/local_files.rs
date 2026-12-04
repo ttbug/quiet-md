@@ -39,7 +39,15 @@ fn pick(cx: &mut App) -> impl std::future::Future<Output = Option<Vec<PathBuf>>>
     }
 }
 
+/// What a window for a file opened on its own takes from the main window: its sidebar too,
+/// unless 单独打开的文件收起侧栏 (#468) keeps it away.
+fn without_sidebar(opener: Option<crate::quick_note::Opener>, closed: bool) -> Option<crate::quick_note::Opener> {
+    opener.map(|o| if closed { crate::quick_note::Opener { sidebar: None, ..o } } else { o })
+}
+
 impl Workspace {
+    fn local_opener(&self, window: &Window) -> Option<crate::quick_note::Opener> { without_sidebar(self.opener(window), crate::settings::prefs().local_sidebar_closed) }
+
     /// 打开文件…: pick Markdown files and open them in place.
     pub fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.row_menu = None;
@@ -80,7 +88,7 @@ impl Workspace {
         if let Some(id) = last {
             if outside {
                 // This window is being updated: the others are looked through once it is done.
-                let opener = self.opener(window);
+                let opener = self.local_opener(window);
                 cx.defer(move |cx| {
                     // The unseen window may show this page itself (the last one read, reopened):
                     // it is going, so the page gets a window of its own regardless.
@@ -100,7 +108,7 @@ impl Workspace {
                 self.entries.set(self.store.list());
                 self.sort();
                 // This window is being updated: the others are looked through once it is done.
-                let opener = self.opener(window);
+                let opener = self.local_opener(window);
                 cx.defer(move |cx| crate::quick_note::show_document(id, opener, cx));
             }
             Err(e) => self.show_toast_with(crate::design::Toast::new(ToastKind::Error, tr("打开文件失败", "Opening the file failed")).description(crate::settings::diagnostic(&e.to_string())), cx),
@@ -221,10 +229,22 @@ impl Incoming {
     /// entry's `%U` hands files over as `file://` links).
     pub fn from_args() -> Self {
         let me = Self::default();
-        let (links, paths): (Vec<String>, Vec<String>) = std::env::args_os().skip(1).filter_map(|a| a.into_string().ok()).partition(|a| is_link(a) || a.starts_with("file://"));
-        me.push_urls(links);
-        me.0.borrow_mut().0.extend(paths.into_iter().map(PathBuf::from).filter(|p| (is_markdown_path(p) && p.fs_is_file()) || p.fs_is_dir()));
+        me.push_args(std::env::args_os().skip(1).filter_map(|a| a.into_string().ok()).collect());
         me
+    }
+
+    fn push_args(&self, args: Vec<String>) {
+        let (links, paths): (Vec<String>, Vec<String>) = args.into_iter().partition(|a| is_link(a) || a.starts_with("file://"));
+        self.push_urls(links);
+        self.0.borrow_mut().0.extend(paths.into_iter().map(PathBuf::from).filter(|p| (is_markdown_path(p) && p.fs_is_file()) || p.fs_is_dir()));
+    }
+
+    /// What a copy running opens instead (`single_instance`): the files, by full paths (its
+    /// working folder is another), and the links.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn handoff(&self) -> Vec<String> {
+        let q = self.0.borrow();
+        q.0.iter().filter_map(|p| std::path::absolute(p).ok()?.into_os_string().into_string().ok()).chain(q.1.iter().cloned()).collect()
     }
 
     pub fn push_urls(&self, urls: Vec<String>) {
@@ -245,6 +265,8 @@ impl Incoming {
     /// A link waits until the window has listed its folders: what it names may be in one.
     pub fn deliver(self, cx: &mut App) {
         cx.spawn(async move |cx| loop {
+            #[cfg(any(windows, target_os = "linux"))]
+            self.push_args(crate::single_instance::take());
             let waiting = { let q = self.0.borrow(); !q.0.is_empty() || !q.1.is_empty() };
             if waiting {
                 cx.update(|cx| {
@@ -274,6 +296,17 @@ impl Incoming {
 
 #[cfg(test)]
 mod tests {
+    /// #468: 单独打开的文件收起侧栏 keeps the main window's size but not its sidebar.
+    #[test]
+    fn files_opened_alone_can_leave_the_sidebar() {
+        use crate::quick_note::{new_window_sidebar, Opener};
+        let main = Opener { size: [1200., 800.], sidebar: Some(300.) };
+        assert_eq!(super::without_sidebar(Some(main), false), Some(main));
+        let alone = super::without_sidebar(Some(main), true).unwrap();
+        assert_eq!((alone.size, new_window_sidebar(Some(alone), 280.)), ([1200., 800.], (false, 280.)));
+        assert_eq!(super::without_sidebar(None, true), None);
+    }
+
     /// #523: started for Markdown files alone, the main window can stay unseen; a folder, a link or
     /// another file needs it.
     #[test]

@@ -22,6 +22,7 @@ static LANG: AtomicU8 = AtomicU8::new(Lang::En as u8);
 static MOTION_HIGH: AtomicBool = AtomicBool::new(false);
 static TYPEWRITER: AtomicBool = AtomicBool::new(false);
 static PARAGRAPH_FOCUS: AtomicBool = AtomicBool::new(false);
+static TITLE_MODE: AtomicU8 = AtomicU8::new(0);
 static PREFS: RwLock<Option<Preferences>> = RwLock::new(None);
 
 /// The active document theme draws blocks the 飞书 way (else Craft's).
@@ -52,6 +53,9 @@ pub fn english() -> bool { lang() != Lang::Zh }
 pub fn motion_high() -> bool { MOTION_HIGH.load(Ordering::Relaxed) }
 /// 打字机模式 is on (typewriter.rs).
 pub fn typewriter() -> bool { TYPEWRITER.load(Ordering::Relaxed) }
+/// 外观 › 标题 (#558): 0 the theme's size, 1 small, 2 hidden (`Preferences::title_size`).
+pub fn title_mode() -> u8 { TITLE_MODE.load(Ordering::Relaxed) }
+fn title_mode_of(pref: &str) -> u8 { match pref { "small" => 1, "hidden" => 2, _ => 0 } }
 /// 段落聚焦 is on (typewriter.rs).
 pub fn paragraph_focus() -> bool { PARAGRAPH_FOCUS.load(Ordering::Relaxed) }
 pub fn tr(zh: &'static str, en: &'static str) -> &'static str { match lang() { Lang::Zh => zh, Lang::En => en, l => crate::l10n::get(l, zh).unwrap_or(en) } }
@@ -91,8 +95,9 @@ pub fn browser_at(i: usize) -> String {
 /// Whether ⌘N should make a Markdown file: the preferred 快捷新建 type; when
 /// none is fixed, Markdown in a folder where it is at home (an Obsidian vault,
 /// mostly `.md` files), else the last type created from the 新建 menu.
-pub fn quick_new_markdown_in(markdown_folder: bool) -> bool {
-    let p = prefs();
+pub fn quick_new_markdown_in(markdown_folder: bool) -> bool { quick_new_markdown(&prefs(), markdown_folder) }
+
+fn quick_new_markdown(p: &Preferences, markdown_folder: bool) -> bool {
     match p.new_default.as_str() { "markdown" => true, "doc" => false, _ => markdown_folder || p.last_new == "markdown" }
 }
 
@@ -145,9 +150,16 @@ pub struct Preferences {
     /// 外观 › 文档大纲 off: no heading outline (nor its button) beside the page.
     #[serde(default)]
     pub hide_outline: bool,
+    /// 外观 › 文档大纲 右侧 (#518): the outline in the right margin instead of the left.
+    #[serde(default)]
+    pub outline_right: bool,
     /// The sidebar hidden by hand (⌘\\ or its button): new main windows open with it hidden (#510).
     #[serde(default)]
     pub sidebar_closed: bool,
+    /// 单独打开的文件收起侧栏 (#468): a Markdown file opened on its own (打开文件…, Open With,
+    /// an attachment; local_files.rs) gets a window without the sidebar, whatever the main window's.
+    #[serde(default)]
+    pub local_sidebar_closed: bool,
     /// 外观 › 界面字号: "small" or "large"; empty is the 13pt standard.
     pub ui_font: String,
     /// 外观 › 界面字体: the family the sidebar, menus and settings are drawn in
@@ -156,10 +168,18 @@ pub struct Preferences {
     /// 外观 › 文档字体: the family the note's body text and headings are drawn
     /// in (a system family name); empty follows the document theme.
     pub doc_family: String,
+    /// 外观 › 代码字体 (#495): the family inline code and code blocks are drawn in
+    /// (a system family name); empty follows the document theme's monospace face.
+    #[serde(default)]
+    pub code_family: String,
     /// 外观 › 正文字号: "small", "large" or "xlarge"; empty follows the
     /// document theme. Headings, tables and code keep the theme's ratio (themes::doc_len).
     #[serde(default)]
     pub doc_size: String,
+    /// 外观 › 标题 (#558): the page title above the note, "small" (a first heading's size) or
+    /// "hidden" (drawn only while the caret is in it or it is empty); empty is the theme's size.
+    #[serde(default)]
+    pub title_size: String,
     /// When 稍后 put off moving the library to real folders (Unix seconds; 0 never).
     pub migrate_later: u64,
     /// 查找 › `.*`: the find box takes regular expressions.
@@ -179,6 +199,8 @@ pub struct Preferences {
     pub recent_doc_fonts: Vec<String>,
     #[serde(default)]
     pub recent_ui_fonts: Vec<String>,
+    #[serde(default)]
+    pub recent_code_fonts: Vec<String>,
     /// 文档库 › 快速笔记保存到: the folder key quick notes go to; empty,
     /// or a top-level folder that is gone, is the first open top-level folder (2.8).
     #[serde(default, alias = "quick_note_root")]
@@ -239,7 +261,7 @@ fn system_lang() -> Lang {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, hide_outline: false, sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), doc_size: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, typewriter: false, paragraph_focus: false, vim: false, vim_ime: true }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, hide_outline: false, outline_right: false, sidebar_closed: false, local_sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), title_size: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, typewriter: false, paragraph_focus: false, vim: false, vim_ime: true }
     }
 }
 
@@ -320,12 +342,14 @@ fn apply(p: Preferences) {
     MOTION_HIGH.store(p.motion == "high", Ordering::Relaxed);
     TYPEWRITER.store(p.typewriter, Ordering::Relaxed);
     PARAGRAPH_FOCUS.store(p.paragraph_focus, Ordering::Relaxed);
+    TITLE_MODE.store(title_mode_of(&p.title_size), Ordering::Relaxed);
     VIM.store(p.vim, Ordering::Relaxed);
     VIM_IME.store(p.vim_ime, Ordering::Relaxed);
     // Before the themes are read (startup) the base comes from `feishu`.
     themes::select(&p.theme_id());
     themes::set_doc_font(&p.doc_family);
     themes::set_doc_size(&p.doc_size);
+    themes::set_code_font(&p.code_family);
     theme::set_ui_family(&p.ui_family);
     *PREFS.write().unwrap() = Some(p);
 }
@@ -339,12 +363,13 @@ fn apply(p: Preferences) {
 pub fn check_fonts(cx: &App) {
     crate::fonts::check_cjk_punct(cx);
     let p = prefs();
-    if p.ui_family.trim().is_empty() && p.doc_family.trim().is_empty() { return }
+    if p.ui_family.trim().is_empty() && p.doc_family.trim().is_empty() && p.code_family.trim().is_empty() { return }
     crate::fonts::families(cx);
     load_downloaded(&p.doc_family, cx);
     crate::fonts::probe(&p.doc_family, cx);
     crate::fonts::probe(&p.ui_family, cx);
     themes::set_doc_font(&p.doc_family);
+    themes::set_code_font(&p.code_family);
     theme::set_ui_family(&p.ui_family);
 }
 
@@ -575,7 +600,7 @@ fn desc(s: &'static str) -> Option<SharedString> { Some(s.into()) }
 /// A `Switch` that takes the click (the switch itself only draws).
 pub(crate) fn switch(id: impl Into<ElementId>, on: bool) -> crate::design::focus::Focusable {
     let id = id.into();
-    crate::design::focus::focusable(div().id(id.clone()).flex_none().flex().items_center().cursor_pointer().child(Switch::new(on).keyed(id)), 10.)
+    crate::design::focus::focusable(div().id(id.clone()).flex_none().flex().items_center().cursor_default().child(Switch::new(on).keyed(id)), 10.)
 }
 
 /// 外观 › 主题 CSS (duplicate, edit, restore a theme's stylesheet): hidden in
@@ -592,19 +617,23 @@ pub struct PrefMenu {
     on: std::rc::Rc<dyn Fn(&mut Workspace, usize, &mut Context<Workspace>)>,
 }
 
-/// Which family a font list picks: the note's text or the interface's.
+/// Which family a font list picks: the note's text, its code (#495) or the interface's.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum FontTarget { Doc, Ui }
+pub enum FontTarget { Doc, Code, Ui }
 
 impl FontTarget {
-    fn key(self) -> &'static str { match self { FontTarget::Doc => "doc", FontTarget::Ui => "ui" } }
+    fn key(self) -> &'static str { match self { FontTarget::Doc => "doc", FontTarget::Code => "code", FontTarget::Ui => "ui" } }
     /// The family in use ("" follows the theme / the platform).
-    fn current(self) -> String { match self { FontTarget::Doc => prefs().doc_family, FontTarget::Ui => prefs().ui_family } }
+    fn current(self) -> String { let p = prefs(); match self { FontTarget::Doc => p.doc_family, FontTarget::Code => p.code_family, FontTarget::Ui => p.ui_family } }
     /// Its 最近使用.
-    fn recent(self, p: &Preferences) -> &Vec<String> { match self { FontTarget::Doc => &p.recent_doc_fonts, FontTarget::Ui => &p.recent_ui_fonts } }
+    fn recent(self, p: &Preferences) -> &Vec<String> { match self { FontTarget::Doc => &p.recent_doc_fonts, FontTarget::Code => &p.recent_code_fonts, FontTarget::Ui => &p.recent_ui_fonts } }
     /// The first row of the list: put the setting back to the default.
     fn reset_label(self) -> &'static str {
-        match self { FontTarget::Doc => tr("跟随主题", "Theme default"), FontTarget::Ui => tr("跟随系统字体", "System font") }
+        match self { FontTarget::Doc | FontTarget::Code => tr("跟随主题", "Theme default"), FontTarget::Ui => tr("跟随系统字体", "System font") }
+    }
+    /// The family `family` is shown in for now (`Workspace::show_font`), or for good.
+    fn show(self, family: &str) {
+        match self { FontTarget::Doc => themes::set_doc_font(family), FontTarget::Code => themes::set_code_font(family), FontTarget::Ui => theme::set_ui_family(family) }
     }
 }
 
@@ -715,18 +744,21 @@ fn rank(i: &crate::font_classes::Info, lang: Lang) -> u8 {
 fn font_choices(term: &str, target: FontTarget, others: bool, cx: &App) -> Vec<Choice> {
     let downloads: Vec<&'static crate::font_downloads::Entry> = if target == FontTarget::Doc { crate::font_downloads::listed().collect() } else { vec![] };
     let p = prefs();
-    arrange(term, others, &crate::fonts::families(cx), &downloads, &p.font_favorites, target.recent(&p), lang())
+    arrange(term, others, &crate::fonts::families(cx), &downloads, &p.font_favorites, target.recent(&p), lang(), target == FontTarget::Code)
 }
 
 /// `font_choices` from its inputs.
-fn arrange(term: &str, others: bool, families: &[String], downloads: &[&'static crate::font_downloads::Entry], favorites: &[String], recent: &[String], lang: Lang) -> Vec<Choice> {
+/// `mono_first`: 代码字体's list leads with the monospace faces.
+#[allow(clippy::too_many_arguments)]
+fn arrange(term: &str, others: bool, families: &[String], downloads: &[&'static crate::font_downloads::Entry], favorites: &[String], recent: &[String], lang: Lang, mono_first: bool) -> Vec<Choice> {
     use crate::font_downloads as fd;
     // installed families, minus those the download list holds
     let mut all: Vec<(String, Option<&'static fd::Entry>)> = families.iter().filter(|f| !downloads.iter().any(|d| d.family.eq_ignore_ascii_case(f))).map(|f| (f.clone(), None)).collect();
     all.extend(downloads.iter().map(|d| (d.family.clone(), Some(*d))));
     let name = |f: &str, d: Option<&fd::Entry>| d.map_or_else(|| f.to_string(), |d| d.name().to_string());
     let font = |f: &str, d: Option<&'static fd::Entry>, flat: bool| Choice::Font { family: f.to_string(), dl: d.map(|d| d.id.as_str()), flat };
-    let order = class_order(lang);
+    let mut order = class_order(lang);
+    if mono_first && let Some(i) = order.iter().position(|c| *c == crate::font_classes::Class::Mono) { order[..=i].rotate_right(1); }
     let sort_key = |(f, d): &(String, Option<&'static fd::Entry>)| { let i = font_info(f, *d); (order.iter().position(|c| *c == i.class), rank(&i, lang), d.is_some(), crate::font_classes::known_rank(f), name(f, *d).to_lowercase()) };
     let term = term.trim().to_lowercase();
     if !term.is_empty() {
@@ -842,7 +874,7 @@ pub(crate) fn keycap(id: impl Into<ElementId>, key: &str, recording: bool) -> Fi
 pub(crate) fn keys_field(id: impl Into<ElementId>, key: &str, recording: bool, waiting: &'static str) -> Field {
     let muted = |t: &str| div().text_color(crate::design::color::muted_foreground()).child(t.to_string()).into_any_element();
     let body = if key.is_empty() { muted(if recording { waiting } else { tr("未设置", "Not set") }) } else { crate::design::KbdGroup::new(crate::shortcuts::strokes(key)).into_any_element() };
-    Field::new(id).sized(FieldSize::Sm).focused(recording).min_w(px(144.)).justify_center().cursor_pointer().child(body)
+    Field::new(id).sized(FieldSize::Sm).focused(recording).min_w(px(144.)).justify_center().cursor_default().child(body)
 }
 
 /// A small text button (恢复默认 …): a ghost button.
@@ -875,7 +907,7 @@ fn sample_page(t: &themes::Theme, s: f32) -> Div {
     let dl = |n: f32| themes::doc_len_in(st, n);
     let (body, line) = (dl(st.num("page.size")), dl(st.num("page.line")));
     // 文档字体 follows into the sample: what the page shows is what the note looks like.
-    let (font, mono): (SharedString, SharedString) = (themes::doc_font_in(st, "page.font").into(), st.font("pre.font").into());
+    let (font, mono): (SharedString, SharedString) = (themes::doc_font_in(st, "page.font").into(), themes::doc_font_in(st, "pre.font").into());
     let gap = sc(st.num("p.gap")).clamp(px(4.), px(9.));
     let p = |c: Div| c.text_size(sc(body)).line_height(sc(line));
     let heading = |l: u8, s: &'static str| {
@@ -1136,10 +1168,10 @@ impl Workspace {
     /// The page in `family` for now (None: the saved choice again), without
     /// saving it.
     fn show_font(&mut self, target: FontTarget, family: Option<&str>, cx: &mut Context<Self>) {
-        let p = prefs();
-        let family = family.unwrap_or(match target { FontTarget::Doc => &p.doc_family, FontTarget::Ui => &p.ui_family });
+        let saved = target.current();
+        let family = family.unwrap_or(&saved);
         crate::fonts::probe(family, cx);
-        match target { FontTarget::Doc => themes::set_doc_font(family), FontTarget::Ui => theme::set_ui_family(family) }
+        target.show(family);
         refresh_all(self, cx);
     }
 
@@ -1235,7 +1267,7 @@ impl Workspace {
         window.focus(&self.focus, cx);
         let recent = family.clone();
         self.set_pref(move |p| {
-            let list = match target { FontTarget::Doc => &mut p.recent_doc_fonts, FontTarget::Ui => &mut p.recent_ui_fonts };
+            let list = match target { FontTarget::Doc => &mut p.recent_doc_fonts, FontTarget::Code => &mut p.recent_code_fonts, FontTarget::Ui => &mut p.recent_ui_fonts };
             if !recent.is_empty() {
                 list.retain(|f| !f.eq_ignore_ascii_case(&recent));
                 list.insert(0, recent.clone());
@@ -1243,6 +1275,7 @@ impl Workspace {
             }
             match target {
                 FontTarget::Doc => p.doc_family = family,
+                FontTarget::Code => p.code_family = family,
                 FontTarget::Ui => p.ui_family = family,
             }
         }, cx);
@@ -1421,8 +1454,9 @@ impl Workspace {
         if p.appearance != old.appearance { apply_appearance(&p.appearance); }
         if p.doc_family != old.doc_family { crate::fonts::probe(&p.doc_family, cx); }
         if p.ui_family != old.ui_family { crate::fonts::probe(&p.ui_family, cx); }
+        if p.code_family != old.code_family { crate::fonts::probe(&p.code_family, cx); }
         if (p.vim, p.vim_ime) != (old.vim, old.vim_ime) && let Some(ed) = &self.editor { ed.update(cx, |e, cx| e.vim_pref_changed(cx)); }
-        if p.theme_id() != old.theme_id() || p.lang() != old.lang() || p.doc_family != old.doc_family || p.doc_size != old.doc_size || p.ui_family != old.ui_family || sync_dark(cx) {
+        if p.theme_id() != old.theme_id() || p.lang() != old.lang() || p.doc_family != old.doc_family || p.doc_size != old.doc_size || p.title_size != old.title_size || p.code_family != old.code_family || p.ui_family != old.ui_family || sync_dark(cx) {
             refresh_all(self, cx);
         }
         cx.notify();
@@ -1486,7 +1520,7 @@ impl Workspace {
             // one tab stop for the pages, ↑ ↓ moving through them (Radix's vertical Tabs, `focus::Roving`)
             crate::design::focus::focusable(div().id(SharedString::from(format!("settings-nav-{page:?}"))).h(px(sb::ROW_H)).flex().items_center().pl(px(6.)).pr(px(4.)).rounded(px(sb::ROW_R))
                 .relative().children(crate::devtools::row_probe(title))
-                .text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).cursor_pointer()
+                .text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).cursor_default()
                 .when(on, |d| d.bg(Theme::sidebar_selected()).text_color(Theme::text()))
                 .when(!on, |d| d.text_color(Theme::sidebar_text()).hover(|s| s.bg(Theme::sidebar_hover())))
                 .child(div().size(px(20.)).flex_none().flex().items_center().justify_center().mr(px(9.)).child(ui::icon(icon, sb::ROW_ICON, Theme::icon())))
@@ -1547,7 +1581,7 @@ impl Workspace {
                 .when(!self.sidebar_open, |d| d.pl(px(theme::TRAFFIC_LIGHTS_W)).child(self.header_navigation(cx))))
             .child(div().id("settings-content").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.settings_scroll).child(crate::design::scroll::bar_corners("settings-content", &self.settings_scroll, 0., crate::design::scroll::WINDOW_R))
                 .child(div().w_full().flex().flex_col().items_center().px(px(32.)).pb(px(64.))
-                    .child(div().w_full().max_w(px(if page == Page::Shortcuts { 760. } else { COLUMN_W })).flex().flex_col().gap(px(28.))
+                    .child(div().w_full().max_w(px(COLUMN_W)).flex().flex_col().gap(px(28.))
                         .child(div().flex().items_center().gap(px(16.))
                             .child(div().flex_1().min_w_0().px(px(4.)).text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
                             .when(page == Page::Shortcuts, |d| d.child(self.shortcut_actions(cx))))
@@ -1589,6 +1623,8 @@ impl Workspace {
                 row(tr("启动时打开", "On launch"), desc(tr("上次阅读的文档，或文档文件夹。", "The document read last, or the documents folder.")),
                     segmented("pref-start", &[tr("上次文档", "Last document"), tr("文档文件夹", "Documents folder")], p.start_folder as usize,
                         |w, i, cx| w.set_pref(|p| p.start_folder = i == 1, cx), cx)).into_any_element(),
+                row(tr("单独打开的文件收起侧栏", "No sidebar for files opened alone"), desc(tr("用「打开文件…」或系统的打开方式打开的 Markdown 文件，在新窗口里不显示侧栏。", "Markdown files opened with Open File… or the system’s Open With get a window without the sidebar.")),
+                    switch("pref-local-sidebar", p.local_sidebar_closed).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.local_sidebar_closed = !p.local_sidebar_closed, cx)))).into_any_element(),
                 // The key as bound (Ctrl+N off macOS, or the user's own), in every language's text.
                 row(tr("快捷新建默认类型", "Quick new (⌘N)").replace("⌘N", new_key), Some(tr("⌘N 新建时创建的类型；「记住上次」沿用你上次从新建菜单选的类型。", "What ⌘N creates; “Last used” repeats the type you last picked from the New menu.").replace("⌘N", new_key).into()), {
                     let sel = match p.new_default.as_str() { "doc" => 1, "markdown" => 2, _ => 0 };
@@ -1723,7 +1759,10 @@ impl Workspace {
                     // 文档字体: every family the system has, for the note's
                     // body text and headings (code keeps the theme's).
                     self.font_row(FontTarget::Doc, tr("文档字体", "Document font"),
-                        tr("正文和标题用这个字体，代码块仍用主题的等宽字体。", "Body text and headings use it; code keeps the theme's monospace face."), cx).into_any_element(),
+                        tr("正文和标题用这个字体；代码用下面的「代码字体」。", "Body text and headings use it; code has its own below."), cx).into_any_element(),
+                    // 代码字体 (#495): inline code and code blocks; the theme's monospace face until one is picked.
+                    self.font_row(FontTarget::Code, tr("代码字体", "Code font"),
+                        tr("行内代码和代码块用这个字体，建议选等宽字体。", "Inline code and code blocks use it; a monospace face suits best."), cx).into_any_element(),
                     // 正文字号: the note's text, headings and code together (themes::doc_len).
                     // Presets and 自定义: a custom size (12–28pt) steps by 1 under the presets; a size that
                     // is a preset's lights that preset unless 自定义 was picked this time.
@@ -1750,8 +1789,19 @@ impl Workspace {
                                 .child(div().w(px(56.)).flex().items_center().justify_center().text_size(px(theme::ui_font())).text_color(Theme::text()).child(format!("{pt} pt")))
                                 .child(button("doc-size-plus", "+").on_click(cx.listener(step(1.))))))
                     }).into_any_element(),
-                    row(tr("文档大纲", "Outline"), desc(tr("在正文左侧显示标题目录。", "Shows the headings beside the text.")),
-                        switch("pref-outline", !prefs().hide_outline).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.hide_outline = !p.hide_outline, cx)))).into_any_element(),
+                    // 标题 (#558): the page title's size, or none above the text until the caret goes to it.
+                    row(tr("标题", "Title"), desc(tr("文档顶部的大标题。隐藏后只在光标移到标题时显示，标题和文件名不受影响。", "The large title at the top of a note. When hidden it shows only while the caret is in it; the title and file name stay.")), {
+                        let sel = title_mode_of(&prefs().title_size) as usize;
+                        segmented("title-size", &[tr("标准", "Default"), tr("小", "Small"), tr("隐藏", "Hidden")], sel,
+                            |w, i, cx| w.set_pref(|p| p.title_size = ["", "small", "hidden"][i].into(), cx), cx)
+                    }).into_any_element(),
+                    // 文档大纲 (#518): which margin the outline takes, or none (`hide_outline` stays the off switch).
+                    row(tr("文档大纲", "Outline"), desc(tr("在正文旁显示标题目录。", "Shows the headings beside the text.")), {
+                        let p = prefs();
+                        let sel = if p.hide_outline { 2 } else { usize::from(p.outline_right) };
+                        segmented("pref-outline", &[tr("左侧", "Left"), tr("右侧", "Right"), tr("关闭", "Off")], sel,
+                            |w, i, cx| w.set_pref(|p| { p.hide_outline = i == 2; if i < 2 { p.outline_right = i == 1 } }, cx), cx)
+                    }).into_any_element(),
                     row(tr("文档主题", "Document theme"), None, picker).into_any_element(),
                     sample.into_any_element(),
                 ].into_iter().chain(THEME_CSS.then(|| {
@@ -1884,7 +1934,7 @@ pub(crate) fn update_pill(cx: &mut Context<Workspace>) -> Option<AnyElement> {
     let busy = matches!(state, State::Installing(_));
     Some(div().id("update-pill").no_drag().flex_shrink_1().min_w_0().h(px(24.)).px(px(10.)).relative().overflow_hidden().flex().items_center().justify_center().rounded_full()
         .text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 4.)).font_weight(FontWeight::MEDIUM)
-        .when(!busy, |d| d.cursor_pointer().bg(crate::design::color::primary()).text_color(crate::design::color::primary_foreground()).hover(|s| s.opacity(0.9)))
+        .when(!busy, |d| d.cursor_default().bg(crate::design::color::primary()).text_color(crate::design::color::primary_foreground()).hover(|s| s.opacity(0.9)))
         .when(busy, |d| d.bg(Theme::sidebar_hover()).text_color(Theme::text_caption()))
         .child(div().relative().min_w_0().truncate().child(label))
         .children(crate::devtools::anchor_probe("update-pill"))
@@ -2859,22 +2909,28 @@ mod tests {
     fn font_list_is_grouped_and_searched() {
         let all: Vec<String> = ["Georgia", "Helvetica", "Menlo", "PingFang SC", "Songti SC", "Kaiti SC", "Webdings", "LXGW WenKai"].map(String::from).to_vec();
         let dl: Vec<_> = ["lxgw-wenkai", "zhuque-fangsong"].iter().filter_map(|id| crate::font_downloads::entry(id)).collect();
-        let zh = arrange("", false, &all, &dl, &[], &[], Lang::Zh);
+        let zh = arrange("", false, &all, &dl, &[], &[], Lang::Zh, false);
         assert_eq!(zh[0], Choice::Reset);
         // English labels: tests read the interface in English (`load`)
         assert_eq!(headers(&zh), ["Chinese sans", "Chinese serif", "Kai & handwriting", "Monospace", "Sans serif", "Serif"]);
         assert_eq!(fonts(&zh), ["PingFang SC", "Songti SC", "\u{1}zhuque-fangsong", "Kaiti SC", "\u{1}lxgw-wenkai", "Menlo", "Helvetica", "Georgia"]);
         assert!(matches!(zh.last(), Some(Choice::Others(1, false))), "Webdings folded");
-        assert!(fonts(&arrange("", true, &all, &dl, &[], &[], Lang::Zh)).contains(&"Webdings".to_string()));
-        let en = arrange("", false, &all, &dl, &[], &[], Lang::En);
+        assert!(fonts(&arrange("", true, &all, &dl, &[], &[], Lang::Zh, false)).contains(&"Webdings".to_string()));
+        let en = arrange("", false, &all, &dl, &[], &[], Lang::En, false);
         assert_eq!(&fonts(&en)[..3], ["Helvetica", "Georgia", "Menlo"]);
-        let top = arrange("", false, &all, &dl, &["Georgia".into()], &["Menlo".into(), "Gone".into()], Lang::Zh);
+        let top = arrange("", false, &all, &dl, &["Georgia".into()], &["Menlo".into(), "Gone".into()], Lang::Zh, false);
         assert_eq!(&headers(&top)[..2], ["Favorites", "Recent"]);
         assert_eq!(&fonts(&top)[..2], ["Georgia", "Menlo"]);
-        let hits = arrange("song", false, &all, &dl, &[], &[], Lang::Zh);
+        let hits = arrange("song", false, &all, &dl, &[], &[], Lang::Zh, false);
         assert_eq!(fonts(&hits), ["Songti SC", "\u{1}zhuque-fangsong"], "Zhuque Fangsong matches too");
         assert!(!hits.contains(&Choice::Reset) && headers(&hits).is_empty());
-        assert_eq!(fonts(&arrange("朱雀", false, &all, &dl, &[], &[], Lang::Zh)), ["\u{1}zhuque-fangsong"]);
+        assert_eq!(fonts(&arrange("朱雀", false, &all, &dl, &[], &[], Lang::Zh, false)), ["\u{1}zhuque-fangsong"]);
+        // 代码字体 (#495): the monospace faces first, the rest in the language's order
+        let code = arrange("", false, &all, &[], &[], &[], Lang::Zh, true);
+        assert_eq!(headers(&code), ["Monospace", "Chinese sans", "Chinese serif", "Kai & handwriting", "Sans serif", "Serif"]);
+        assert_eq!(fonts(&code)[0], "Menlo");
+        let old: Preferences = serde_json::from_str("{\"theme\":\"craft\"}").unwrap();
+        assert!(old.code_family.is_empty() && old.recent_code_fonts.is_empty(), "older preferences follow the theme");
     }
 
     /// A preferences.json from before the font settings reads with both
@@ -2892,6 +2948,20 @@ mod tests {
 mod prefs_tests {
     use super::Preferences;
 
+    /// 快捷新建默认类型 decides what ⌘N and a folder's right-click 新建文档 make, after a restart too.
+    #[test]
+    fn quick_new_type_survives_a_restart() {
+        let saved: Preferences = serde_json::from_str("{\"new_default\":\"markdown\",\"last_new\":\"doc\"}").unwrap();
+        let back: Preferences = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(super::quick_new_markdown(&back, false), "a fixed Markdown default wins over the last one made");
+        let doc: Preferences = serde_json::from_str("{\"new_default\":\"doc\"}").unwrap();
+        assert!(!super::quick_new_markdown(&doc, true), "a fixed 文档 default holds even in a Markdown folder");
+        let last: Preferences = serde_json::from_str("{\"last_new\":\"markdown\"}").unwrap();
+        assert!(super::quick_new_markdown(&last, false), "no fixed type: the last one made");
+        assert!(super::quick_new_markdown(&Preferences::default(), true), "no fixed type: Markdown in a Markdown folder");
+        assert!(!super::quick_new_markdown(&Preferences::default(), false));
+    }
+
     /// #510: preferences from before the sidebar was remembered open it; a hidden one is read back.
     #[test]
     fn sidebar_closed_is_remembered() {
@@ -2901,5 +2971,13 @@ mod prefs_tests {
         p.sidebar_closed = true;
         let back: Preferences = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert!(back.sidebar_closed);
+    }
+
+    /// #558: older preferences keep the theme's title; the three choices read back.
+    #[test]
+    fn title_size_choices() {
+        let old: Preferences = serde_json::from_str("{\"theme\":\"craft\"}").unwrap();
+        assert_eq!(super::title_mode_of(&old.title_size), 0);
+        assert_eq!(["", "small", "hidden", "huge"].map(super::title_mode_of), [0, 1, 2, 0]);
     }
 }

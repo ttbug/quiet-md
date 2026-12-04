@@ -2127,7 +2127,7 @@ impl Workspace {
             let target = top_target.clone();
             crumbs.push(crate::design::focus::focusable(div().id("crumb-library").no_drag().flex_none().px(px(4.)).rounded(px(4.))
                 .whitespace_nowrap().text_color(crate::ui::crumb_ink())
-                .when(!local, |d| d.cursor_pointer().hover(|s| s.text_color(crate::ui::crumb_page())).on_click(cx.listener(move |w, _, window, cx| match &target {
+                .when(!local, |d| d.cursor_default().hover(|s| s.text_color(crate::ui::crumb_page())).on_click(cx.listener(move |w, _, window, cx| match &target {
                     Some(t) => w.open(t, window, cx),
                     None => w.show_view(View::Default, cx),
                 })))
@@ -2155,7 +2155,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .rounded(px(4.))
-                    .cursor_pointer()
+                    .cursor_default()
                     .text_color(crate::ui::crumb_ink())
                     .hover(|s| s.text_color(crate::ui::crumb_page()))
                     .when_some(em.clone(), |d, em| {
@@ -2169,7 +2169,7 @@ impl Workspace {
         }
         if board_block {
             crumbs.push(
-                crate::design::focus::focusable(div().id("crumb-board-doc").no_drag().min_w(px(28.)).max_w(px(200.)).px(px(4.)).flex().items_center().rounded(px(4.)).cursor_pointer()
+                crate::design::focus::focusable(div().id("crumb-board-doc").no_drag().min_w(px(28.)).max_w(px(200.)).px(px(4.)).flex().items_center().rounded(px(4.)).cursor_default()
                     .text_color(crate::ui::crumb_ink()).hover(|s| s.text_color(crate::ui::crumb_page()))
                     .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(title.clone()).optical())), 4.)
                     .on_click(cx.listener(|w, _, window, cx| if let Some(e) = w.editor.clone() { e.update(cx, |e, cx| e.close_open_board(window, cx)) }))
@@ -2180,7 +2180,7 @@ impl Workspace {
         }
         if table_block {
             crumbs.push(
-                crate::design::focus::focusable(div().id("crumb-table-doc").no_drag().min_w(px(28.)).max_w(px(200.)).px(px(4.)).flex().items_center().rounded(px(4.)).cursor_pointer()
+                crate::design::focus::focusable(div().id("crumb-table-doc").no_drag().min_w(px(28.)).max_w(px(200.)).px(px(4.)).flex().items_center().rounded(px(4.)).cursor_default()
                     .text_color(crate::ui::crumb_ink()).hover(|s| s.text_color(crate::ui::crumb_page()))
                     .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(title.clone()).optical())), 4.)
                     .on_click(cx.listener(|w, _, window, cx| if let Some(e) = w.editor.clone() { e.update(cx, |e, cx| e.close_open_table(window, cx)) }))
@@ -2211,7 +2211,7 @@ impl Workspace {
             .items_center()
             .pr(px(crate::ui::header_right_inset()))
             // Clear of the traffic lights, which sit over the note when the sidebar is closed.
-            .pl(if self.sidebar_open { px(18.) } else { px(theme::TRAFFIC_LIGHTS_W) })
+            .pl(if self.sidebar_open { px(HEADER_INSET_L) } else { px(theme::TRAFFIC_LIGHTS_W) })
             .title_bar()
             .when(!self.sidebar_open, |d| {
                 d.child(
@@ -2262,7 +2262,7 @@ impl Workspace {
 
                     )
                     .when_some(save_error, |d, error| d.child(
-                        div().id("save-status-error").when(self.unsaved, |d| d.cursor_pointer().on_click(cx.listener(|w, _, _, cx| { w.confirm = Some(Confirm::SaveFailed); cx.notify(); }))).min_w_0().max_w(px(220.)).text_size(px(12.)).line_height(px(18.))
+                        div().id("save-status-error").when(self.unsaved, |d| d.cursor_default().on_click(cx.listener(|w, _, _, cx| { w.confirm = Some(Confirm::SaveFailed); cx.notify(); }))).min_w_0().max_w(px(220.)).text_size(px(12.)).line_height(px(18.))
                             .text_color(theme::c(craft::R400)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(error),
                     )),
             )
@@ -2317,6 +2317,8 @@ pub const HEADER_H: f32 = 48.;
 /// window's minimum width: a narrower window hides the sidebar.
 pub const DOC_MIN_W: f32 = 480.;
 pub(crate) const HEADER_ACTIONS_H: f32 = 32.;
+/// The header's left inset beside the sidebar: where the breadcrumbs start, and the board's chrome under them (#526).
+pub(crate) const HEADER_INSET_L: f32 = 18.;
 /// Between the icon buttons of a header row: a folder page's (搜索 … "+") and the sidebar's
 /// (添加文件夹, the toggle). 2, the folder header's spacing since #421.
 pub(crate) const HEADER_ACTIONS_GAP: f32 = 2.;

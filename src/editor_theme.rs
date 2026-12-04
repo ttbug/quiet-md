@@ -15,8 +15,13 @@ pub fn heading_metrics(level: u8) -> BlockMetrics {
 pub fn heading_weight(level: u8) -> gpui::FontWeight { gpui::FontWeight(style().num(&format!("h{}.weight", h(level)))) }
 pub fn heading_font(level: u8) -> &'static str { crate::themes::doc_font(&format!("h{}.font", h(level))) }
 pub fn heading_color(level: u8) -> Option<gpui::Hsla> { style().color(&format!("h{}.color", h(level))) }
-/// The page title.
-pub fn title() -> BlockMetrics { BlockMetrics { size: doc_len(style().num("title.size")), line_height: doc_len(style().num("title.line")), mt: 0., mb: 0. } }
+/// The page title; 外观 › 标题 小 brings it down to a first heading's size (#558).
+pub fn title() -> BlockMetrics {
+    let s = style();
+    let (mut size, mut line) = (s.num("title.size"), s.num("title.line"));
+    if crate::settings::title_mode() == 1 { (size, line) = (size.min(s.num("h1.size")), line.min(s.num("h1.line"))); }
+    BlockMetrics { size: doc_len(size), line_height: doc_len(line), mt: 0., mb: 0. }
+}
 /// Document text's family: 外观 › 文档字体 when the reader picked one, else the
 /// theme's. UI fonts stay the system's.
 pub fn body_font() -> &'static str { crate::themes::doc_font("page.font") }
@@ -64,7 +69,7 @@ pub fn callout_bg(name: &str) -> Option<gpui::Hsla> { style().palette("callout",
 pub fn callout_border(name: &str) -> Option<gpui::Hsla> { style().palette("border", hue(name)).or_else(|| if crate::settings::feishu() { crate::feishu_theme::callout_border(name) } else { crate::theme::callout_border(name) }) }
 pub fn callout_border_swatch(name: &str) -> Option<gpui::Hsla> { if crate::settings::feishu() { crate::feishu_theme::callout_border_swatch(name) } else { crate::theme::callout_border_swatch(name) } }
 
-pub fn mono_font() -> &'static str { style().font("pre.font") }
+pub fn mono_font() -> &'static str { crate::themes::doc_font("pre.font") }
 
 impl Theme {
     pub fn icon() -> gpui::Hsla { if crate::theme::dark() { Self::text_code() } else { crate::theme::Theme::icon() } }

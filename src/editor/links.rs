@@ -355,7 +355,7 @@ impl Editor {
                 .px(px(2.))
                 .text_size(px(13.))
                 .line_height(px(20.))
-                .cursor_pointer()
+                .cursor_default()
                 .text_color(if active { crate::design::color::foreground() } else { Theme::text_caption() })
                 .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .when(!active, |d| d.hover(|s| s.text_color(Theme::text())))
@@ -437,7 +437,7 @@ impl Editor {
                         .rounded(px(ROW))
                         .flex()
                         .items_center()
-                        .cursor_pointer()
+                        .cursor_default()
                         .hover(|s| s.bg(Theme::fill_hover_strong()))
                         .active(|s| s.bg(Theme::fill_pressed()))
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(EditorEvent::OpenDoc(open.clone()))))
@@ -498,7 +498,7 @@ impl Editor {
                             .pl(px(24.))
                             .pr(px(6.))
                             .rounded(px(ROW))
-                            .cursor_pointer()
+                            .cursor_default()
                             .hover(|s| s.bg(Theme::fill_hover_strong()))
                             .active(|s| s.bg(Theme::fill_pressed()))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(EditorEvent::OpenDocAt(target.clone(), ordinal))))
@@ -521,7 +521,7 @@ impl Editor {
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .text_color(crate::design::color::foreground())
-                    .cursor_pointer()
+                    .cursor_default()
                     .on_click(cx.listener(move |e, _, _, cx| {
                         e.links.more[more_ix] = true;
                         cx.notify();

@@ -523,7 +523,7 @@ impl Editor {
                         .border_1()
                         .border_color(Theme::swatch_border())
                         .bg(pal.bg)
-                        .cursor_pointer()
+                        .cursor_default()
                         .when(on, |d| d.child(div().absolute().top(px(-3.)).left(px(-3.)).size(px(27.)).rounded(px(8.)).border_2().border_color(Theme::primary())))
                         .on_click(cx.listener(move |e, _, _, cx| {
                             if let Some(p) = &mut e.btn.panel {

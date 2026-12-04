@@ -252,10 +252,11 @@ impl Workspace {
             })));
         } else {
             // As a folder's: its "…" (the sidebar row's, its page's) only manages it, 新建 is its "+"; a
-            // right-click still creates straight from the menu.
+            // right-click still creates straight from the menu, the 快捷新建 type as ⌘N does (a Markdown
+            // default made 文档 here before, a report from 小红书, 2026-12-03).
             let create = m.from.is_none();
             menu = menu.when(create, |menu| menu
-                .child(row("rr-new-doc", "doc", tr("新建文档", "New document")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.create_doc(false, Some(doc.clone()), window, cx); })))
+                .child(row("rr-new-doc", "doc", tr("新建文档", "New document")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; let md = w.quick_markdown(Some(&doc)); w.create_doc(md, Some(doc.clone()), window, cx); })))
                 .child(row("rr-new-folder", "folder", tr("新建文件夹", "New folder")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_folder(Some(folder.clone()), window, cx); }))))
                 // 批量管理 lives here, one top-level folder at a time: its rows check, the others don't.
                 .child(row("rr-batch", "batch", crate::settings::text("批量管理")).on_click(cx.listener(move |w, _, _, cx| {

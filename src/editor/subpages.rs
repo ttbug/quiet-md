@@ -85,7 +85,7 @@ impl R<'_> {
                     .flex()
                     .items_start()
                     .rounded(px(ROW))
-                    .cursor_pointer()
+                    .cursor_default()
                     .hover(|s| s.bg(Theme::fill_hover()))
                     .child(div().w(px(20.)).h(px(22.)).mr(px(6.)).p(px(2.)).flex_none().flex().items_center().justify_center().child(page_icon(&p.icon)))
                     // A page block's title: body size.

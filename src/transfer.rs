@@ -482,32 +482,8 @@ impl Workspace {
         let path = save_path(&format!("{}.md", file_name(&doc)), cx);
         cx.spawn_in(window, async move |this, cx| {
             let Some(path) = path.await else { return };
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc").to_string();
-            let assets = format!("{stem}.assets");
-            let out = crate::markdown::export(&doc, &crate::markdown::Options { sub_pages: &subs, assets: all.then_some(assets.as_str()), ..Default::default() });
-            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-            let mut missing = out.missing;
-            let written = fdl_core::vfs::write(&path, &out.text).and_then(|_| {
-                // a 画板's SVG and .excalidraw
-                for (rel, text) in &out.generated {
-                    let to = dir.join(rel);
-                    if let Some(p) = to.parent() { fdl_core::vfs::create_dir_all(p)?; }
-                    fdl_core::vfs::write(&to, text)?;
-                }
-                for (src, rel) in &out.files {
-                    let to = dir.join(rel);
-                    if let Some(p) = to.parent() {
-                        fdl_core::vfs::create_dir_all(p)?;
-                    }
-                    // A missing image only loses itself, but is reported.
-                    if crate::store::export_path(&src.to_string_lossy()).ok_or_else(|| anyhow::anyhow!("Asset outside library"))
-                        .and_then(|p| crate::store::read_bounded(&p, crate::store::EXPORT_FILE_LIMIT))
-                        .and_then(|bytes| Ok(fdl_core::vfs::write(&to, bytes)?)).is_err() {
-                        missing += 1;
-                    }
-                }
-                Ok(())
-            });
+            let written = crate::markdown::export_to(&doc, &path, &subs, all, &crate::store::Store::active_dir());
+            let missing = *written.as_ref().unwrap_or(&0);
             if written.is_err() {
                 let _ = this.update(cx, |w, cx| w.show_toast_kind(ToastKind::Error, crate::settings::text("导出失败，请重试"), cx));
             } else if missing > 0 {
@@ -545,7 +521,8 @@ impl Workspace {
                 }
             }
             let _ = this.update(cx, |w, cx| w.show_toast_kind(ToastKind::Info, crate::settings::text("正在导出文档"), cx));
-            let html = crate::html::to_html(&doc, &crate::html::Options { sub_pages: &subs });
+            let style = crate::themes::active();
+            let html = crate::html::to_html(&doc, &crate::html::Options { sub_pages: &subs, style });
             let _ = fdl_core::vfs::remove_file(&path);
             let res = printing::run(html, name, Job::Pdf(path.clone()), view, cx).await;
             let ok = matches!(res, Ok(true)) && path.fs_is_file();
@@ -570,7 +547,7 @@ impl Workspace {
         let Some(doc) = self.doc_of(id, cx) else { return };
         let subs = self.sub_page_titles(id);
         let name = file_name(&doc);
-        let html = crate::html::to_html(&doc, &crate::html::Options { sub_pages: &subs });
+        let html = crate::html::to_html(&doc, &crate::html::Options { sub_pages: &subs, style: crate::themes::active() });
         let view = printing::parent_of(window);
         self.show_toast_kind(ToastKind::Info, crate::settings::text("文档打印中"), cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -1054,7 +1031,7 @@ impl Workspace {
                 .id(id)
                 .flex()
                 .items_center()
-                .cursor_pointer()
+                .cursor_default()
                 .child(radio(on))
                 .child(div().ml(px(8.)).child(label))
                 .on_click(cx.listener(move |w, _, _, cx| {
@@ -1130,7 +1107,7 @@ impl Workspace {
         let image = crate::docxml::parse(&format!("<img href=\"{}\"/>", outside.display())).unwrap();
         assert!(image.blocks.iter().any(|b| matches!(b.kind, BlockKind::Image { .. })));
         doc.blocks.extend(image.blocks);
-        let html = crate::html::to_html(&doc, &crate::html::Options { sub_pages: &[] });
+        let html = crate::html::to_html(&doc, &crate::html::Options { sub_pages: &[], style: crate::themes::active() });
         assert!(!html.contains("PRIVATE-MUST-NOT-EXPORT"));
         assert!(!html.contains("UFJJVkFURS1NVVNULU5PVC1FWFBPUlQ="));
         assert!(!html.contains(&*outside.to_string_lossy()));

@@ -1523,8 +1523,10 @@ impl RichTextElement {
         let id = self.id;
         let hits: Vec<(Hitbox, usize, bool)> =
             placed.iter().map(|e| (e.hitbox.clone(), e.geom.ix, e.hitbox.is_hovered(window))).collect();
-        for (h, _, _) in &hits {
-            window.set_cursor_style(CursorStyle::PointingHand, h);
+        // Only the links among them (an @文档, a footnote) point; the rest keep the arrow over the text's I-beam (#538).
+        for e in placed {
+            let link = matches!(e.geom.body, EqBody::Doc { .. } | EqBody::Note { .. });
+            window.set_cursor_style(if link { CursorStyle::PointingHand } else { CursorStyle::Arrow }, &e.hitbox);
         }
         let hs = hits.clone();
         window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {

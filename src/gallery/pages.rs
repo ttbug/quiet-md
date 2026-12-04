@@ -13,10 +13,10 @@ const OPS: [&str; 6] = ["是", "不是", "包含", "不包含", "为空", "不�
 const FIELDS: [(&str, &str); 5] = [("ft-text", "Title"), ("ft-text", "Author"), ("ft-select", "Status"), ("ft-number", "Pages"), ("star", "Rating")];
 
 /// A checkbox to click.
-fn check(k: K, cx: &mut Cx, on: bool) -> Focusable { focusable(div().id(k).cursor_pointer().child(checkbox(on)), 6.).on_click(tap(cx, move |g, _, _| g.flip(k))) }
+fn check(k: K, cx: &mut Cx, on: bool) -> Focusable { focusable(div().id(k).cursor_default().child(checkbox(on)), 6.).on_click(tap(cx, move |g, _, _| g.flip(k))) }
 /// A switch to click.
 fn toggle(k: K, cx: &mut Cx, on: bool, enabled: bool) -> Focusable {
-    focusable(div().id(k).when(enabled, |d| d.cursor_pointer().on_click(tap(cx, move |g, _, _| g.flip(k)))).child(switch(on, enabled)), 10.).disabled(!enabled)
+    focusable(div().id(k).when(enabled, |d| d.cursor_default().on_click(tap(cx, move |g, _, _| g.flip(k)))).child(switch(on, enabled)), 10.).disabled(!enabled)
 }
 /// A segmented control whose segments pick.
 fn segs(g: &Gallery, k: K, opts: &[&'static str], cx: &mut Cx) -> Segmented {
@@ -156,14 +156,14 @@ pub fn fields(g: &mut Gallery, w: &mut Window, cx: &mut Cx) -> Div {
 pub fn toggles(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
     let live = row()
         .child(item("Checkbox", div().flex().gap(px(16.)).child(check(("chk", 0), cx, g.is(("chk", 0)))).child(check(("chk", 1), cx, g.is(("chk", 1))))))
-        .child(item("带文字", focusable(div().id("chk-l").flex().items_center().gap(px(8.)).cursor_pointer().child(checkbox(g.is(("chk", 2)))).child(t("允许多选")), 6.).on_click(tap(cx, |g, _, _| g.flip(("chk", 2))))))
+        .child(item("带文字", focusable(div().id("chk-l").flex().items_center().gap(px(8.)).cursor_default().child(checkbox(g.is(("chk", 2)))).child(t("允许多选")), 6.).on_click(tap(cx, |g, _, _| g.flip(("chk", 2))))))
         .child(item("Switch", div().flex().gap(px(16.)).child(toggle(("sw", 0), cx, g.is(("sw", 0)), true)).child(toggle(("sw", 1), cx, g.is(("sw", 1)), true))))
         .child(item("Segmented（两段）", segs(g, ("seg", 0), &["A → Z", "Z → A"], cx).w(px(200.))))
         .child(item("Segmented（四段）", segs(g, ("seg", 1), &["低", "中等", "高", "超高"], cx).w(px(260.))))
         .child(item("Segmented（图标）", Segmented::new().named("seg-ic")
             .child(Segment::new("seg-ic-0", "").icon("view-grid").selected(g.at(("seg-ic", 0)) == 0).on_click(tap(cx, |g, _, _| { g.pick.insert(("seg-ic", 0), 0); })))
             .child(Segment::new("seg-ic-1", "").icon("view-list").selected(g.at(("seg-ic", 0)) == 1).on_click(tap(cx, |g, _, _| { g.pick.insert(("seg-ic", 0), 1); })))))
-        .child(item("Radio", Roving::new("rd-group", div().flex().gap(px(16.)).children((0..2).map(|i| focusable(div().id(("rd", i)).flex().items_center().gap(px(8.)).cursor_pointer()
+        .child(item("Radio", Roving::new("rd-group", div().flex().gap(px(16.)).children((0..2).map(|i| focusable(div().id(("rd", i)).flex().items_center().gap(px(8.)).cursor_default()
             .child(Radio::new(g.at(("rd", 0)) == i)).child(t(["仅文本", "所有内容"][i])), 6.).picked(g.at(("rd", 0)) == i)
             .on_click(tap(cx, move |g, _, _| { g.pick.insert(("rd", 0), i); }))))).picks()))
         .child(item("Swatch（选项、填色、画板颜色）", swatches(g, ("sw-c", 0), 10, 22., cx).w(px(200.))))
@@ -185,12 +185,12 @@ pub fn badges(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
     for (slot, name) in ["蓝", "绿", "黄", "橙", "红", "粉", "紫", "青", "天蓝", "灰"].iter().enumerate() {
         let k = ("tag", slot);
         let s = (slot + g.at(k)) % 20;
-        tags = tags.child(div().id(k).cursor_pointer().child(tag(name, s as u8)).on_click(tap(cx, move |g, _, _| { let n = g.at(k); g.pick.insert(k, n + 10); })));
+        tags = tags.child(div().id(k).cursor_default().child(tag(name, s as u8)).on_click(tap(cx, move |g, _, _| { let n = g.at(k); g.pick.insert(k, n + 10); })));
     }
     const CHIPS: [&str; 3] = ["Status 是 Reading", "Pages > 300", "Author 不为空"];
     let mut chips = div().flex().flex_wrap().gap(px(6.)).w(px(360.));
     for &i in g.rows["chips"].iter() {
-        chips = chips.child(div().id(("cx", i)).cursor_pointer().child(Badge::new(CHIPS[i]).closable())
+        chips = chips.child(div().id(("cx", i)).cursor_default().child(Badge::new(CHIPS[i]).closable())
             .on_click(tap(cx, move |g, _, cx| { g.rows.get_mut("chips").unwrap().retain(|&c| c != i); g.say("去掉了一个筛选条件", cx); })));
     }
     if g.rows["chips"].is_empty() { chips = chips.child(ghost_btn("cx-reset", "undo", "恢复").on_click(tap(cx, |g, _, _| { g.rows.insert("chips", vec![0, 1, 2]); }))); }
@@ -387,7 +387,7 @@ pub fn dialogs(g: &mut Gallery, w: &mut Window, cx: &mut Cx) -> Div {
 
 pub fn cards(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
     let line = |k: K, title: &'static str, about: &'static str, cx: &mut Cx| Item::new(title).description(Some(about))
-        .child(div().id(k).cursor_pointer().on_click(tap(cx, move |g, _, _| g.flip(k))).child(Switch::new(g.is(k))));
+        .child(div().id(k).cursor_default().on_click(tap(cx, move |g, _, _| g.flip(k))).child(Switch::new(g.is(k))));
     let card = Card::new("card-live").w(px(420.))
         .child(line(("card-sw", 0), "拼写检查", "输入时在拼错的词下画波浪线", cx)).child(Separator::new())
         .child(line(("card-sw", 1), "自动配对括号", "输入左括号时补上右括号", cx));
@@ -545,11 +545,11 @@ pub fn grid(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
     let (c0, c1) = (g.cell.1.min(g.anchor.1), g.cell.1.max(g.anchor.1));
     let col_sel = g.pick.get(&("col", 0)).copied();
     let mut head = div().flex().h(px(hh)).bg(header_bg()).border_b_1().border_color(line())
-        .child(div().id("all").w(px(GUTTER_W)).h_full().flex().items_center().justify_center().border_r_1().border_color(line()).cursor_pointer().child(checkbox(all))
+        .child(div().id("all").w(px(GUTTER_W)).h_full().flex().items_center().justify_center().border_r_1().border_color(line()).cursor_default().child(checkbox(all))
             .on_click(tap(cx, move |g, _, _| for r in 0..n { if all { g.on.remove(&("rowchk", r)); } else { g.on.insert(("rowchk", r)); } })));
     for (i, (glyph, name, w)) in cols.iter().enumerate() {
         let on = col_sel == Some(i + 1);
-        head = head.child(div().id(("hd", i)).w(px(*w)).h_full().px(px(cell_pad_x())).flex().items_center().gap(px(4.)).border_r_1().border_color(line()).cursor_pointer()
+        head = head.child(div().id(("hd", i)).w(px(*w)).h_full().px(px(cell_pad_x())).flex().items_center().gap(px(4.)).border_r_1().border_color(line()).cursor_default()
             .when(on, |d| d.bg(sel_header())).hover(|s| s.bg(color::accent()))
             .on_click(tap(cx, move |g, _, _| { if g.pick.get(&("col", 0)) == Some(&(i + 1)) { g.pick.remove(&("col", 0)); } else { g.pick.insert(("col", 0), i + 1); } }))
             .child(icon(glyph, 16., color::placeholder())).child(div().flex_1().text_size(px(text_sm())).text_color(header_text()).child(name.to_string()))
@@ -566,7 +566,7 @@ pub fn grid(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
             .child(small(&format!("{}%", (prog * 100.) as u32)));
         let vals: [AnyElement; 5] = [t(title).into_any_element(), t(author).into_any_element(), tag(status, slot).into_any_element(), stars.into_any_element(), bar.into_any_element()];
         let mut line_ = div().flex().h(px(rh)).border_b_1().border_color(line()).when(b == 3, |d| d.bg(row_tint(2)))
-            .child(div().id(("gut", r)).w(px(GUTTER_W)).h_full().flex().items_center().justify_center().border_r_1().border_color(line()).cursor_pointer().when(checked, |d| d.bg(sel_bg()))
+            .child(div().id(("gut", r)).w(px(GUTTER_W)).h_full().flex().items_center().justify_center().border_r_1().border_color(line()).cursor_default().when(checked, |d| d.bg(sel_bg()))
                 .on_click(tap(cx, move |g, _, _| g.flip(("rowchk", r))))
                 .child(if checked { checkbox(true).into_any_element() } else { small(&format!("{}", r + 1)).into_any_element() }));
         for (c, v) in vals.into_iter().enumerate() {
@@ -580,13 +580,13 @@ pub fn grid(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         }
         body = body.child(line_);
     }
-    let add = div().id("add-rec").flex().h(px(gg.add_row_h)).items_center().gap(px(6.)).pl(px(GUTTER_W + cell_pad_x())).text_size(px(text_sm())).text_color(color::muted_foreground()).cursor_pointer().hover(|s| s.bg(color::accent()))
+    let add = div().id("add-rec").flex().h(px(gg.add_row_h)).items_center().gap(px(6.)).pl(px(GUTTER_W + cell_pad_x())).text_size(px(text_sm())).text_color(color::muted_foreground()).cursor_default().hover(|s| s.bg(color::accent()))
         .on_click(tap(cx, |g, _, _| { let v = g.rows.get_mut("grid").unwrap(); let next = v.len(); v.push(next); }))
         .child(icon("plus", 14., color::muted_foreground())).child("添加记录");
     let footer = div().flex().h(px(gg.footer_h)).items_center().justify_between().px(px(cell_pad_x())).border_t_1().border_color(line()).child(small(&format!("{n} 条记录"))).child(small("平均值 1,240"));
     let table = div().w(px(width)).rounded(px(frame_r())).shadow(crate::design::shadow::frame()).overflow_hidden().bg(color::background())
         .child(head).child(body).child(add).child(footer);
-    let groupbar = div().id("group").w(px(width)).h(px(gg.group_h)).px(px(12.)).flex().items_center().gap(px(6.)).rounded(px(gg.tool_r)).bg(color::muted()).cursor_pointer()
+    let groupbar = div().id("group").w(px(width)).h(px(gg.group_h)).px(px(12.)).flex().items_center().gap(px(6.)).rounded(px(gg.tool_r)).bg(color::muted()).cursor_default()
         .on_click(tap(cx, |g, _, _| g.flip(("fold", 0))))
         .child(icon("chevron-down", 14., color::muted_foreground()).with_transformation(Transformation::rotate(percentage(if folded { -0.25 } else { 0. })))).child(tag("Reading", 0)).child(small("点一下收起 / 展开 Reading 组"));
     let live = row().child(item(&format!("表头 {hh} · 行高 {rh} · 点格子选中，⇧ 点框选，点表头选列，点行号勾选，第 4 行填色"), div().flex().flex_col().gap(px(12.)).child(groupbar).child(table)));
@@ -602,7 +602,7 @@ pub fn record(g: &mut Gallery, w: &mut Window, cx: &mut Cx) -> Div {
     let prop = |glyph: &str, name: &str, value: AnyElement| div().flex().items_start().gap(px(12.))
         .child(div().w(px(120.)).h(px(gg.field_h)).flex().items_center().gap(px(6.)).child(icon(glyph, 14., color::muted_foreground())).child(div().text_size(px(text_sm())).text_color(color::muted_foreground()).child(name.to_string())))
         .child(div().flex_1().child(value));
-    let hov = |id: &'static str| div().id(id).w_full().min_h(px(gg.field_h)).px(px(8.)).flex().items_center().rounded(px(gg.tool_r)).cursor_pointer().hover(|s| s.bg(color::accent()));
+    let hov = |id: &'static str| div().id(id).w_full().min_h(px(gg.field_h)).px(px(8.)).flex().items_center().rounded(px(gg.tool_r)).cursor_default().hover(|s| s.bg(color::accent()));
     let sk = ("rst", 0);
     let (sname, sslot) = OPTIONS[g.at(sk)];
     let status_menu = option_list(g, sk, w, cx);
@@ -612,7 +612,7 @@ pub fn record(g: &mut Gallery, w: &mut Window, cx: &mut Cx) -> Div {
         text_in(&g.inputs.pages, div().w_full().h(px(gg.field_h)).px(px(8.)).flex().items_center().rounded(px(gg.tool_r)).hover(|s| s.bg(color::accent())), cx).into_any_element() };
     let panel = Popover::new("rec").w(px(520.)).flex().flex_col()
         .child(div().h(px(48.)).px(px(12.)).flex().items_center().gap(px(4.)).border_b_1().border_color(color::border())
-            .child(div().id("r-up").size(px(gg.tool_h)).flex().items_center().justify_center().rounded(px(gg.tool_r)).cursor_pointer().hover(|s| s.bg(color::accent()))
+            .child(div().id("r-up").size(px(gg.tool_h)).flex().items_center().justify_center().rounded(px(gg.tool_r)).cursor_default().hover(|s| s.bg(color::accent()))
                 .child(chevron(true).size(px(16.))).on_click(tap(cx, |g, _, _| { let n = g.at(("rec", 0)); g.pick.insert(("rec", 0), (n + 3) % 4); })))
             .child(Button::ghost("r-dn").icon("chevron-down").on_click(tap(cx, |g, _, _| { let n = g.at(("rec", 0)); g.pick.insert(("rec", 0), (n + 1) % 4); })))
             .child(small(&format!("{}/4", at + 1))).child(div().flex_1()).child(Button::ghost("r-more").icon("ellipsis").on_click(says(cx, "更多"))).child(Button::ghost("r-x").icon("x").on_click(says(cx, "关闭"))))
@@ -645,7 +645,7 @@ pub fn editors(g: &mut Gallery, w: &mut Window, cx: &mut Cx) -> Div {
             let d = week * 7 + wd - first + 1;
             if d < 1 || d > days { r = r.child(div().size(px(32.))); continue; }
             let (today, on) = (month == 10 && d == 22, d == picked);
-            r = r.child(div().size(px(32.)).flex().items_center().justify_center().child(div().id(("d", d as usize)).size(px(28.)).rounded_full().flex().items_center().justify_center().text_size(px(text_sm())).cursor_pointer()
+            r = r.child(div().size(px(32.)).flex().items_center().justify_center().child(div().id(("d", d as usize)).size(px(28.)).rounded_full().flex().items_center().justify_center().text_size(px(text_sm())).cursor_default()
                 .when(on, |x| x.bg(color::primary()).text_color(color::primary_foreground()))
                 .when(today && !on, |x| x.border_1().border_color(color::ring()).text_color(color::foreground()))
                 .when(!on && !today, |x| x.text_color(color::foreground()).hover(|s| s.bg(color::accent())))

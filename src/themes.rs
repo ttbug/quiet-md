@@ -298,6 +298,11 @@ impl Style {
     }
     /// The named colour this style draws: its own, else its base's.
     pub fn named(&self, kind: &str, name: &str) -> Option<Hsla> { self.palette(kind, name).or_else(|| base_named(kind, name, self.feishu)) }
+    /// A callout's border: the theme names it by hue alone (`--border-red` for `light-red` too), the base by the full name.
+    pub fn callout_border(&self, name: &str) -> Option<Hsla> {
+        let hue = name.strip_prefix("light-").or_else(|| name.strip_prefix("medium-")).unwrap_or(name);
+        self.palette("border", hue).or_else(|| base_named("border", name, self.feishu))
+    }
 }
 
 pub struct Theme {
@@ -372,12 +377,19 @@ static DOC_FONT: RwLock<Option<&'static str>> = RwLock::new(None);
 
 pub fn set_doc_font(family: &str) { crate::fonts::store(&DOC_FONT, family) }
 
+/// 外观 › 代码字体 (#495): code's family when the reader picked one.
+static CODE_FONT: RwLock<Option<&'static str>> = RwLock::new(None);
+pub fn set_code_font(family: &str) { crate::fonts::store(&CODE_FONT, family) }
+
 /// The family `key` (`page.font`, `title.font`, `h1.font` …) is drawn in: the
 /// reader's choice for the document's text, else the theme's.
 pub fn doc_font(key: &str) -> &'static str { doc_font_in(active(), key) }
 
 /// `doc_font` for a theme that need not be the active one (外观's sample).
-pub fn doc_font_in(st: &Style, key: &str) -> &'static str { pick_font(*DOC_FONT.read().unwrap(), st, key) }
+pub fn doc_font_in(st: &Style, key: &str) -> &'static str {
+    if key == "pre.font" { return CODE_FONT.read().unwrap().unwrap_or_else(|| st.font(key)) }
+    pick_font(*DOC_FONT.read().unwrap(), st, key)
+}
 
 fn pick_font(chosen: Option<&'static str>, st: &Style, key: &str) -> &'static str {
     match chosen {

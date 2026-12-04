@@ -196,6 +196,7 @@ shadcn 的表头、标签、按钮是 500，组件库目前都是常规字重（
 ## 四、怎么用、怎么扩
 
 - 界面只用 `src/design/` 的组件和 token（数据表里也可以用 `style.rs` 的转发名）。不写十六进制颜色，不现场写圆角、边框和阴影。
+- **指针：** 按钮、菜单项、行、开关这些可点的控件用普通箭头（`cursor_default()`，和 macOS 原生控件、shadcn 一样），手型只给链接：正文里的链接、@文档和脚注（#538）。画板沿用 Excalidraw 的指针。
 - **缺一个组件：**
   1. 先在 shadcn 源码里找对应组件，颜色看 `style-nova.css`，尺寸和圆角看 `style-vega.css`。
   2. 浮层和卡片的边缘用 `shadow::popover()` / `shadow::frame()`，不照抄 shadcn 的 `ring-1` 加 `shadow-md`。

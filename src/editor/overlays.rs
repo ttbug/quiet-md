@@ -158,7 +158,7 @@ fn swatch(id: impl Into<ElementId>, sel: bool, hairline: bool, inner: Div) -> St
         .rounded(px(4.))
         .border_2()
         .border_color(if sel { Theme::primary_500() } else { transparent_black() })
-        .cursor_pointer()
+        .cursor_default()
         .child(inner.size(px(22.)).rounded(px(2.)).when(hairline && !sel, |d| d.border_1().border_color(Theme::swatch_border())))
 }
 
@@ -603,7 +603,7 @@ impl Editor {
             .id("size-grid")
             .mx(px(12.))
             .mb(px(12.))
-            .cursor_pointer()
+            .cursor_default()
             .on_hover(cx.listener(|e, hovered: &bool, _, cx| {
                 if !*hovered && e.size_pick != (0, 0) {
                     e.size_pick = (0, 0);

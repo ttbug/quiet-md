@@ -7,6 +7,7 @@
 mod app_control;
 mod blocks;
 mod boards;
+mod entries;
 mod fail;
 mod help;
 mod js;
@@ -39,7 +40,7 @@ pub struct Args {
     flags: Vec<String>,
 }
 
-const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "seq-auto", "no-seq-auto", "relative"];
+const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "seq-auto", "no-seq-auto", "relative", "all", "regex"];
 
 pub fn parse(raw: Vec<String>) -> R<Args> {
     let a = parse_as(raw.clone(), false)?;
@@ -63,8 +64,16 @@ fn parse_as(raw: Vec<String>, table: bool) -> R<Args> {
             None => a.pos.push(s),
         }
     }
+    // `--format json|text`: the output, as --json (a 数据表 field's number --format is any other word).
+    if let Some(f) = a.opt.get_mut("format") && let Some(i) = f.iter().rposition(|x| matches!(x.as_str(), "json" | "text")) {
+        if f.remove(i) == "json" { a.flags.push("json".into()); }
+        if f.is_empty() { a.opt.remove("format"); }
+    }
     Ok(a)
 }
+
+/// Whether a command line asks for JSON (`--json`, `--format json`), errors included.
+pub fn wants_json(raw: &[String]) -> bool { raw.iter().any(|s| s == "--json" || s == "--format=json") || raw.windows(2).any(|w| w[0] == "--format" && w[1] == "json") }
 
 impl Args {
     fn has(&self, f: &str) -> bool { self.flags.iter().any(|x| x == f) }
@@ -129,7 +138,8 @@ fn cells(a: &Args) -> R<Option<Value>> {
 }
 
 const WRITES: &[&str] = &["insert", "replace", "remove", "move", "set", "create", "mkdir", "rename", "mv", "trash", "pin", "unpin", "duplicate", "restore", "untrash", "import", "table_add", "table_update", "table_delete",
-    "table_field_add", "table_field_change", "table_field_delete", "table_view_add", "table_view_set", "table_view_rename", "table_view_delete", "table_new", "table_rename", "table_remove", "table_import", "board_add", "board_remove", "guide_import"];
+    "table_field_add", "table_field_change", "table_field_delete", "table_view_add", "table_view_set", "table_view_rename", "table_view_delete", "table_new", "table_rename", "table_remove", "table_import", "board_add", "board_remove", "guide_import",
+    "trash_purge", "settings", "props", "convert", "replace_text", "tidy_spacing", "table_duplicate", "table_move", "table_field_duplicate", "board_act", "board_set", "version_save", "version_label", "version_delete", "version_copy", "assets_clean"];
 
 /// `--where` (repeatable), `--any`, `--view`: which rows of a 数据表.
 fn rows_where(v: &mut Value, a: &Args) {
@@ -160,9 +170,9 @@ fn table_calls(sub: &str, a: &mut Args, input: &mut Input, v: &mut Value) -> R<&
     // `field add DOC …`: the second word picks the operation
     let leaf = if matches!(sub, "field" | "view") {
         match a.pos.first().map(String::as_str) {
-            Some(x @ ("add" | "change" | "set" | "rename" | "delete" | "rm" | "remove")) => { let x = x.to_string(); a.pos.remove(0); Some(x) }
+            Some(x @ ("add" | "change" | "set" | "rename" | "duplicate" | "copy" | "delete" | "rm" | "remove")) => { let x = x.to_string(); a.pos.remove(0); Some(x) }
             _ if sub == "view" => None,
-            _ => return Err(fail("usage", "quiet table field add|change|rename|delete DOC …")),
+            _ => return Err(fail("usage", "quiet table field add|change|rename|duplicate|delete DOC …")),
         }
     } else { None };
     let a = &*a;
@@ -188,6 +198,7 @@ fn table_calls(sub: &str, a: &mut Args, input: &mut Input, v: &mut Value) -> R<&
             "table_field_change"
         }
         ("field", Some("rename")) => { v["field"] = json!(two(a, "the field's name")?); v["name"] = json!(a.nth(2, "the new name")?); "table_field_change" }
+        ("field", Some("duplicate" | "copy")) => { v["field"] = json!(two(a, "the field's name")?); "table_field_duplicate" }
         ("field", Some(_)) => { if a.pos.len() < 2 { return Err(fail("usage", "table field delete needs field names")); } v["fields"] = json!(a.pos[1..]); "table_field_delete" }
         ("view", None) => "table_views",
         ("view", Some("add")) => { v["name"] = json!(two(a, "the new view's name")?); put(v, "kind", a.get("kind")); "table_view_add" }
@@ -221,7 +232,7 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
     let mut v = json!({});
     // `table add …`, `board rm …`: the subcommand is part of the command.
     let sub = match (cmd, a.pos.first().map(String::as_str)) {
-        ("table", Some(s @ ("add" | "update" | "delete" | "rm" | "field" | "view" | "new" | "rename" | "remove" | "import"))) | ("board", Some(s @ ("add" | "rm" | "remove"))) => { let s = s.to_string(); a.pos.remove(0); Some(s) }
+        ("table", Some(s @ ("add" | "update" | "delete" | "rm" | "duplicate" | "copy" | "move" | "field" | "view" | "new" | "rename" | "remove" | "import"))) | ("board", Some(s @ ("add" | "rm" | "remove" | "set" | "duplicate" | "front" | "back" | "forward" | "backward" | "group" | "ungroup" | "align" | "distribute" | "flip" | "lock" | "unlock"))) => { let s = s.to_string(); a.pos.remove(0); Some(s) }
         _ => None,
     };
     if cmd == "table" && let Some(s @ ("field" | "view" | "new" | "rename" | "remove" | "import")) = sub.as_deref() {
@@ -245,7 +256,7 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
     };
     let num = |k: &str| a.get(k).and_then(|n| n.parse::<u64>().ok());
     let op = match (cmd, sub.as_deref()) {
-        ("ls", _) => { put(&mut v, "folder", a.pos.first().cloned()); if a.has("recursive") { v["recursive"] = json!(true); } put(&mut v, "kind", a.get("kind")); "ls" }
+        ("ls", _) => { put(&mut v, "folder", a.pos.first().cloned()); if a.has("recursive") { v["recursive"] = json!(true); } put(&mut v, "kind", a.get("kind")); put(&mut v, "sort", a.get("sort")); "ls" }
         ("find" | "search", _) => { if a.pos.is_empty() { return Err(fail("usage", "find needs a query")); } v["query"] = json!(a.pos.join(" ")); put(&mut v, "folder", a.get("in")); put(&mut v, "limit", num("limit")); "find" }
         ("outline", _) => { with_doc(&mut v, false)?; "outline" }
         ("read" | "cat", _) => {
@@ -258,10 +269,76 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
         ("links", _) => { with_doc(&mut v, false)?; "links" }
         ("path", _) => { v["doc"] = json!(a.nth(0, "a document or folder")?); if a.has("relative") { v["relative"] = json!(true); } "path" }
         ("check", _) => "check",
+        // `history save|label|delete|copy DOC …`: 版本历史's buttons (the word first, as `table add`).
+        ("history", _) if a.pos.len() >= 2 && matches!(a.pos[0].as_str(), "save" | "label" | "name" | "delete" | "rm" | "copy") => {
+            let what = a.pos[0].clone();
+            let mut v = json!({ "doc": a.pos[1], "split": true });
+            put(&mut v, "rev", a.get("expect-rev"));
+            let op = match what.as_str() {
+                "save" => { put(&mut v, "label", a.get("label")); "version_save" }
+                "label" | "name" => { v["version"] = json!(a.nth(2, "a version (from `quiet history DOC`)")?); put(&mut v, "label", a.pos.get(3).cloned().or(a.get("label").map(str::to_string))); "version_label" }
+                "delete" | "rm" => { if a.pos.len() < 3 { return Err(fail("usage", "quiet history delete DOC VERSION…")); } v["versions"] = json!(a.pos[2..]); "version_delete" }
+                _ => { v["version"] = json!(a.nth(2, "a version (from `quiet history DOC`)")?); put(&mut v, "title", a.pos.get(3).cloned()); "version_copy" }
+            };
+            return Ok((vec![(op.to_string(), v)], true));
+        }
         ("history", _) => { with_doc(&mut v, false)?; put(&mut v, "version", a.pos.get(1).cloned()); "history" }
         ("restore", _) => { with_doc(&mut v, false)?; v["version"] = json!(a.nth(1, "a version (from `quiet history DOC`)")?); "restore" }
-        ("trash", _) => { if !a.pos.is_empty() { return Err(fail("usage", "`quiet trash` lists the trash; `quiet rm DOC` moves a document there")); } "trash_list" }
-        ("untrash", _) => { v["name"] = json!(a.nth(0, "a title or id from `quiet trash`")?); "untrash" }
+        ("trash", _) => match a.pos.first().map(String::as_str) {
+            None | Some("ls" | "list") => "trash_list",
+            // 彻底删除 / 清空回收站: for good, so --force.
+            Some(w @ ("purge" | "empty" | "delete")) => {
+                let all = w == "empty" || a.has("all");
+                if !all && a.pos.len() < 2 { return Err(fail("usage", "quiet trash purge NAME… --force | quiet trash empty --force")); }
+                let flags = |mut v: Value| { if a.has("force") { v["force"] = json!(true); }
+                if a.has("dry-run") { v["dry_run"] = json!(true); } v };
+                let calls = if all { vec![("trash_purge".to_string(), flags(json!({ "all": true })))] } else { a.pos[1..].iter().map(|n| ("trash_purge".to_string(), flags(json!({ "name": n })))).collect() };
+                return Ok((calls, true));
+            }
+            Some(x) => return Err(fail("usage", format!("unknown trash command {x:?}")).hint("quiet trash [purge NAME… | empty] — `quiet rm DOC` moves a document there, `quiet untrash NAME` brings it back")),
+        },
+        ("settings", _) => {
+            put(&mut v, "folder", a.get("in"));
+            put(&mut v, "trash_days", num("trash-days")); put(&mut v, "history_limit", num("history-limit"));
+            "settings"
+        }
+        ("info", _) => { with_doc(&mut v, false)?; "info" }
+        ("props", _) => {
+            with_doc(&mut v, false)?;
+            for (o, k) in [("icon", "icon"), ("cover", "cover"), ("width", "width"), ("reading", "reading"), ("refs", "refs"), ("outline", "outline"), ("info-row", "info_row")] { put(&mut v, k, a.get(o)); }
+            for (o, k) in [("cover-x", "cover_x"), ("cover-y", "cover_y")] { if let Some(x) = a.get(o) { v[k] = json!(x.parse::<f64>().map_err(|_| fail("bad_args", format!("--{o}: a number from -1 to 1")))?); } }
+            "props"
+        }
+        ("convert", _) => {
+            with_doc(&mut v, false)?;
+            v["to"] = json!(a.get("to").or(a.pos.get(1).map(String::as_str)).ok_or_else(|| fail("usage", "quiet convert DOC --to md|doc"))?);
+            if a.has("force") { v["force"] = json!(true); }
+            if a.has("dry-run") { v["dry_run"] = json!(true); }
+            "convert"
+        }
+        ("tidy-spacing" | "spacing", _) => { with_doc(&mut v, false)?; "tidy_spacing" }
+        ("replace-text" | "substitute", _) => {
+            with_doc(&mut v, false)?;
+            v["find"] = json!(a.get("find").or(a.pos.get(1).map(String::as_str)).ok_or_else(|| fail("usage", "quiet replace-text DOC FIND WITH [--regex]"))?);
+            v["with"] = json!(a.get("with").or(a.pos.get(2).map(String::as_str)).unwrap_or(""));
+            if a.has("regex") { v["regex"] = json!(true); }
+            "replace_text"
+        }
+        ("export", _) => {
+            with_doc(&mut v, false)?;
+            v["to"] = json!(a.get("to").or(a.get("o")).or(a.pos.get(1).map(String::as_str)).ok_or_else(|| fail("usage", "quiet export DOC --to FILE.md|FILE.svg [--all] [--force]"))?);
+            for f in ["all", "force"] { if a.has(f) { v[f] = json!(true); } }
+            "export"
+        }
+        ("assets", _) => match a.pos.first().map(String::as_str) {
+            None | Some("ls" | "list") => "assets",
+            Some("clean") => { if a.pos.len() > 1 { v["names"] = json!(a.pos[1..]); } "assets_clean" }
+            Some(x) => return Err(fail("usage", format!("unknown assets command {x:?}")).hint("quiet assets [clean [NAME…]]")),
+        },
+        ("untrash", _) => {
+            a.nth(0, "a title or id from `quiet trash`")?;
+            return Ok((a.pos.iter().map(|n| ("untrash".to_string(), json!({ "name": n }))).collect(), true));
+        }
         // 导入最新的开始指南, as Settings › About does in the app.
         ("guide", _) => { put(&mut v, "folder", a.get("in")); put(&mut v, "lang", a.get("lang")); "guide_import" }
         ("import", _) => {
@@ -294,12 +371,44 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
             }
             "table_update"
         }
+        ("table", Some(s @ ("duplicate" | "copy" | "move"))) => {
+            let s = s.to_string();
+            with_doc(&mut v, false)?; put(&mut v, "table", a.get("table"));
+            if a.pos.len() >= 2 { v["rows"] = json!(a.pos[1..]); } else if !a.all("where").is_empty() { rows_where(&mut v, a); } else { return Err(fail("usage", format!("table {s} needs row ids (r12 …) or --where conditions"))); }
+            if s != "move" { "table_duplicate" } else {
+                put(&mut v, "before", a.get("before")); put(&mut v, "after", a.get("after"));
+                // (`--start`/`--end` are a calendar view's fields here: the ends are `--to start|end`.)
+                match a.get("to") { Some(w @ ("start" | "end")) => v["to"] = json!(w), Some(n) => v["to"] = json!(n.parse::<u64>().map_err(|_| fail("bad_args", "--to: start, end, or a position (1 is the first)"))?), None => {} }
+                "table_move"
+            }
+        }
         ("table", Some(_)) => {
             with_doc(&mut v, false)?; put(&mut v, "table", a.get("table"));
             if a.pos.len() >= 2 { v["rows"] = json!(a.pos[1..]); } else if !a.all("where").is_empty() { rows_where(&mut v, a); } else { return Err(fail("usage", "table delete needs row ids (r12 …) or --where conditions")); }
             "table_delete"
         }
         ("board", None) => { with_doc(&mut v, false)?; if a.has("full") { v["full"] = json!(true); } "board" }
+        ("board", Some("set")) => {
+            with_doc(&mut v, false)?;
+            if a.pos.len() < 2 { return Err(fail("usage", "quiet board set DOC ID… [--x N] [--y N] [--stroke #hex] [--fill #hex|none] [--opacity 0-100] [--link URL|none]")); }
+            v["ids"] = json!(a.pos[1..]);
+            for k in ["x", "y", "opacity"] { if let Some(n) = a.get(k) { v[k] = json!(n.parse::<f64>().map_err(|_| fail("bad_args", format!("--{k}: a number")))?); } }
+            for k in ["stroke", "fill", "link"] { put(&mut v, k, a.get(k)); }
+            "board_set"
+        }
+        ("board", Some(s @ ("duplicate" | "front" | "back" | "forward" | "backward" | "group" | "ungroup" | "align" | "distribute" | "flip" | "lock" | "unlock"))) => {
+            // `align DOC left ID…`, `distribute DOC x ID…`, `flip DOC x ID…`: the way first.
+            let s = s.to_string();
+            with_doc(&mut v, false)?;
+            let (action, from) = match s.as_str() {
+                "align" | "distribute" | "flip" => (format!("{s}-{}", a.nth(1, "a direction")?), 2),
+                _ => (s.clone(), 1),
+            };
+            if a.pos.len() <= from { return Err(fail("usage", format!("quiet board {s} DOC{} ID…", if from == 2 { " WAY" } else { "" }))); }
+            v["action"] = json!(action);
+            v["ids"] = json!(a.pos[from..]);
+            "board_act"
+        }
         ("board", Some("add")) => {
             with_doc(&mut v, false)?;
             v["elements"] = input.json(a, "elements")?.ok_or_else(|| fail("usage", "board add needs --elements JSON|- (a list of element skeletons)"))?;
@@ -311,6 +420,7 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
             v["title"] = json!(a.nth(0, "a title")?); put(&mut v, "folder", a.get("in")); put(&mut v, "md", input.value(a, "md")?); put(&mut v, "kind", a.get("kind"));
             put(&mut v, "csv", input.value(a, "csv")?); put(&mut v, "fields", a.get("fields").map(|f| f.split(',').map(str::trim).collect::<Vec<_>>()));
             if a.has("markdown") { v["markdown"] = json!(true); }
+            put(&mut v, "child_of", a.get("child-of"));
             "create"
         }
         ("mkdir", _) => { v["name"] = json!(a.nth(0, "a folder name")?); put(&mut v, "folder", a.get("in")); "mkdir" }
@@ -324,17 +434,57 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
         ("replace", _) => { with_doc(&mut v, true)?; v["md"] = json!(input.value(a, "md")?.ok_or_else(|| fail("usage", "replace needs --md TEXT (or --md - to read stdin)"))?); "replace" }
         ("delete", _) => { with_doc(&mut v, true)?; "remove" }
         ("move", _) => { with_doc(&mut v, true)?; place(&mut v); "move" }
-        ("set", _) => { with_doc(&mut v, true)?; put(&mut v, "text", input.value(a, "text")?); put(&mut v, "kind", a.get("kind")); put(&mut v, "done", done(a)); put(&mut v, "seq_auto", seq_auto(a)?); "set" }
+        ("set", _) => { with_doc(&mut v, true)?; put(&mut v, "text", input.value(a, "text")?); put(&mut v, "kind", a.get("kind")); put(&mut v, "done", done(a)); put(&mut v, "seq_auto", seq_auto(a)?);
+            for k in ["align", "bg", "color", "highlight"] { put(&mut v, k, a.get(k)); }
+            "set" }
         ("rename", _) => { with_doc(&mut v, false)?; v["title"] = json!(a.nth(1, "the new title")?); "rename" }
-        ("mv", _) => { with_doc(&mut v, false)?; v["folder"] = json!(a.nth(1, "a folder (/ for the top)")?); "mv" }
-        ("rm", _) => { with_doc(&mut v, false)?; "trash" }
-        ("pin" | "unpin", _) => { with_doc(&mut v, false)?; if cmd == "pin" { "pin" } else { "unpin" } }
+        ("mv", _) => {
+            // `mv ITEM… FOLDER`; with a place (--before/--after ITEM, --start, --end) the items
+            // stay where they are or go to --in FOLDER, and one is placed at a time.
+            let placed = a.get("before").is_some() || a.get("after").is_some() || a.has("start") || a.has("end");
+            let (items, folder) = if placed { (&a.pos[..], a.get("in").map(str::to_string)) } else {
+                if a.pos.len() < 2 { return Err(fail("usage", "mv needs what to move and a folder: quiet mv ITEM… FOLDER").hint("or a place among its siblings: --before/--after ITEM, --start, --end")); }
+                (&a.pos[..a.pos.len() - 1], a.pos.last().cloned())
+            };
+            if items.is_empty() { return Err(fail("usage", "mv needs a document or folder")); }
+            if placed && items.len() > 1 { return Err(fail("usage", "--before/--after/--start/--end place one item at a time").hint("move several into a folder with `quiet mv A B FOLDER`, then place each")); }
+            let calls = items.iter().map(|p| {
+                let mut v = json!({ "doc": p, "split": true });
+                put(&mut v, "folder", folder.clone()); put(&mut v, "before", a.get("before")); put(&mut v, "after", a.get("after")); put(&mut v, "rev", a.get("expect-rev"));
+                put(&mut v, "to", ["start", "end"].into_iter().find(|f| a.has(f)));
+                ("mv".to_string(), v)
+            }).collect();
+            return Ok((calls, true));
+        }
+        // Several at once: one operation each, one commit.
+        ("rm" | "pin" | "unpin", _) => {
+            if a.pos.is_empty() { return Err(fail("usage", format!("{cmd} needs a document or folder"))); }
+            let op = if cmd == "rm" { "trash" } else { cmd };
+            let calls = a.pos.iter().map(|p| { let mut v = json!({ "doc": p, "split": true }); put(&mut v, "rev", a.get("expect-rev")); (op.to_string(), v) }).collect();
+            return Ok((calls, true));
+        }
         ("duplicate" | "cp", _) => { with_doc(&mut v, false)?; put(&mut v, "title", a.pos.get(1).cloned()); "duplicate" }
         ("call", _) => {
             let op = a.nth(0, "an operation")?.to_string();
             let args: Value = match a.pos.get(1).map(String::as_str) { Some("-") => serde_json::from_str(&input.text()?), Some(s) => serde_json::from_str(s), None => Ok(json!({})) }.map_err(|e| fail("bad_args", format!("JSON: {e}")))?;
             let write = WRITES.contains(&op.as_str());
             return Ok((vec![(op, args)], write));
+        }
+        // Several operations, one commit: all are written, or (one failing) none.
+        ("batch", _) => {
+            let text = match a.pos.first().map(String::as_str) { Some("-") | None => input.text()?, Some(s) => s.to_string() };
+            let list: Value = serde_json::from_str(&text).map_err(|e| fail("bad_args", format!("JSON: {e}")))?;
+            let Some(list) = list.as_array().filter(|l| !l.is_empty()) else { return Err(fail("bad_args", "batch takes a JSON list of {\"op\": NAME, \"args\": {…}}")) };
+            let mut calls = vec![];
+            for (n, c) in list.iter().enumerate() {
+                let op = c.get("op").and_then(Value::as_str).ok_or_else(|| fail("bad_args", format!("item {n}: no \"op\"")))?;
+                if matches!(op, "batch" | "run" | "call") { return Err(fail("bad_args", format!("item {n}: {op} does not go inside a batch"))); }
+                let args = c.get("args").cloned().unwrap_or_else(|| json!({}));
+                if !args.is_object() { return Err(fail("bad_args", format!("item {n}: \"args\" is an object"))); }
+                calls.push((op.to_string(), args));
+            }
+            let write = calls.iter().any(|(op, _)| WRITES.contains(&op.as_str()));
+            return Ok((calls, write));
         }
         _ => return Err(fail("usage", format!("unknown command {cmd:?}")).hint("`quiet help` lists the commands")),
     };
@@ -343,7 +493,7 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
 
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    let json_out = raw.iter().any(|s| s == "--json");
+    let json_out = wants_json(&raw);
     if raw.first().map(String::as_str) == Some("__send-usage") { std::process::exit(usage::send()); }
     if raw.first().map(String::as_str) == Some("mcp") { usage::count("mcp", true); std::process::exit(mcp::serve(raw[1..].to_vec())); }
     let name = usage::name(&raw);

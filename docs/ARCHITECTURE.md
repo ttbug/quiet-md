@@ -78,6 +78,8 @@ After each random edit, `crates/core/src/editor/fuzz_tests.rs` checks these inva
 - Saving and reloading preserves the document.
 - Undoing and then redoing every step returns to the same state.
 
+`random_edits_vim_keys` does the same for Vim mode alone: random key sequences (counts, operators, text objects, Visual mode, `.`, `u`, and typing with Enter and Backspace in Insert) on the same seed document. It also checks that the Normal-mode caret never sits past a line's last character.
+
 ### Direct property changes
 
 Core owns all structural edits, including adding, removing and moving blocks and merging or splitting text. A few view modules set individual block properties directly with `core.block_mut(id)`, bracketed by `checkpoint` and `changed`:
@@ -94,6 +96,8 @@ These preserve tree structure. Implement new structural operations in Core and a
 ## Undo
 
 Each `Snapshot` holds a complete `Document`. A `VecDeque` retains up to 500 steps with an approximate 256 MB budget and a minimum of 20 steps even for long documents. During undo and redo, `keep_outside_history` preserves the current document icon and fold state. Every change, including folding, increments `generation` so rendering caches, the table of contents and word counts can detect stale results.
+
+An edit group (`begin_group` … `end_group`) makes everything in between one step, however many checkpoints it takes and however slowly it is typed. Vim mode uses it so that one command, or one Insert together with the command that began it, undoes as a unit. Undo and redo inside a group leave it open but make its next edit record a fresh snapshot, and a cloned `Core` starts outside any group.
 
 This approach copies the entire document at each history step. A historical benchmark measured 5.06 ms median synchronous frame processing while typing in a million-character document. See the [method and build](PERFORMANCE.md) for measurement details, including the exclusion of display presentation latency.
 

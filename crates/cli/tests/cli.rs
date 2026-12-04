@@ -384,7 +384,7 @@ fn path_prints_the_file_and_takes_it_back() {
 #[test]
 fn every_command_has_help() {
     let lib = library(&[]);
-    for c in ["ls", "find", "outline", "read", "blocks", "links", "path", "check", "new", "mkdir", "insert", "replace", "delete", "move", "set", "rename", "mv", "rm", "table", "board", "history", "restore", "trash", "untrash", "import", "run", "call", "mcp", "guide", "telemetry", "folders", "open", "duplicate", "pin"] {
+    for c in ["ls", "find", "outline", "read", "blocks", "links", "path", "check", "new", "mkdir", "insert", "replace", "delete", "move", "set", "rename", "mv", "rm", "table", "board", "history", "restore", "trash", "untrash", "import", "run", "call", "mcp", "guide", "telemetry", "folders", "open", "duplicate", "pin", "replace-text", "tidy-spacing", "settings", "assets", "info", "props", "convert", "export", "batch"] {
         let out = ok(&lib, &["help", c]);
         assert!(out.starts_with(&format!("quiet {c}")), "{c}: {out}");
     }
@@ -735,12 +735,12 @@ fn new_documents_land_in_one_folder() {
     assert!(!work.join("Kitchen").exists());
     let made = folders_json(&file, &["new", "Notes", "--dry-run"]);
     assert_eq!(made["path"], "Work/Notes.xml");
-    // No moving between top-level folders yet; nor out beside the top-level folders.
-    let o = folders_run(&file, &["mv", "Work/Plan", "Personal/Kitchen"]);
-    assert!(String::from_utf8_lossy(&o.stderr).contains("error[cross_folder]"), "{}", String::from_utf8_lossy(&o.stderr));
+    // Not out beside the top-level folders; into another one, the file goes over (as a drag there).
     let o = folders_run(&file, &["mv", "Work/Plan", "/"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("error[bad_args]"));
     assert!(work.join("Plan.xml").is_file());
+    let out = folders_ok(&file, &["mv", "Work/Plan", "Personal/Kitchen"]);
+    assert!(out.contains("moved across Personal/Kitchen/Plan.xml") && personal.join("Kitchen/Plan.xml").is_file() && !work.join("Plan.xml").exists(), "{out}");
     // Each top-level folder's own 回收站: trashed in Personal, back in Personal.
     folders_ok(&file, &["rm", "Personal/Shopping"]);
     let trash = folders_json(&file, &["trash"]);

@@ -91,7 +91,15 @@ pub struct TopFolders {
     fixed: bool,
     /// Each library's paths by id and its `Store::writes` when last looked at (`follow_moves`).
     seen: HashMap<String, (u64, HashMap<String, String>)>,
+    /// What keeps the Markdown files opened on their own while no top-level folder is open (#520,
+    /// workspaces.md 2.8): a library of the app's own in its data folder (`loose_dir`), never one
+    /// in a folder of the user's, listed in no sidebar and never where new pages go. It is not
+    /// among `folders`: only `owner`, `store_of`, `store`, `list` and `local_owner` see it.
+    loose: Option<TopFolder>,
 }
+
+/// The key of the app's own library for files opened on their own (`TopFolders::loose`).
+pub const LOOSE_KEY: &str = "loose-files";
 
 /// A canonical path in its ordinary form: Windows' are `\\?\C:\…`.
 pub fn plain(path: PathBuf) -> PathBuf {
@@ -177,11 +185,12 @@ impl TopFolders {
         tops
     }
 
-    /// The top-level folders as last left, opened.
+    /// The top-level folders as last left, opened, with the files opened on their own before (`loose`).
     pub fn load() -> Self {
         let (entries, fixed) = Self::entries();
         let first = !fixed && !Self::list_file().fs_exists();
-        let tops = Self::open(entries, fixed);
+        let mut tops = Self::open(entries, fixed);
+        if !fixed && Store::is_library(&Self::loose_dir()) { let _ = tops.loose_store(); }
         // The first run here, or the first after the rename: the list is written under its name now.
         // The old file stays as it was: a way back, and what older builds read.
         if first && (!tops.folders.is_empty() || Self::old_list_file().is_some_and(|p| p.fs_exists())) { let _ = tops.save(); }
@@ -425,10 +434,10 @@ impl TopFolders {
         self.folders.iter().find(|r| r.key == chosen && r.store.is_some()).or_else(|| self.first())
     }
 
-    /// The key of the top-level folder `id` is in.
+    /// The key of the top-level folder `id` is in (`LOOSE_KEY`: a file opened on its own with none open).
     pub fn owner(&mut self, id: &str) -> Option<String> {
         if let Some(k) = self.owner.get(id) { return Some(k.to_string()); }
-        let k = self.folders.iter().find(|r| r.store.as_ref().is_some_and(|s| s.has(id)))?.key.clone();
+        let k = self.folders.iter().chain(&self.loose).find(|r| r.store.as_ref().is_some_and(|s| s.has(id)))?.key.clone();
         self.owner.insert(id.to_string(), k.as_str().into());
         Some(k)
     }
@@ -436,10 +445,32 @@ impl TopFolders {
     /// The library `id` is in.
     pub fn store_of(&mut self, id: &str) -> Option<&mut Store> {
         let key = self.owner(id)?;
-        self.folders.iter_mut().find(|r| r.key == key)?.store.as_mut()
+        self.store(&key)
     }
 
-    pub fn store(&mut self, key: &str) -> Option<&mut Store> { self.folders.iter_mut().find(|r| r.key == key)?.store.as_mut() }
+    pub fn store(&mut self, key: &str) -> Option<&mut Store> { self.folders.iter_mut().chain(&mut self.loose).find(|r| r.key == key)?.store.as_mut() }
+
+    /// Where the app keeps the files opened on their own while no top-level folder is open (`loose`):
+    /// a library of its own beside `folders.json`, in the app's data folder.
+    pub fn loose_dir() -> PathBuf { dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join(LOOSE_KEY) }
+
+    /// The app's own library for files opened on their own (`loose`), opened (made) the first
+    /// time; a test run's or a tool's (`fixed`) is a temporary one of its own.
+    pub fn loose_store(&mut self) -> Result<&mut Store> {
+        if self.loose.is_none() {
+            let dir = if self.fixed || cfg!(test) { crate::vfs::temp_dir().join(format!("quiet-md-loose-{}", uuid::Uuid::new_v4())) } else { Self::loose_dir() };
+            crate::vfs::create_dir_all(&dir)?;
+            let store = Store::open_at_as(dir.clone(), LOOSE_KEY)?;
+            self.loose = Some(TopFolder { key: LOOSE_KEY.into(), path: dir, store: Some(store), error: None });
+        }
+        self.loose.as_mut().and_then(|r| r.store.as_mut()).ok_or_else(|| anyhow::anyhow!("还没有打开任何文件夹"))
+    }
+
+    /// The library already keeping file `path` opened on its own, if one does: it opens there again.
+    pub fn local_owner(&self, path: &Path) -> Option<String> {
+        let path = canonical(path);
+        self.folders.iter().chain(&self.loose).find(|r| r.store.as_ref().is_some_and(|s| s.ids().any(|id| s.local_path(id).is_some_and(|p| canonical(&p) == path)))).map(|r| r.key.clone())
+    }
 
     /// Top-level folders `a` and `b` (two different ones) at once, for a move from one to the other.
     pub fn pair(&mut self, a: &str, b: &str) -> Option<(&mut Store, &mut Store)> {
@@ -492,7 +523,7 @@ impl TopFolders {
         self.follow_moves();
         let mut out = vec![];
         self.owner.clear();
-        for r in &mut self.folders {
+        for r in self.folders.iter_mut().chain(&mut self.loose) {
             let Some(s) = r.store.as_mut() else { continue };
             let mut rows = s.list_with(None, parse);
             let owner: std::sync::Arc<str> = r.key.as_str().into();
@@ -509,7 +540,7 @@ impl TopFolders {
 
     /// Problems the top-level folders met while opening or listing, each once.
     pub fn take_warnings(&mut self) -> Vec<String> {
-        self.folders.iter_mut().filter_map(|r| r.store.as_mut()).flat_map(|s| std::mem::take(&mut s.warnings)).collect()
+        self.folders.iter_mut().chain(&mut self.loose).filter_map(|r| r.store.as_mut()).flat_map(|s| std::mem::take(&mut s.warnings)).collect()
     }
 }
 

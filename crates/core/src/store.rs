@@ -86,6 +86,10 @@ pub struct Meta {
     /// (`markdown::table_widths`); a table whose columns changed since gets its own back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_widths: Vec<Vec<f32>>,
+    /// A Markdown file's folded headings, list items and code blocks, which its text cannot
+    /// hold (#531): each by what it says (`markdown::folds`); one edited since opens again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folds: Vec<String>,
     /// A Markdown file, edited as Markdown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub markdown: bool,
@@ -164,7 +168,7 @@ impl Default for Meta {
             folder: None, top_order: None, created: 0, modified: 0, pinned: false, pin_order: None, pinned_at: 0, opened: 0,
             width: PageWidth::default(), catalogue_closed: true,
             parent: None, order: 0, starred: 0, reading: false,
-            info: InfoRow::default(), refs_hidden: false, kept: false, table_widths: vec![],
+            info: InfoRow::default(), refs_hidden: false, kept: false, table_widths: vec![], folds: vec![],
             markdown: false, path: None, name: None, rel: String::new(), kind: DocKind::Doc,
         }
     }
@@ -672,6 +676,8 @@ struct Attached {
     kept: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     table_widths: Vec<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folds: Vec<String>,
 }
 
 type DiskIndex = BTreeMap<String, Attached>;
@@ -679,13 +685,13 @@ type DiskIndex = BTreeMap<String, Attached>;
 impl Attached {
     fn of(id: &str, m: &Meta) -> Self {
         Attached { id: id.to_string(), created: m.created, modified: m.modified, pinned: m.pinned, starred: 0, pin_order: m.pin_order.clone(), pinned_at: m.pinned_at, order: m.order, top_order: m.top_order,
-            width: m.width, catalogue_closed: m.catalogue_closed, reading: m.reading, info: m.info, refs_hidden: m.refs_hidden, kept: m.kept, table_widths: m.table_widths.clone() }
+            width: m.width, catalogue_closed: m.catalogue_closed, reading: m.reading, info: m.info, refs_hidden: m.refs_hidden, kept: m.kept, table_widths: m.table_widths.clone(), folds: m.folds.clone() }
     }
     /// `starred` is read (`take_star`), and `of` writes it no more: saving drops it from the disk.
     fn meta(&self) -> Meta {
         Meta { created: self.created, modified: self.modified, pinned: self.pinned || self.starred > 0, pin_order: self.pin_order.clone(),
             pinned_at: if self.pinned_at > 0 || self.pinned { self.pinned_at } else { self.starred }, order: self.order, top_order: self.top_order,
-            width: self.width, catalogue_closed: self.catalogue_closed, reading: self.reading, info: self.info, refs_hidden: self.refs_hidden, kept: self.kept, table_widths: self.table_widths.clone(), ..Default::default() }
+            width: self.width, catalogue_closed: self.catalogue_closed, reading: self.reading, info: self.info, refs_hidden: self.refs_hidden, kept: self.kept, table_widths: self.table_widths.clone(), folds: self.folds.clone(), ..Default::default() }
     }
 }
 
@@ -1214,7 +1220,8 @@ impl Store {
     }
 
     /// 设置 › 文档库 › 未使用资源 (#237): the files at the top of the asset
-    /// folder that nothing mentions. Everything that can hold a reference is
+    /// folder, and the attachments in its `files/<id>/` (named `files/<id>/<name>`,
+    /// matched by `<id>`, #466), that nothing mentions. Everything that can hold a reference is
     /// read: the documents (either layout, 画板 included) and their `.bak`
     /// copies; the 回收站 and the version history — restoring a page or an old
     /// version must not bring back a missing picture; every 数据表 — a library
@@ -1293,8 +1300,21 @@ impl Store {
         let mut sizes: Vec<(String, u64)> = vec![];
         for e in listed.flatten() {
             let Ok(meta) = e.metadata() else { continue };
-            if !meta.is_file() { continue }
             let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+            // An attachment is `files/<id>/<name>` (src/editor/file.rs, the 数据表's
+            // and 思源's): its random `<id>` is what a reference is sure to hold,
+            // whatever the separator or the escaping of the name around it.
+            if name == "files" && meta.is_dir() {
+                for d in crate::vfs::read_dir(e.path())?.flatten() {
+                    let Some(id) = d.file_name().to_str().map(str::to_string) else { continue };
+                    if id.starts_with('.') || !d.file_type().is_ok_and(|t| t.fs_is_dir()) { continue }
+                    for f in crate::vfs::read_dir(d.path())?.flatten() {
+                        let (Ok(m), Some(n)) = (f.metadata(), f.file_name().to_str().map(str::to_string)) else { continue };
+                        if m.is_file() && !n.starts_with('.') { sizes.push((format!("files/{id}/{n}"), m.len())) }
+                    }
+                }
+            }
+            if !meta.is_file() { continue }
             if name.starts_with('.') {
                 if name.ends_with(".sqlite.icloud") { anyhow::bail!("{name} is not downloaded from iCloud") }
                 continue
@@ -1307,14 +1327,19 @@ impl Store {
         }
         // Read, one still only in iCloud would be downloaded (#406).
         if let Some(p) = pages.iter().find(|p| crate::vfs::is_dataless(p)) { anyhow::bail!("{} is not downloaded from iCloud", p.display()) }
+        // What a reference must hold: the name, or an attachment's `<id>`.
+        let key = |name: &str| -> String { name.strip_prefix("files/").and_then(|r| r.split('/').next()).unwrap_or(name).to_string() };
         let mut used = std::collections::HashSet::new();
         // An open editor's sources are paths (`.assets/a b.png`), already in the
-        // form the block holds them; a name is what the asset folder lists.
+        // form the block holds them; a name is what the asset folder lists, and
+        // an attachment's folder its `<id>`.
         for src in &live {
             for written in [src.clone(), decoded(src)] {
-                if let Some(name) = Path::new(&written).file_name().and_then(|n| n.to_str()) { used.insert(name.to_string()); }
+                let p = Path::new(&written);
+                for n in [p.file_name(), p.parent().and_then(Path::file_name)].into_iter().flatten().filter_map(|n| n.to_str()) { used.insert(n.to_string()); }
             }
         }
+        let needles: Vec<String> = { let mut v: Vec<String> = sizes.iter().map(|(n, _)| key(n)).collect(); v.sort(); v.dedup(); v };
         // Read each page once, marking the names it mentions, so a big history
         // costs one pass and the text is not all held at once. The text as it
         // is on disk is tried first; only when a name is not there is the
@@ -1323,7 +1348,7 @@ impl Store {
         pages.sort();
         pages.dedup();
         for page in &pages {
-            if sizes.iter().all(|(name, _)| used.contains(name)) { break }
+            if needles.iter().all(|name| used.contains(name)) { break }
             if !page.fs_is_file() {
                 if layout::placeholder(page).is_some_and(|p| p.fs_exists()) { anyhow::bail!("{} is not downloaded from iCloud", page.display()) }
                 continue
@@ -1332,13 +1357,13 @@ impl Store {
             let bytes = crate::vfs::read(page).with_context(|| format!("reading {}", page.display()))?;
             let text = if bytes.starts_with(b"SQLite format 3\0") { table_text(page)? } else { String::from_utf8_lossy(&bytes).into_owned() };
             let mut loose: Option<String> = None;
-            for (name, _) in &sizes {
+            for name in &needles {
                 if used.contains(name) || text.contains(name.as_str()) { used.insert(name.clone()); continue }
                 let loose = loose.get_or_insert_with(|| decoded(&text));
                 if loose.contains(name.as_str()) { used.insert(name.clone()); }
             }
         }
-        sizes.retain(|(name, _)| !used.contains(name));
+        sizes.retain(|(name, _)| !used.contains(&key(name)));
         sizes.sort();
         Ok(sizes)
     }
@@ -1349,8 +1374,9 @@ impl Store {
     /// be dragged back by hand. A day's folder is cleared once it is older
     /// than the 回收站's own `TRASH_DAYS` — by its name, since a moved file
     /// keeps the time it was last written, which may be long before. A name
-    /// with a path separator, a dot prefix or a vanished file is skipped, not
-    /// a failure.
+    /// with a path separator (but an attachment's `files/<id>/<name>`, which
+    /// keeps its folders there, its emptied `<id>` folder removed), a dot
+    /// prefix or a vanished file is skipped, not a failure.
     pub fn remove_unused_assets(root: &Path, names: &[String]) -> usize {
         use crate::time::{civil, days_from_civil};
         let from = Self::assets_in(root);
@@ -1369,19 +1395,29 @@ impl Store {
         let gone = gone.join(format!("{y:04}-{m:02}-{d:02}"));
         let mut moved = 0;
         for name in names {
-            if name.contains('/') || name.contains('\\') || name.starts_with('.') { continue }
+            if name.contains('\\') || name.starts_with('.') { continue }
+            let parts: Vec<&str> = name.split('/').collect();
+            let (sub, name) = match parts.as_slice() {
+                [n] => (vec![], *n),
+                ["files", id, n] if !id.is_empty() && !id.starts_with('.') && !n.starts_with('.') => (vec!["files", *id], *n),
+                _ => continue,
+            };
+            let (from, gone) = sub.iter().fold((from.clone(), gone.clone()), |(f, g), s| (f.join(s), g.join(s)));
             let src = from.join(name);
             if !src.fs_is_file() { continue }
             if crate::vfs::create_dir_all(&gone).is_err() { break }
             // A second sweep the same day may offer a name this folder already holds.
-            let (stem, ext) = name.rsplit_once('.').map_or((name.as_str(), ""), |(s, e)| (s, e));
+            let (stem, ext) = name.rsplit_once('.').map_or((name, ""), |(s, e)| (s, e));
             let mut dst = gone.join(name);
             let mut n = 1;
             while crate::vfs::exists(&dst).unwrap_or(false) {
                 n += 1;
                 dst = gone.join(if ext.is_empty() { format!("{stem} {n}") } else { format!("{stem} {n}.{ext}") });
             }
-            if crate::vfs::rename(&src, &dst).is_ok() { moved += 1 }
+            if crate::vfs::rename(&src, &dst).is_ok() {
+                moved += 1;
+                if !sub.is_empty() { let _ = crate::vfs::remove_dir(&from); }
+            }
         }
         moved
     }
@@ -2175,6 +2211,8 @@ impl Store {
     fn markdown_after_parse(&self, id: &str, text: &str, mut doc: Document) -> Document {
         // Column widths set here, which the file cannot hold.
         if let Some(w) = self.index.get(id).map(|m| &m.table_widths).filter(|w| !w.is_empty()) { crate::markdown::apply_table_widths(&mut doc.blocks, w); }
+        // Folds too (#531).
+        if let Some(f) = self.index.get(id).map(|m| &m.folds).filter(|f| !f.is_empty()) { crate::markdown::apply_folds(&mut doc.blocks, f); }
         // A library file's `![](pics/a.png)` is beside it, as anywhere else.
         if self.base(id).is_none() && let Some(dir) = self.path(id).parent() { crate::markdown::resolve_present(&mut doc.blocks, dir); }
         // Obsidian's `![[picture.png]]` shows as the picture; the file keeps saying `![[…]]`.
@@ -3451,11 +3489,11 @@ impl Store {
             else if let Err(e) = self.follow_title(id, &title, renamed) { self.warnings.push(format!("未能按标题重命名文件：{e}")); }
         }
         let t = now();
-        let widths = self.is_markdown(id).then(|| crate::markdown::table_widths(&doc.blocks));
+        let widths = self.is_markdown(id).then(|| (crate::markdown::table_widths(&doc.blocks), crate::markdown::folds(&doc.blocks)));
         let m = self.index.get_mut(id).ok_or_else(|| anyhow::anyhow!("文档不存在"))?;
         m.modified = t;
-        // A column resized in a Markdown file leaves its text as it was: the widths go here.
-        if let Some(w) = widths { m.table_widths = w; }
+        // A column resized or a heading folded in a Markdown file leaves its text as it was: they go here.
+        if let Some((w, f)) = widths { m.table_widths = w; m.folds = f; }
         let m = m.clone();
         self.save_index()?;
         // What `list` read of it is stale (a link added, for `relocate`); it reads it again anyway.
@@ -4842,6 +4880,49 @@ mod tests {
         let d = s.load_for_edit(&id, false).unwrap();
         assert_eq!(widths(&d)[1].len(), 4);
         assert_ne!(widths(&d)[1][0], 300.);
+    }
+
+    /// #531: a heading, a list item and a code block folded in a library Markdown file are folded
+    /// after reopening, the file keeping its bytes; of two headings that say the same, the one
+    /// folded; a heading whose text another editor changed opens again, the others stay folded.
+    #[test]
+    fn markdown_folds_survive_reopening() {
+        use crate::model::BlockKind;
+        let lib = Lib::new("md-folds");
+        let text = "# 笔记\n\n## 第一节\n\n正文\n\n## 重复\n\n甲\n\n## 重复\n\n乙\n\n- 项\n  - 子项\n\n```rust\nfn main() {}\n```\n\n## 末节\n\n尾\n";
+        let s = lib.open();
+        crate::vfs::write(lib.0.join("Folds.md"), text).unwrap();
+        drop(s);
+        let mut s = lib.open();
+        let id = s.list().into_iter().find(|e| e.title == "Folds").unwrap().id;
+        let folded = |d: &Document| d.blocks.iter().filter(|b| b.folded).map(|b| (b.text.text.clone(), matches!(b.kind, BlockKind::Code { .. }))).collect::<Vec<_>>();
+        let mut d = s.load_for_edit(&id, false).unwrap();
+        assert!(folded(&d).is_empty());
+        s.save(&id, &d).unwrap();
+        assert!(s.list().into_iter().find(|e| e.id == id).unwrap().meta.folds.is_empty(), "nothing folded: nothing kept");
+        let heads: Vec<usize> = d.blocks.iter().enumerate().filter(|(_, b)| matches!(b.kind, BlockKind::Heading { .. })).map(|(i, _)| i).collect();
+        let (first, second_dup, last) = (heads[1], heads[3], heads[4]);
+        for i in [first, second_dup, last] { d.blocks[i].folded = true; }
+        let item = d.blocks.iter().position(|b| matches!(b.kind, BlockKind::Bullet)).unwrap();
+        let code = d.blocks.iter().position(|b| matches!(b.kind, BlockKind::Code { .. })).unwrap();
+        d.blocks[item].folded = true;
+        d.blocks[code].folded = true;
+        s.save(&id, &d).unwrap();
+        assert_eq!(crate::vfs::read_to_string(lib.0.join("Folds.md")).unwrap(), text, "the file is as it was");
+        drop(s);
+        let s = lib.open();
+        let d = s.load_for_edit(&id, false).unwrap();
+        let want = |d: &Document| vec![d.blocks[first].text.text.clone(), d.blocks[second_dup].text.text.clone(), d.blocks[item].text.text.clone(), d.blocks[code].text.text.clone(), d.blocks[last].text.text.clone()];
+        assert_eq!(folded(&d).into_iter().map(|f| f.0).collect::<Vec<_>>(), want(&d));
+        assert!(d.blocks[second_dup].folded && !d.blocks[heads[2]].folded, "the second of the two, not the first");
+        // Another editor renames the first section and adds a paragraph: the rest stay folded.
+        drop(s);
+        crate::vfs::write(lib.0.join("Folds.md"), text.replace("## 第一节", "## 开头").replace("正文\n", "前言\n\n正文\n")).unwrap();
+        let s = lib.open();
+        let d = s.load_for_edit(&id, false).unwrap();
+        let names: Vec<String> = folded(&d).into_iter().map(|f| f.0).collect();
+        assert!(!names.contains(&"开头".to_string()));
+        assert_eq!(names.len(), 4, "{names:?}");
     }
 
     /// The same in a DocxXML page (job md-compat 4: not a second bug): its `<colgroup>` holds them.
@@ -9188,6 +9269,28 @@ mod tests {
         asset(&lib, "spare.png");
         assert_eq!(Store::remove_unused_assets(&lib.0, &["spare.png".to_string()]), 1);
         assert!(day.join("spare 2.png").fs_is_file());
+    }
+
+    /// An attachment is `.assets/files/<id>/<name>`: one no page holds any
+    /// more is offered as `files/<id>/<name>` (#466), one held however its
+    /// source is written (a Windows path, Markdown's escaping) is kept, and
+    /// taking one away keeps its folders so it can be dragged back.
+    #[test]
+    fn unused_assets_reach_the_attachments() {
+        let lib = Lib::new("sweep-files");
+        for (id, name) in [("718c66fd", "工作交接清单.pdf"), ("a1", "kept by xml.pdf"), ("b2", "kept by md.pdf"), ("c3", "kept by history.pdf"), ("d4", "open.pdf")] {
+            crate::vfs::create_dir_all(Store::assets_in(&lib.0).join("files").join(id)).unwrap();
+            asset(&lib, &format!("files/{id}/{name}"));
+        }
+        page_at(&lib, "note.xml", "<title>N</title>\n<file src=\"D:\\App File\\quiet\\.assets\\files\\a1\\kept by xml.pdf\" name=\"kept by xml.pdf\"/>");
+        page_at(&lib, "sub/n.md", "[kept](../.assets/files/b2/kept%20by%20md.pdf)");
+        page_at(&lib, ".quiet/history/x/1.xml", "<file src=\".assets/files/c3/kept by history.pdf\"/>");
+        let live = vec!["/x/.assets/files/d4/open.pdf".to_string()];
+        assert_eq!(spare_assets(&lib, live), ["files/718c66fd/工作交接清单.pdf"]);
+        assert_eq!(Store::remove_unused_assets(&lib.0, &["files/718c66fd/工作交接清单.pdf".into(), "files/../x.pdf".into(), "files/a1/../../x".into()]), 1);
+        let files = Store::assets_in(&lib.0).join("files");
+        assert!(!files.join("718c66fd").fs_exists() && files.join("a1/kept by xml.pdf").fs_is_file());
+        assert!(removed(&lib.0.join(".quiet/removed-assets")).join("files/718c66fd/工作交接清单.pdf").fs_is_file());
     }
 
     /// A 数据表 keeps its attachments inside SQLite, as a library file, one

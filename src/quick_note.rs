@@ -162,27 +162,27 @@ mod hotkey {
         fn RegisterEventHotKey(key: u32, modifiers: u32, id: HotkeyId, target: Ref, options: u32, out: *mut Ref) -> i32;
         fn UnregisterEventHotKey(key: Ref) -> i32;
     }
-    thread_local! { static KEY: RefCell<(Ref, String)> = const { RefCell::new((ptr::null_mut(), String::new())) }; static LAST_KEY: RefCell<(Ref, String)> = const { RefCell::new((ptr::null_mut(), String::new())) }; static HELD: RefCell<[bool; 2]> = const { RefCell::new([false; 2]) }; static APP: RefCell<Option<AsyncApp>> = const { RefCell::new(None) }; }
+    thread_local! { static KEY: RefCell<(Ref, String)> = const { RefCell::new((ptr::null_mut(), String::new())) }; static LAST_KEY: RefCell<(Ref, String)> = const { RefCell::new((ptr::null_mut(), String::new())) }; static TOGGLE_KEY: RefCell<(Ref, String)> = const { RefCell::new((ptr::null_mut(), String::new())) }; static HELD: RefCell<[bool; 3]> = const { RefCell::new([false; 3]) }; static APP: RefCell<Option<AsyncApp>> = const { RefCell::new(None) }; }
     unsafe extern "C" fn pressed(_: Ref, event: Ref, _: Ref) -> i32 {
         let mut id = HotkeyId { signature: 0, id: 0 };
-        if unsafe { GetEventParameter(event, u32::from_be_bytes(*b"----"), u32::from_be_bytes(*b"hkid"), ptr::null_mut(), std::mem::size_of::<HotkeyId>(), ptr::null_mut(), &mut id as *mut _ as Ref) } != 0 || id.signature != u32::from_be_bytes(*b"FlNt") || !(1..=2).contains(&id.id) { return -9874; }
+        if unsafe { GetEventParameter(event, u32::from_be_bytes(*b"----"), u32::from_be_bytes(*b"hkid"), ptr::null_mut(), std::mem::size_of::<HotkeyId>(), ptr::null_mut(), &mut id as *mut _ as Ref) } != 0 || id.signature != u32::from_be_bytes(*b"FlNt") || !(1..=3).contains(&id.id) { return -9874; }
         let release = unsafe { GetEventKind(event) } == 6;
         let repeated = HELD.with(|held| { let mut held = held.borrow_mut(); let old = held[(id.id - 1) as usize]; held[(id.id - 1) as usize] = !release; old });
         if release || repeated { return 0; }
         APP.with(|app| {
             if let Some(cx) = app.borrow().clone() {
-                cx.foreground_executor().clone().spawn(async move { cx.update(|cx| if id.id == 2 { super::open_last(cx) } else { super::open(cx) }); }).detach();
+                cx.foreground_executor().clone().spawn(async move { cx.update(|cx| match id.id { 2 => super::open_last(cx), 3 => super::toggle_app(cx), _ => super::open(cx) }); }).detach();
             }
         });
         0
     }
     pub fn suspend() {
-        HELD.with(|h| *h.borrow_mut() = [false; 2]);
-        for slot in [&KEY, &LAST_KEY] { slot.with(|k| { let mut k = k.borrow_mut(); if !k.0.is_null() { unsafe { UnregisterEventHotKey(k.0); } } *k = (ptr::null_mut(), String::new()); }); }
+        HELD.with(|h| *h.borrow_mut() = [false; 3]);
+        for slot in [&KEY, &LAST_KEY, &TOGGLE_KEY] { slot.with(|k| { let mut k = k.borrow_mut(); if !k.0.is_null() { unsafe { UnregisterEventHotKey(k.0); } } *k = (ptr::null_mut(), String::new()); }); }
     }
-    /// Hotkey `id` (1 快速笔记, 2 打开上次的文档) on `combo`; an empty `combo` turns it off.
+    /// Hotkey `id` (1 快速笔记, 2 打开上次的文档, 3 显示 / 隐藏 Quiet) on `combo`; an empty `combo` turns it off.
     pub fn install(cx: &mut App, id: u32, code: u32, modifiers: u32, combo: &str) -> Result<(), i32> {
-        let slot = if id == 2 { &LAST_KEY } else { &KEY };
+        let slot = match id { 2 => &LAST_KEY, 3 => &TOGGLE_KEY, _ => &KEY };
         if slot.with(|k| k.borrow().1 == combo) { return Ok(()); }
         unsafe {
             let target = GetApplicationEventTarget();
@@ -210,8 +210,8 @@ pub fn install(cx: &mut App, hotkey: bool) -> bool {
     hotkey && register(cx)
 }
 
-/// Why each global hotkey (快速笔记, 打开上次的文档) isn't registered, if it failed.
-static HOTKEY_ERROR: std::sync::Mutex<[Option<String>; 2]> = std::sync::Mutex::new([None, None]);
+/// Why each global hotkey (快速笔记, 打开上次的文档, 显示 / 隐藏 Quiet) isn't registered, if it failed.
+static HOTKEY_ERROR: std::sync::Mutex<[Option<String>; 3]> = std::sync::Mutex::new([None, None, None]);
 pub fn hotkey_error(id: u32) -> Option<String> { HOTKEY_ERROR.lock().unwrap()[id as usize - 1].clone() }
 /// Register the global hotkeys from the shortcuts file, each on its own: a cleared one is let go.
 /// Whether 快速笔记's went through.
@@ -219,6 +219,7 @@ pub fn register(cx: &mut App) -> bool {
     let r = set_hotkey(&crate::shortcuts::global_key(), cx);
     if let Err(e) = &r { eprintln!("全局快捷键注册失败：{e}"); }
     if let Err(e) = set_last_hotkey(&crate::shortcuts::last_key(), cx) { eprintln!("全局快捷键注册失败：{e}"); }
+    if let Err(e) = set_toggle_hotkey(&crate::shortcuts::toggle_key(), cx) { eprintln!("全局快捷键注册失败：{e}"); }
     r.is_ok()
 }
 
@@ -302,6 +303,17 @@ fn first_window_size(cx: &App) -> [f32; 2] {
 pub fn set_hotkey(combo: &str, cx: &mut App) -> anyhow::Result<()> { set(1, combo, cx) }
 /// 打开上次使用的文档; empty: off.
 pub fn set_last_hotkey(combo: &str, cx: &mut App) -> anyhow::Result<()> { set(2, combo, cx) }
+/// 显示 / 隐藏 Quiet (#408); empty: off.
+pub fn set_toggle_hotkey(combo: &str, cx: &mut App) -> anyhow::Result<()> { set(3, combo, cx) }
+
+/// 显示 / 隐藏 Quiet: in front, the app hides (macOS's ⌘H); hidden or behind another app, it comes
+/// forward, with a main window if every window was closed.
+#[cfg(target_os = "macos")]
+fn toggle_app(cx: &mut App) {
+    if cx.active_window().is_some() { return cx.hide() }
+    if !cx.windows().iter().any(|w| w.downcast::<crate::app::Workspace>().is_some()) { return crate::open_main_window(false, None, cx) }
+    cx.activate(true);
+}
 
 #[cfg(target_os = "macos")]
 fn set(id: u32, combo: &str, cx: &mut App) -> anyhow::Result<()> {
@@ -317,7 +329,7 @@ fn set(id: u32, combo: &str, cx: &mut App) -> anyhow::Result<()> {
     r
 }
 
-pub fn suspend_hotkey() { #[cfg(target_os = "macos")] hotkey::suspend(); *HOTKEY_ERROR.lock().unwrap() = [None, None]; }
+pub fn suspend_hotkey() { #[cfg(target_os = "macos")] hotkey::suspend(); *HOTKEY_ERROR.lock().unwrap() = [None, None, None]; }
 
 #[cfg(not(target_os = "macos"))]
 fn set(id: u32, combo: &str, _: &mut App) -> anyhow::Result<()> {

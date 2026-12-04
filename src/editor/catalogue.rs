@@ -1,5 +1,5 @@
-//! 文档目录: the heading outline at the top left of the page, and the page
-//! margins that make room for it.
+//! 文档目录: the heading outline at the top left of the page (or the top right:
+//! 外观 › 文档大纲, #518), and the page margins that make room for it.
 
 use super::core::TITLE;
 use super::render::{TOP, flattens, visible_with_gaps};
@@ -36,6 +36,8 @@ const INDENT: f32 = 14.;
 const ACTIVE_LINE: f32 = 90.;
 /// The floating outline's inset from the pane's left edge.
 const FLOAT_X: f32 = 8.;
+/// On the right, the outline keeps clear of the page's scrollbar lane.
+const BAR_LANE: f32 = 12.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum CatMode {
@@ -58,16 +60,19 @@ pub struct PageLayout {
     /// Width of the text column.
     pub content: f32,
     pub cat: CatMode,
+    /// The outline sits in the right margin (外观 › 文档大纲 右侧).
+    pub right: bool,
 }
 
 /// `cat`: the outline's measured width, `None` when there's none to show.
 /// A centred column never moves for the outline: the outline sits in the
 /// left margin when it fits there and floats over the text otherwise. A
 /// full-width column (no `max`) narrows for it while it stays readable.
-pub fn page_layout(o: f32, max: Option<f32>, cat: Option<f32>, pinned: bool) -> PageLayout {
+/// `right`: the outline's margin is the right one.
+pub fn page_layout(o: f32, max: Option<f32>, cat: Option<f32>, pinned: bool, right: bool) -> PageLayout {
     let centered = |cat| {
         let m = max.map_or(PAD, |w| ((o - w) / 2.).max(PAD));
-        PageLayout { ml: m, mr: m, content: o - 2. * m, cat }
+        PageLayout { ml: m, mr: m, content: o - 2. * m, cat, right }
     };
     let Some(w) = cat else { return centered(CatMode::None) };
     if !pinned {
@@ -75,7 +80,10 @@ pub fn page_layout(o: f32, max: Option<f32>, cat: Option<f32>, pinned: bool) -> 
     }
     let c = centered(CatMode::Pinned(w));
     match max {
-        None if o - w - GAP - PAD >= EDITOR_MIN => PageLayout { ml: w + GAP, mr: PAD, content: o - w - GAP - PAD, cat: CatMode::Pinned(w) },
+        None if o - w - GAP - PAD >= EDITOR_MIN => {
+            let (ml, mr) = if right { (PAD, w + GAP) } else { (w + GAP, PAD) };
+            PageLayout { ml, mr, content: o - w - GAP - PAD, cat: CatMode::Pinned(w), right }
+        }
         Some(_) if c.ml >= w + GAP => c,
         _ => centered(CatMode::Forced),
     }
@@ -191,11 +199,9 @@ impl Editor {
     /// each side: to the page's minimum margin, as in Feishu, but not over
     /// a pinned catalogue (nor nearer to it than that margin).
     pub(super) fn bleed(&self) -> (f32, f32) {
-        let l = match self.layout.cat {
-            CatMode::Pinned(u) => self.layout.ml - PAD - u.min(RESPONSE_MAX),
-            _ => self.layout.ml - PAD,
-        };
-        (l.max(0.), (self.layout.mr - PAD).max(0.))
+        let outline = match self.layout.cat { CatMode::Pinned(u) => u.min(RESPONSE_MAX), _ => 0. };
+        let (l, r) = if self.layout.right { (0., outline) } else { (outline, 0.) };
+        ((self.layout.ml - PAD - l).max(0.), (self.layout.mr - PAD - r).max(0.))
     }
 
     /// Recomputes the outline and the page margins for this frame.
@@ -210,8 +216,9 @@ impl Editor {
         }
         let o = f32::from(self.pane_size().width);
         // 外观 › 文档大纲 off, or 专注模式: as a document without headings, no outline and no button
-        let shown = !crate::settings::prefs().hide_outline && !self.focus_mode && !self.cat_entries.is_empty();
-        self.layout = page_layout(o, self.column_max(), shown.then_some(self.cat_width.1), self.cat_pinned);
+        let p = crate::settings::prefs();
+        let shown = !p.hide_outline && !self.focus_mode && !self.cat_entries.is_empty();
+        self.layout = page_layout(o, self.column_max(), shown.then_some(self.cat_width.1), self.cat_pinned, p.outline_right);
     }
 
     /// The outline's width with every row whole (semibold, as the current row
@@ -320,11 +327,13 @@ impl Editor {
         }
         let floating = mode == CatMode::Forced;
         let pinned = self.cat_pinned;
+        let right = self.layout.right;
+        // where it is in the margin, as the panel floats out of it; on the right, mirrored
+        let pin_x = px(if floating { 14. - FLOAT_X } else { 14. });
         let pin = crate::design::Button::ghost(SharedString::from(format!("cat-pin-{pinned}")))
             .sized(crate::design::ButtonSize::Xs)
             .absolute()
-            // where it is in the margin, as the panel floats out of it
-            .left(px(if floating { 14. - FLOAT_X } else { 14. }))
+            .map(|b| if right { b.right(pin_x) } else { b.left(pin_x) })
             .top(px(10.))
             .child(icon(if pinned { "catalogue-collapse" } else { "catalogue-list" }, 16., crate::design::color::muted_foreground()))
             .tip_label(if pinned { crate::settings::text("收起目录") } else { crate::settings::text("展开目录") }.into(), TipSide::Above)
@@ -342,11 +351,12 @@ impl Editor {
             if at.item_ix == 0 { (super::cover::cover_height(window) - f32::from(at.offset_in_item)).max(0.) } else { 0. }
         });
         let body = list_w.map(|w| self.catalogue_list(w, f32::from(pane.height) - top - PIN_H - 40., window, cx));
+        let edge = px(if floating { FLOAT_X } else { 0. });
         Some(
             div()
                 .id("catalogue")
                 .absolute()
-                .left(px(if floating { FLOAT_X } else { 0. }))
+                .map(|d| if right { d.right(edge).when(!floating, |d| d.pr(px(BAR_LANE))) } else { d.left(edge) })
                 .top(px(top))
                 .pl(px(4.))
                 .pt(px(PIN_H))
@@ -392,6 +402,7 @@ impl Editor {
         let mut style = window.text_style();
         style.font_family = theme::ui_family().into();
         let entity = cx.entity();
+        let right = self.layout.right;
         let n = rows.len();
         let rows = Rc::new(rows);
         let h = (n as f32 * ROW_H + 22.).min(max_h.max(ROW_H));
@@ -422,7 +433,7 @@ impl Editor {
                         .pb(px(8.))
                         .pl(px(indent))
                         .flex()
-                        .cursor_pointer()
+                        .cursor_default()
                         .child(
                             div()
                                 .id(("cat-fold", ix))
@@ -468,7 +479,7 @@ impl Editor {
                                 .child(ui_text(e.text.clone())),
                         )
                         .on_click(move |_, _, cx| ent.update(cx, |ed, cx| ed.jump_to_heading(id, cx)));
-                    if f32::from(full_w) > avail { row.tip_label(e.text.to_string(), TipSide::Right) } else { row }
+                    if f32::from(full_w) > avail { row.tip_label(e.text.to_string(), if right { TipSide::Below } else { TipSide::Right }) } else { row }
                 })
                 .collect()
         })
@@ -492,20 +503,20 @@ mod tests {
     #[test]
     fn outline_fits_in_the_margin_without_moving_the_text() {
         // 标准 (820) in a wide pane: the margin holds a short outline, the column stays centred.
-        let l = page_layout(1380., Some(820.), Some(140.), true);
+        let l = page_layout(1380., Some(820.), Some(140.), true, false);
         assert_eq!((l.ml, l.mr, l.cat), (280., 280., CatMode::Pinned(140.)));
-        assert_eq!(page_layout(1380., Some(820.), Some(140.), false).ml, l.ml);
+        assert_eq!(page_layout(1380., Some(820.), Some(140.), false, false).ml, l.ml);
         // a long outline in the same pane floats instead of pushing the column
-        let l = page_layout(1380., Some(820.), Some(236.5), true);
+        let l = page_layout(1380., Some(820.), Some(236.5), true, false);
         assert_eq!((l.ml, l.mr, l.cat), (280., 280., CatMode::Forced));
     }
 
     #[test]
     fn narrow_panes_float_the_outline() {
         for o in [500., 800., 1000., 1150.] {
-            let l = page_layout(o, Some(820.), Some(140.), true);
+            let l = page_layout(o, Some(820.), Some(140.), true, false);
             assert_eq!(l.cat, CatMode::Forced, "{o}");
-            assert_eq!(l, page_layout(o, Some(820.), Some(140.), false).with_cat(CatMode::Forced));
+            assert_eq!(l, page_layout(o, Some(820.), Some(140.), false, false).with_cat(CatMode::Forced));
         }
     }
 
@@ -515,7 +526,7 @@ mod tests {
         let mut o = 400.;
         while o < 2400. {
             for w in [CAT_MIN, 180., UNFOLD] {
-                let (a, b) = (page_layout(o, Some(820.), Some(w), true), page_layout(o, Some(820.), None, true));
+                let (a, b) = (page_layout(o, Some(820.), Some(w), true, false), page_layout(o, Some(820.), None, true, false));
                 assert_eq!((a.ml, a.mr), (b.ml, b.mr));
             }
             o += 0.5;
@@ -530,7 +541,7 @@ mod tests {
             for phys in [1366., 1600., 1920., 2560., 3840.] {
                 let o = phys / scale - 280.;
                 for (max, w) in [(820., 140.), (1020., 236.5)] {
-                    let l = page_layout(o, Some(max), Some(w), true);
+                    let l = page_layout(o, Some(max), Some(w), true, false);
                     assert!((l.ml - l.mr).abs() < 1e-3, "{scale} {phys}: {l:?}");
                     assert!(matches!(l.cat, CatMode::Pinned(x) if x == w) || l.cat == CatMode::Forced, "{scale} {phys}: {l:?}");
                 }
@@ -540,9 +551,9 @@ mod tests {
 
     #[test]
     fn full_width_narrows_for_the_outline_while_readable() {
-        let l = page_layout(1200., None, Some(160.), true);
+        let l = page_layout(1200., None, Some(160.), true, false);
         assert_eq!((l.ml, l.mr, l.cat), (212., 66., CatMode::Pinned(160.)));
-        assert_eq!(page_layout(700., None, Some(160.), true).cat, CatMode::Forced);
+        assert_eq!(page_layout(700., None, Some(160.), true, false).cat, CatMode::Forced);
     }
 
     #[test]
@@ -551,6 +562,15 @@ mod tests {
         assert_eq!(cat_width(90.), 100.);
         assert_eq!(cat_width(141.), 160.);
         assert_eq!(cat_width(400.), UNFOLD);
+    }
+
+    /// #518: on the right, a full-width column gives up its right margin instead; a centred one stays.
+    #[test]
+    fn the_outline_can_sit_on_the_right() {
+        let l = page_layout(1200., None, Some(160.), true, true);
+        assert_eq!((l.ml, l.mr, l.content, l.cat), (66., 212., 922., CatMode::Pinned(160.)));
+        let (a, b) = (page_layout(1380., Some(820.), Some(140.), true, true), page_layout(1380., Some(820.), Some(140.), true, false));
+        assert_eq!((a.ml, a.mr, a.cat, a.right), (b.ml, b.mr, b.cat, true));
     }
 
     impl PageLayout {

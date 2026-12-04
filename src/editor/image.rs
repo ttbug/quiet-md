@@ -13,7 +13,7 @@ use crate::model::*;
 use crate::store::Store;
 use crate::editor_theme::{self as theme, Theme, craft};
 use crate::editor_ui::{ROW_RADIUS, TipExt, ToastKind, icon};
-use crate::design::toolbar::{TOOLBAR_H, toolbar_layout, w as tw};
+use crate::design::toolbar::{TOOLBAR_GAP, TOOLBAR_H, toolbar_layout, w as tw};
 use crate::design::{Button, ButtonGroupSeparator, ButtonSize, Toggle, Toolbar};
 use gpui::{prelude::FluentBuilder, *};
 use std::cell::RefCell;
@@ -695,6 +695,43 @@ impl ImageUi {
             _ => None,
         }
     }
+
+    /// The file a local image is (or, missing, where it was looked for) and
+    /// whether it is there, read from the source each time (#544); not for a
+    /// web image, whose copy in the cache isn't the user's file.
+    fn on_disk(&self, src: &str) -> Option<(PathBuf, bool)> {
+        if src.starts_with("http://") || src.starts_with("https://") { return None }
+        match self.resolve(src) {
+            Src::Local(p) => Some((p, true)),
+            Src::Missing => image_path(src).map(|p| (p, false)),
+            _ => None,
+        }
+    }
+}
+
+/// `p` from the top-level folder `root` holding it (as the system writes it),
+/// else the whole path: what the image toolbar shows (#544).
+fn shown_path(p: &Path, root: &Path) -> String {
+    crate::copy_path::shown(p.strip_prefix(root).ok().filter(|r| !r.as_os_str().is_empty()).unwrap_or(p))
+}
+
+/// `s` with its middle cut to "…" so `keep` characters remain, half from
+/// either end (the folder it starts in and the file name both stay).
+fn cut_middle(s: &str, keep: usize) -> String {
+    let n = s.chars().count();
+    if n <= keep { return s.to_string() }
+    let tail = keep / 2;
+    let head = keep - tail;
+    let mut out: String = s.chars().take(head).collect();
+    out.push('…');
+    out.extend(s.chars().skip(n - tail));
+    out
+}
+
+/// The nearest folder of `p` that is there: what 在访达中显示 opens for an
+/// image that is missing.
+fn nearest_dir(p: &Path) -> Option<PathBuf> {
+    p.ancestors().skip(1).find(|d| !d.as_os_str().is_empty() && d.fs_is_dir()).map(Path::to_path_buf)
 }
 
 /// Laid-out size of an image.
@@ -761,14 +798,16 @@ fn loading_el() -> AnyElement {
 
 /// The error box: its content depends on the box size. A quiet fill in a
 /// hairline, crisp corners, 13pt secondary text and a link-coloured 点击重试.
-fn error_el(w: f32, h: f32, missing: bool, blocked: bool, border: Hsla, retry: Option<Rc<dyn Fn(&mut App)>>) -> AnyElement {
+/// `missing`: the file a missing image was looked for at, shown under 文件不存在
+/// when there is room (#544).
+fn error_el(w: f32, h: f32, missing: Option<&Path>, blocked: bool, border: Hsla, retry: Option<Rc<dyn Fn(&mut App)>>) -> AnyElement {
     let text = |s: &'static str| div().text_size(px(13.)).line_height(px(24.)).my(px(4.)).child(s);
     let link = |s: &'static str| {
         let r = retry.clone();
         div()
             .id("img-retry")
             .text_color(Theme::link())
-            .cursor_pointer()
+            .cursor_default()
             .child(s)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 cx.stop_propagation();
@@ -777,7 +816,11 @@ fn error_el(w: f32, h: f32, missing: bool, blocked: bool, border: Hsla, retry: O
                 }
             })
     };
-    let body = if missing {
+    // 12pt UI text runs about 7pt a character; the box keeps 15 either side
+    let path = missing.filter(|_| w > 120. && h > 96.).map(|p| {
+        div().text_size(px(12.)).line_height(px(16.)).whitespace_nowrap().child(cut_middle(&crate::copy_path::shown(p), ((w - 30.) / 7.) as usize))
+    });
+    let body = if missing.is_some() {
         (w > 58. && h > 58.).then(|| text(crate::settings::text("文件不存在")).into_any_element())
     } else if blocked && w > 220. && h > 58. {
         Some(text("").flex().child(crate::settings::tr("未自动下载网络图片，", "Web image not downloaded. ")).child(link(crate::settings::tr("点击加载", "Load"))).into_any_element())
@@ -805,6 +848,7 @@ fn error_el(w: f32, h: f32, missing: bool, blocked: bool, border: Hsla, retry: O
         .font_family(theme::DOC_UI_FONT)
         .when(w > 120. && h > 162., |d| d.child(icon("image-broken", 56., Theme::icon()).mb(px(8.))))
         .children(body)
+        .children(path)
         .into_any_element()
 }
 
@@ -869,15 +913,15 @@ impl R<'_> {
                             .rounded(px(radius))
                             .object_fit(ObjectFit::Fill)
                             .with_loading(loading_el)
-                            .with_fallback(move || error_el(bw, bh, false, false, ring, Some(r.clone())))
+                            .with_fallback(move || error_el(bw, bh, None, false, ring, Some(r.clone())))
                             .id(("img", id.0)),
                     )
                     .into_any_element()
             }
             Src::Pending => loading_el(),
-            Src::Missing => error_el(bw, bh, true, false, ring, None),
-            Src::Failed => error_el(bw, bh, false, false, ring, Some(retry)),
-            Src::Blocked => error_el(bw, bh, false, true, ring, Some(retry)),
+            Src::Missing => error_el(bw, bh, image_path(src).as_deref(), false, ring, None),
+            Src::Failed => error_el(bw, bh, None, false, ring, Some(retry)),
+            Src::Blocked => error_el(bw, bh, None, true, ring, Some(retry)),
         };
         // `.img:after`: drawn inside the image — a 2pt accent ring when
         // selected, the quiet hairline under the pointer.
@@ -931,7 +975,7 @@ impl R<'_> {
             .flex_none()
             .w(px(bw))
             .h(px(bh))
-            .cursor(CursorStyle::PointingHand)
+            .cursor(CursorStyle::Arrow)
             .child(content)
             .children(outline)
             .when_some(handles, |d, hs| d.children(hs))
@@ -1534,6 +1578,66 @@ impl Editor {
             );
             widths.extend([tw::SEPARATOR, tw::BUTTON]);
         }
+        // #544: where the file is, from its top-level folder (the whole path on
+        // hover; a press copies what it shows), and 在访达中显示 — for a missing
+        // image, where it was looked for and the nearest folder that is there.
+        if let Some((path, there)) = self.img.on_disk(src).filter(|_| !cropping) {
+            let root = Store::active_dir();
+            let rel = path.strip_prefix(&root).is_ok_and(|r| !r.as_os_str().is_empty());
+            let full = shown_path(&path, &root);
+            let g = crate::design::geo();
+            let mut style = window.text_style();
+            style.font_family = crate::theme::ui_family().into();
+            let line_w = |t: &str| f32::from(window.text_system().shape_line(t.to_string().into(), px(g.text), &[style.to_run(t.len())], None).width);
+            let rest = toolbar_layout(&widths).1 + 2. * (tw::SEPARATOR + TOOLBAR_GAP) + tw::BUTTON + TOOLBAR_GAP;
+            let room = (240_f32).min(f32::from(viewport.size.width) - 16. - rest) - 2. * g.button_px;
+            let mut label = full.clone();
+            let mut keep = full.chars().count();
+            let mut lw = line_w(&label);
+            while lw > room && keep > 8 {
+                keep = (keep as f32 * room / lw).floor().min(keep as f32 - 1.) as usize;
+                label = cut_middle(&full, keep);
+                lw = line_w(&label);
+            }
+            let target = if there { Some(path.clone()) } else { nearest_dir(&path) };
+            let shows = lw <= room;
+            if shows || target.is_some() {
+                bar = bar.child(sep());
+                widths.push(tw::SEPARATOR);
+            }
+            if shows {
+                let abs = crate::copy_path::shown(&path);
+                let copy_tip = if rel { crate::settings::tr("复制相对路径", "Copy Relative Path") } else { crate::settings::tr("复制路径", "Copy Path") };
+                let copied = full.clone();
+                bar = bar.child(
+                    Button::ghost("itb-path").sized(ButtonSize::Sm).label(label)
+                        .tip_label(format!("{abs}\n{copy_tip}"), crate::ui::TipSide::Above)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            match crate::clipboard::FAKE_CLIPBOARD.lock().unwrap().as_mut() {
+                                Some(f) => *f = crate::clipboard::FakeClipboard { text: copied.clone(), ..Default::default() },
+                                None => cx.write_to_clipboard(ClipboardItem::new_string(copied.clone())),
+                            }
+                            e.toast_kind(ToastKind::Success, if rel { crate::settings::tr("已复制相对路径", "Relative path copied") } else { crate::settings::tr("已复制路径", "Path copied") }, cx);
+                        })),
+                );
+                widths.push(lw + 2. * g.button_px);
+            }
+            if let Some(target) = target {
+                bar = bar.child(
+                    Button::ghost("itb-reveal").sized(ButtonSize::Sm).icon("folder")
+                        .tip_above(crate::local_folders::show_in_files(), None)
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            // a folder opens as itself; a file is shown selected in its folder
+                            if target.fs_is_dir() { cx.open_with_system(&target) } else { cx.reveal_path(&target) }
+                        }),
+                );
+                widths.push(tw::BUTTON);
+            }
+        }
         let (_, w) = toolbar_layout(&widths);
         let x = clampf(f32::from(rect.center().x) - w / 2., f32::from(viewport.left()) + 8., f32::from(viewport.right()) - w - 8.);
         let above = f32::from(rect.top()) - 8. - TOOLBAR_H;
@@ -1924,7 +2028,7 @@ impl Editor {
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
+            .cursor_default()
             .opacity(chrome)
             .child(icon("x", 20., white))
             .on_mouse_down(
@@ -1947,7 +2051,7 @@ impl Editor {
                 .child(icon(ic, 18., white))
                 .map(|d| {
                     if enabled {
-                        d.cursor_pointer().hover(|s| s.bg(theme::rgbaf(255, 255, 255, 0.16))).on_mouse_down(
+                        d.cursor_default().hover(|s| s.bg(theme::rgbaf(255, 255, 255, 0.16))).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |e, _, window, cx| {
                                 cx.stop_propagation();
@@ -2511,6 +2615,23 @@ mod tests {
     use super::{cap, clipboard_image_data, decode, decode_png, local_file, local_image_path, pasted_remote, BAD_DIMS};
     use crate::model::{Block, BlockKind, RichText};
     use gpui::ImageFormat;
+
+    /// #544: the toolbar's path keeps its two ends, is from the top-level folder when it is in it.
+    #[test]
+    fn image_path_shown_from_its_folder_and_cut_in_the_middle() {
+        use std::path::Path;
+        assert_eq!(super::cut_middle("abcdef", 6), "abcdef");
+        assert_eq!(super::cut_middle("media/0123456789.png", 9), "media….png");
+        assert_eq!(super::cut_middle("日本語のファイル名", 4), "日本…ル名");
+        let root = Path::new("/notes/vault");
+        let sep = if cfg!(windows) { "\\" } else { "/" };
+        assert_eq!(super::shown_path(&root.join(".assets").join("a.png"), root), format!(".assets{sep}a.png"));
+        assert_eq!(super::shown_path(Path::new("/elsewhere/a.png"), root), crate::copy_path::shown(Path::new("/elsewhere/a.png")));
+        let dir = std::env::temp_dir().join(format!("img-nearest-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        assert_eq!(super::nearest_dir(&dir.join("media").join("gone").join("x.png")), Some(dir.join("media")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// #515: an 8×4 JPEG whose EXIF says turn 90° clockwise (a phone's portrait shot) shows 4×8, as
     /// its size for layout says too; its left half (blue) ends up on top.

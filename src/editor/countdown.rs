@@ -329,7 +329,7 @@ impl R<'_> {
                         .justify_center()
                         .border_2()
                         .rounded(px(6.))
-                        .cursor_pointer()
+                        .cursor_default()
                         .when(active, |d| d.border_color(accent()).bg(crate::theme::raised(gpui::white())))
                         .when(!active, |d| d.border_color(sw).bg(sw).hover(|s| s.border_color(rim_hover()).bg(crate::theme::raised(gpui::white()))))
                         .child(div().size(px(16.)).rounded(px(4.)).bg(sw))
@@ -594,7 +594,7 @@ impl Editor {
                 .border_1()
                 .border_color(if active { accent() } else { Theme::line_border() })
                 .rounded(px(10.))
-                .when(!active, |d| d.cursor_pointer().hover(|s| s.border_color(rim_hover())))
+                .when(!active, |d| d.cursor_default().hover(|s| s.border_color(rim_hover())))
         };
         let title = |on: bool, label: &'static str| {
             div().flex().items_center().child(Radio::new(on)).child(div().ml(px(8.)).line_height(px(22.)).child(label))
@@ -613,7 +613,7 @@ impl Editor {
                 .relative()
                 .w(px(50.))
                 .overflow_hidden()
-                .cursor_pointer()
+                .cursor_default()
                 .child(div().w_full().child(self.cd.fields[i].clone()))
                 .child(track(bounds, key))
                 .when(by_date, |d| {
@@ -662,7 +662,7 @@ impl Editor {
             .disabled(!by_date)
             .relative()
             .w(px(278.))
-            .cursor_pointer()
+            .cursor_default()
             .child(track(bounds, "cd-stamp"))
             .child(
                 div()
@@ -709,7 +709,7 @@ impl Editor {
                     .id("cd-notify")
                     .flex()
                     .items_center()
-                    .cursor_pointer()
+                    .cursor_default()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|e, _, _, cx| {
@@ -908,7 +908,7 @@ impl Editor {
                         .justify_center()
                         .rounded(px(8.))
                         .text_size(px(13.))
-                        .cursor_pointer()
+                        .cursor_default()
                         .text_color(if sel {
                             gpui::white()
                         } else if today {

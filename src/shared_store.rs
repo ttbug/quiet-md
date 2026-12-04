@@ -8,7 +8,7 @@ use crate::store::*;
 use crate::model::Document;
 use anyhow::Result;
 use fdl_core::vfs::PathExt as _;
-use fdl_core::top_folders::{AddError, RenameError, TopFolder, TopFolders};
+use fdl_core::top_folders::{AddError, LOOSE_KEY, RenameError, TopFolder, TopFolders};
 use std::{cell::RefCell, path::{Path, PathBuf}, rc::Rc, sync::{atomic::{AtomicBool, Ordering}, Arc}};
 
 struct Shared {
@@ -276,7 +276,7 @@ impl SharedStore {
             let parse = !sh.loading;
             sh.listed_meanwhile |= !parse;
             let all = sh.tops.list_with(parse);
-            let keys: Vec<String> = sh.tops.folders.iter().map(|r| r.key.clone()).collect();
+            let keys: Vec<String> = sh.tops.folders.iter().map(|r| r.key.clone()).chain([LOOSE_KEY.to_string()]).collect();
             sh.entries = keys.into_iter().map(|k| { let v: Vec<Entry> = all.iter().filter(|e| e.top == k).cloned().collect(); (k, v) }).collect();
             all
         };
@@ -376,8 +376,9 @@ impl SharedStore {
     fn ordered_rows(&self) -> Vec<Entry> {
         let sh = self.0.borrow();
         let mut out = Vec::with_capacity(sh.entries.iter().map(|(_, rows)| rows.len()).sum::<usize>() + sh.tops.folders.len());
-        for folder in &sh.tops.folders {
-            if let Some((_, rows)) = sh.entries.iter().find(|(key, _)| *key == folder.key) { out.extend(rows.iter().cloned()); }
+        // and the files opened on their own while no top-level folder was open, last (`TopFolders::loose`)
+        for key in sh.tops.folders.iter().map(|r| r.key.as_str()).chain([LOOSE_KEY]) {
+            if let Some((_, rows)) = sh.entries.iter().find(|(k, _)| k == key) { out.extend(rows.iter().cloned()); }
         }
         drop(sh);
         self.with_top_rows(out)
@@ -581,12 +582,13 @@ impl SharedStore {
     pub fn snapshot_table(&self, id: &str, force: bool) -> Result<bool> { self.on_res(id, |s| s.snapshot_table(id, force)) }
     #[cfg(target_family = "wasm")]
     pub fn snapshot_table(&self, _id: &str, _force: bool) -> Result<bool> { Ok(false) }
-    /// A Markdown file opened where it is: in the top-level folder holding it, else kept
-    /// with the active top-level folder's 本机文件.
+    /// A Markdown file opened where it is: in the top-level folder holding it, else with the
+    /// library already keeping it, else kept with the active top-level folder's 本机文件; with
+    /// no top-level folder open, in the app's own library for them (#520, `TopFolders::loose`).
     pub fn open_local(&mut self, path: &Path) -> Result<String> {
-        let key = self.folder_of_path(path).or_else(|| self.active_top()).ok_or_else(no_folder)?;
+        let key = self.folder_of_path(path).or_else(|| self.0.borrow().tops.local_owner(path)).or_else(|| self.active_top());
         let mut sh = self.0.borrow_mut();
-        sh.tops.store(&key).ok_or_else(no_folder)?.open_local(path)
+        match key { Some(k) => sh.tops.store(&k).ok_or_else(no_folder)?.open_local(path), None => sh.tops.loose_store()?.open_local(path) }
     }
     pub fn local_path(&self, id: &str) -> Option<PathBuf> { self.on(id, |s| s.local_path(id)).flatten() }
     /// A folder on disk; `None` the active top-level folder itself.
@@ -642,6 +644,41 @@ mod tests {
         }
         let text = fdl_core::vfs::read_to_string(o.join("inner").join(name)).unwrap();
         for i in 0..6 { assert!(text.contains(&format!("typed{i}")), "typed{i} lost: {text}"); }
+    }
+
+    /// #520: with no top-level folder open a Markdown file still opens where it is, kept by the
+    /// app's own library (nothing made beside it), edited in place, and opens as the same page again;
+    /// a top-level folder added later leaves it there and takes new ones.
+    #[test]
+    fn a_file_opens_on_its_own_without_any_folder() {
+        let dir = std::env::temp_dir().join(format!("quiet-loose-{}", uuid::Uuid::new_v4()));
+        fdl_core::vfs::create_dir_all(dir.join("lib")).unwrap();
+        let file = dir.join("note.md");
+        fdl_core::vfs::write(&file, "# Note\n\nfirst\n").unwrap();
+        let mut s = SharedStore::with_top_folders(TopFolders::transient());
+        assert!(s.active_top().is_none());
+        let id = s.open_local(&file).unwrap();
+        assert_eq!(s.open_local(&file).unwrap(), id);
+        let e = s.list().into_iter().find(|e| e.id == id).unwrap();
+        assert!(e.meta.local() && e.top == LOOSE_KEY);
+        assert_eq!(s.top_of(&id).as_deref(), Some(LOOSE_KEY));
+        // not where new pages go, and in no sidebar
+        assert!(!s.set_active(&id) && s.active_top().is_none() && !s.top_rows());
+        assert!(s.create().is_err());
+        let mut d = s.load_for_edit(&id, false).unwrap();
+        d.blocks.push(Block::new(BlockKind::Text, RichText::plain("typed")));
+        s.with(Some(&id), |st| st.save_editor_naming_later(&id, &d)).unwrap();
+        assert!(fdl_core::vfs::read_to_string(&file).unwrap().contains("typed"));
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        // a folder added afterwards: the file stays where it is kept, a new one goes with the folder
+        let key = s.add_folder(&dir.join("lib")).unwrap();
+        assert_eq!(s.open_local(&file).unwrap(), id);
+        let other = dir.join("other.md");
+        fdl_core::vfs::write(&other, "other\n").unwrap();
+        let o = s.open_local(&other).unwrap();
+        assert_eq!(s.top_of(&o).as_deref(), Some(key.as_str()));
+        assert!(s.list().iter().any(|e| e.id == id));
     }
 
     #[test]

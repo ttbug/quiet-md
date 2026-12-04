@@ -488,7 +488,7 @@ impl Workspace {
                 .border_color(if on { color::ring() } else { color::border() })
                 .when(on, |d| d.shadow(vec![crate::design::shadow::ring(color::focus_ring(), 3.)]))
                 .bg(color::popover())
-                .cursor_pointer()
+                .cursor_default()
                 .when(!on, |d| d.hover(|s| s.bg(color::accent())))
                 .child(
                     div()

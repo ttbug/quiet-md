@@ -45,7 +45,7 @@ class Doc {
   setDone(at, done = true) { this._call("set", { at: __anchor(at), done }); }
   setKind(at, kind) { this._call("set", { at: __anchor(at), kind }); }
   rename(title) { this._call("rename", { title }); }
-  moveTo(folder) { this._call("mv", { folder: folder ?? "/" }); }
+  moveTo(folder, o = {}) { this._call("mv", { folder: folder ?? (o.before || o.after || o.to ? undefined : "/"), before: o.before, after: o.after, to: o.to }); }
   trash() { this._call("trash"); }
   pin(on = true) { this._call(on ? "pin" : "unpin"); }
   duplicate(title) { this._call("duplicate", { title }); }
@@ -74,6 +74,21 @@ class Doc {
   removeFromBoard(ids, o = {}) { return this._call("board_remove", { ids: [].concat(ids), at: __anchor(o.at) }).removed; }
   history(version) { return this._call("history", { version: version == null ? undefined : String(version) }); }
   restore(version) { this._call("restore", { version: String(version) }); }
+  saveVersion(label) { this._call("version_save", { label }); }
+  labelVersion(version, label) { this._call("version_label", { version: String(version), label }); }
+  deleteVersions(versions) { this._call("version_delete", { versions: [].concat(versions).map(String) }); }
+  copyVersion(version, title) { this._call("version_copy", { version: String(version), title }); }
+  info() { return this._call("info"); }
+  props(p = {}) { return this._call("props", { icon: p.icon, cover: p.cover, cover_x: p.coverX, cover_y: p.coverY, width: p.width, reading: p.reading, refs: p.refs, outline: p.outline, info_row: Array.isArray(p.infoRow) ? p.infoRow.join(",") : p.infoRow }); }
+  convert(to, o = {}) { return this._call("convert", { to, force: o.force }); }
+  style(at, s = {}) { this._call("set", { at: __anchor(at), align: s.align, bg: s.bg, color: s.color, highlight: s.highlight }); }
+  replaceText(find, withText, o = {}) { return this._call("replace_text", { find, with: withText ?? "", regex: o.regex }).replaced; }
+  tidySpacing() { return this._call("tidy_spacing").spaces; }
+  duplicateRows(rows, o = {}) { return this._call("table_duplicate", { ...__t(o), rows: [].concat(rows).map((r) => typeof r === "object" ? r._id : r) }).added; }
+  moveRows(rows, where = {}, o = {}) { return this._call("table_move", { ...__t(o), rows: [].concat(rows).map((r) => typeof r === "object" ? r._id : r), before: where.before, after: where.after, to: where.to }).moved; }
+  duplicateField(name, o = {}) { return this._call("table_field_duplicate", { ...__t(o), field: name }).added; }
+  boardAction(action, ids, o = {}) { return this._call("board_act", { action, ids: [].concat(ids), at: __anchor(o.at) }); }
+  setOnBoard(ids, set = {}, o = {}) { return this._call("board_set", { ...set, ids: [].concat(ids), at: __anchor(o.at) }); }
 }
 
 globalThis.lib = {
@@ -85,6 +100,16 @@ globalThis.lib = {
   check() { return __call("check"); },
   trash() { return __call("trash_list").items; },
   untrash(name) { return __call("untrash", { name }); },
+  purge(name, o = {}) { return __call("trash_purge", name === true || name === "all" ? { all: true, force: o.force } : { name, force: o.force }).purge; },
+  // folders and documents alike, by path (a folder ends in "/")
+  rename(path, title) { return __call("rename", { doc: path, title }); },
+  move(path, folder, o = {}) { return __call("mv", { doc: path, folder, before: o.before, after: o.after, to: o.to }); },
+  remove(path) { return __call("trash", { doc: path }); },
+  pin(path, on = true) { return __call(on ? "pin" : "unpin", { doc: path }); },
+  duplicate(path, title) { return __call("duplicate", { doc: path, title }); },
+  info(path) { return __call("info", { doc: path }); },
+  settings(s = {}) { return __call("settings", { folder: s.folder ?? s.in, trash_days: s.trashDays, history_limit: s.historyLimit }); },
+  unusedAssets() { return __call("assets").unused; },
   call: __call,
 };
 

@@ -25,6 +25,12 @@ const SUMMARY_SEP: &str = "\u{a0}\u{a0}\u{a0}";
 const INFO_W: f32 = 474.;
 /// A hit row without a summary: padding 8 / 8, title 20, extra line 2 + 20.
 const ROW_H: f32 = 58.;
+/// How many further hits a result lists under its row (#467).
+const MORE: usize = 3;
+/// A further hit's row: padding 4 / 4, one line of 20.
+const MORE_H: f32 = 28.;
+/// Body text kept for a further hit's line.
+const LINE_CHARS: usize = 120;
 
 /// Case-insensitive match position in `hay`, in `hay`'s own byte offsets.
 pub(crate) fn find_ci(hay: &str, needle_lower: &str) -> Option<Range<usize>> {
@@ -92,16 +98,77 @@ fn find_opt(hay: &str, lower: &str, q: &str, o: SearchOptions, mut from: usize) 
     }
 }
 
-/// Every match of `q` in `hay`.
+/// The query's terms (#467): words set apart by spaces are each to be found,
+/// anywhere in the document; text written without them (CJK) is one term.
+fn terms(q: &str) -> Vec<&str> {
+    let mut ts: Vec<&str> = vec![];
+    for t in q.split_whitespace() { if !ts.contains(&t) { ts.push(t) } }
+    ts
+}
+
+/// [`find_opt`] for whichever term of `q` comes first (the longer at a tie).
+fn find_any(hay: &str, lower: &str, q: &str, o: SearchOptions, from: usize) -> Option<Range<usize>> {
+    terms(q).into_iter().filter_map(|t| find_opt(hay, lower, t, o, from)).min_by_key(|m| (m.start, std::cmp::Reverse(m.end)))
+}
+
+/// Every term of `q` is in `hay`.
+fn has_all(hay: &str, lower: &str, q: &str, o: SearchOptions) -> bool {
+    let ts = terms(q);
+    !ts.is_empty() && ts.into_iter().all(|t| find_opt(hay, lower, t, o, 0).is_some())
+}
+
+/// Every match of a term of `q` in `hay`, in order, none overlapping.
 fn find_all(hay: &str, q: &str, o: SearchOptions) -> Vec<Range<usize>> {
     let lower = if o.case { String::new() } else { hay.to_lowercase() };
     let mut out = vec![];
     let mut at = 0;
-    while let Some(m) = find_opt(hay, &lower, q, o, at) {
+    while let Some(m) = find_any(hay, &lower, q, o, at) {
         at = m.end;
         out.push(m);
     }
     out
+}
+
+/// Where a result's further hits are (#467): in `body`, the first hit on
+/// each of up to `MORE` lines after the line of its first hit.
+fn more_hits(body: &str, lower: &str, q: &str, o: SearchOptions) -> Vec<usize> {
+    let mut out = vec![];
+    let Some(mut m) = find_any(body, lower, q, o, 0) else { return out };
+    while out.len() < MORE {
+        let Some(nl) = body[m.end..].find('\n') else { break };
+        let Some(next) = find_any(body, lower, q, o, m.end + nl + 1) else { break };
+        out.push(next.start);
+        m = next;
+    }
+    out
+}
+
+/// A further hit's line: its body line from about 16 characters before the
+/// hit at `at`, with the hits in it.
+fn hit_line(body: &str, at: usize, q: &str, o: SearchOptions) -> (String, Vec<Range<usize>>) {
+    let start = body[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = body[at..].find('\n').map_or(body.len(), |i| at + i);
+    let before: Vec<usize> = body[start..at].char_indices().map(|(i, _)| start + i).collect();
+    let cut = if before.len() > 16 { before[before.len() - 16] } else { start };
+    let mut text = String::from(if cut > start { "…" } else { "" });
+    text.extend(body[cut..end].trim_end().chars().take(LINE_CHARS));
+    let hits = find_all(&text, q, o);
+    (text, hits)
+}
+
+/// Where the editor finds the body hit at `at` (#467): its text lowercased,
+/// the body line it is on, and how many hits of that text (as the editor
+/// finds them, without regard to case) come before it on lines reading the same.
+pub(crate) fn hit_anchor(body: &str, at: usize, q: &str, o: SearchOptions) -> Option<(String, String, usize)> {
+    let lower = if o.case { String::new() } else { body.to_lowercase() };
+    let m = find_any(body, &lower, q, o, at)?;
+    let term = body[m.clone()].to_lowercase();
+    let start = body[..m.start].rfind('\n').map_or(0, |i| i + 1);
+    let end = body[m.start..].find('\n').map_or(body.len(), |i| m.start + i);
+    let line = &body[start..end];
+    let count = |s: &str| fdl_core::find::find_in(&fdl_core::model::RichText::plain(s), &term).len();
+    let nth = body[..start].split('\n').filter(|l| *l == line).map(count).sum::<usize>() + count(&line[..m.start - start]);
+    Some((term, line.to_string(), nth))
 }
 
 /// Body text from the block holding the first match, with about 16
@@ -125,7 +192,7 @@ fn snippet_text(body: &str, lower: &str, q: &str, o: SearchOptions) -> Option<St
     if q.is_empty() || o.title_only {
         return None;
     }
-    let m = find_opt(body, lower, q, o, 0)?;
+    let m = find_any(body, lower, q, o, 0)?;
     let line_start = body[..m.start].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let before: Vec<(usize, char)> = body[line_start..m.start].char_indices().collect();
     let cut = if before.len() > 16 { line_start + before[before.len() - 16].0 } else { line_start };
@@ -240,9 +307,12 @@ struct Hits {
     options: SearchOptions,
     /// Indices into the entries: title hits, then body hits, each in list order.
     rows: Vec<usize>,
+    /// What the list shows: each row's entry, then its further hits (#467)
+    /// as body offsets ([`more_hits`]).
+    items: Vec<(usize, Option<usize>)>,
     /// The entries left out as twins of others (`SharedStore::twins`).
     twins: Vec<bool>,
-    /// Each row's height in the 界面字体 it was measured in on first render.
+    /// Each item's height in the 界面字体 it was measured in on first render.
     heights: Option<(&'static str, Vec<f32>)>,
 }
 
@@ -271,19 +341,28 @@ impl SearchCache {
         if !matches!(&self.hits, Some(h) if h.generation == self.generation && h.q == q && h.options == o && h.twins == twins) {
             // No toggle on: a plain `contains` on the lowercased text.
             let plain = o == SearchOptions::default();
-            let hit = |text: &str, lower: &str| if plain { lower.contains(q) } else { find_opt(text, lower, q, o, 0).is_some() };
+            let ts = terms(q);
+            let hit = |text: &str, lower: &str, t: &str| if plain { lower.contains(t) } else { find_opt(text, lower, t, o, 0).is_some() };
             let (mut rows, mut body) = (vec![], vec![]);
+            let mut in_title = vec![false; ts.len()];
             for (i, d) in self.docs.iter().enumerate() {
                 // A folder with a 正文 is found as that document (#357), not twice.
                 if entries[i].note.is_some() || twins[i] { continue; }
-                if hit(&d.title, d.title_l()) {
+                // Every term, each in the title or the body (#467).
+                for (k, t) in ts.iter().enumerate() { in_title[k] = hit(&d.title, d.title_l(), t) }
+                if in_title.iter().all(|&b| b) {
                     rows.push(i)
-                } else if !o.title_only && hit(&d.body, d.body_l()) {
+                } else if !o.title_only && ts.iter().zip(&in_title).all(|(t, &b)| b || hit(&d.body, d.body_l(), t)) {
                     body.push(i)
                 }
             }
             rows.extend(body);
-            self.hits = Some(Hits { generation: self.generation, q: q.into(), options: o, rows, twins, heights: None });
+            let mut items = Vec::with_capacity(rows.len());
+            for &i in &rows {
+                items.push((i, None));
+                if !o.title_only { let d = &self.docs[i]; items.extend(more_hits(&d.body, d.body_l(), q, o).into_iter().map(|at| (i, Some(at)))) }
+            }
+            self.hits = Some(Hits { generation: self.generation, q: q.into(), options: o, rows, items, twins, heights: None });
         }
         self.hits.as_mut().unwrap()
     }
@@ -312,9 +391,9 @@ fn min_width(ascii: &mut Option<(&'static str, [f32; 128])>, s: &str, style: &Te
         .sum()
 }
 
-/// `e` is a result for `q` through its body, not its title (see `SearchCache::rows`).
+/// `e` is a result for `q` through its body, not its title alone (see `SearchCache::rows`).
 fn body_hit(e: &Entry, q: &str, o: SearchOptions) -> bool {
-    !q.is_empty() && !o.title_only && find_opt(&e.title, &if o.case { String::new() } else { e.title.to_lowercase() }, q, o, 0).is_none()
+    !q.is_empty() && !o.title_only && !has_all(&e.title, &if o.case { String::new() } else { e.title.to_lowercase() }, q, o)
 }
 
 /// The glyph of a file titled by its name: Markdown, a 画板; else a page.
@@ -401,7 +480,7 @@ pub(crate) fn extra_line(e: &Entry) -> Div {
 /// A result's title (13pt semibold, hits in the link colour), summary and extra line.
 pub(crate) fn result_info(e: &Entry, q: &str, o: SearchOptions, summary: Option<(String, Vec<Range<usize>>)>, width: f32, window: &Window) -> Div {
     let title = display_title(&e.title);
-    let title_hit = find_opt(&title, &if o.case { String::new() } else { title.to_lowercase() }, q, o, 0);
+    let title_hits = find_all(&title, q, o);
     div()
         .flex_1()
         .min_w_0()
@@ -417,7 +496,7 @@ pub(crate) fn result_info(e: &Entry, q: &str, o: SearchOptions, summary: Option<
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .child(ui_text(title).hit(title_hit, crate::design::color::foreground())),
+                .child(ui_text(title).hits(title_hits, crate::design::color::foreground())),
         )
         .children(summary.map(|(text, hits)| div().text_size(px(12.)).line_height(px(20.)).child(summary_text(text, hits, width, window))))
         .child(extra_line(e))
@@ -461,23 +540,26 @@ impl Workspace {
 
     pub(crate) fn pick_search(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         let (q, o) = (self.search_query(cx), self.search_options());
-        let Some((id, body_hit)) = self.search_results(cx).get(row).map(|e| (e.id.clone(), body_hit(e, &q, o))) else { return };
-        // The editor finds its first hit without regard to case.
-        let q = q.to_lowercase();
+        let Some(&(i, at)) = self.search_items(&q).get(row) else { return };
+        let e = &self.entries[i];
+        let id = e.id.clone();
+        // Found in the body: open at that hit, selected (#64) — a further hit's
+        // own (#467), else the first. A title hit opens where the document was
+        // left, as before.
+        let at = at.or_else(|| body_hit(e, &q, o).then_some(0));
+        let anchor = at.and_then(|at| hit_anchor(&e.body, at, &q, o));
         self.close_search(window, cx);
         self.open(&id, window, cx);
         if let Some(ed) = &self.editor {
-            // Found in the body: open at that hit, selected (#64). A title hit
-            // opens where the document was left, as before.
-            if body_hit && self.current.as_deref() == Some(id.as_str()) {
-                ed.update(cx, |e, cx| e.reveal_body_hit(&q, window, cx));
+            if let Some((term, line, nth)) = anchor && self.current.as_deref() == Some(id.as_str()) {
+                ed.update(cx, |e, cx| e.reveal_body_hit(&term, Some((&line, nth)), window, cx));
             }
             { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
         }
     }
 
     pub(crate) fn move_search_sel(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let n = self.search_results(cx).len();
+        let n = self.search_items(&self.search_query(cx)).len();
         if n == 0 { self.search_sel = None; return; }
         let next = match self.search_sel {
             Some(i) => (i as isize + delta).rem_euclid(n as isize) as usize,
@@ -527,6 +609,14 @@ impl Workspace {
         self.search_cache.borrow_mut().rows(&self.entries, q, twins).rows.clone()
     }
 
+    /// What the list shows for `q`, a row per item: each result's entry, and
+    /// for a hit its further hits in the body (#467).
+    fn search_items(&self, q: &str) -> Vec<(usize, Option<usize>)> {
+        if q.is_empty() { return self.search_rows(q).into_iter().map(|i| (i, None)).collect() }
+        let twins = self.store.twins(&self.entries, &self.store.active_top().unwrap_or_default());
+        self.search_cache.borrow_mut().rows(&self.entries, q, twins).items.clone()
+    }
+
     /// Each hit row's height for `q` (not empty): the summary's line count
     /// decides it, so only rows near the view need building.
     fn search_heights(&self, q: &str, window: &Window) -> Vec<f32> {
@@ -540,9 +630,10 @@ impl Workspace {
         let o = *options;
         let hits = hits.as_mut().unwrap();
         let style = summary_style(window);
-        let mut heights = Vec::with_capacity(hits.rows.len());
-        for &i in &hits.rows {
+        let mut heights = Vec::with_capacity(hits.items.len());
+        for &(i, at) in &hits.items {
             let d = &docs[i];
+            if at.is_some() { heights.push(MORE_H); continue }
             heights.push(match snippet_text(&d.body, d.body_l(), q, o) {
                 None => ROW_H,
                 // Clearly wider than a line: two lines, cut by `summary_text` if longer.
@@ -579,7 +670,7 @@ impl Workspace {
             .flex()
             .items_center()
             .rounded(px(ROW_RADIUS))
-            .cursor_pointer()
+            .cursor_default()
             .when(self.search_sel == Some(row), |d| d.bg(Theme::fill_hover()))
             .on_hover(cx.listener(move |w, hovered: &bool, _, cx| {
                 if *hovered && w.search_sel != Some(row) {
@@ -592,6 +683,43 @@ impl Workspace {
             .child(result_info(e, q, o, summary, INFO_W, window))
     }
 
+    /// Item `ix`, a further hit of the entry at `i`, at `at` in its body (#467):
+    /// its line, under the result's text column, opening the page at it.
+    fn search_more_row(&self, i: usize, at: usize, ix: usize, q: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let (text, hits) = hit_line(&self.entries[i].body, at, q, self.search_options());
+        div()
+            .id(("search-more", ix))
+            .flex_none()
+            .h(px(MORE_H))
+            .pr(px(8.))
+            // Under the summary: row padding 12 + icon 24 + 10.
+            .pl(px(46.))
+            .flex()
+            .items_center()
+            .rounded(px(ROW_RADIUS))
+            .cursor_default()
+            .when(self.search_sel == Some(ix), |d| d.bg(Theme::fill_hover()))
+            .on_hover(cx.listener(move |w, hovered: &bool, _, cx| {
+                if *hovered && w.search_sel != Some(ix) {
+                    w.search_sel = Some(ix);
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |w, _, window, cx| w.pick_search(ix, window, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(12.))
+                    .line_height(px(20.))
+                    .text_color(Theme::text_caption())
+                    .child(ui_text(text).hits(hits, crate::design::color::foreground())),
+            )
+    }
+
     pub(crate) fn render_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.search_open {
             return None;
@@ -599,7 +727,7 @@ impl Workspace {
         let q = self.search_query(cx);
         let o = self.search_options();
         let has_text = !self.search.read(cx).text.is_empty();
-        let results = self.search_rows(&q);
+        let results = self.search_items(&q);
         let vh = f32::from(window.viewport_size().height);
         let dialog_h = 630f32.min(vh - 120.).max(200.);
 
@@ -681,8 +809,8 @@ impl Workspace {
             );
         }
         if q.is_empty() {
-            for (ix, &i) in results.iter().enumerate() {
-                list = list.child(self.search_row(i, ix, &q, window, cx));
+            for (ix, &(i, _)) in results.iter().enumerate() {
+                list = list.child(self.search_row(i, ix, &q, window, cx).into_any_element());
             }
         } else {
             // Hits can number thousands: rows away from the view and the
@@ -698,10 +826,13 @@ impl Workspace {
                 // Off screen, it is scrolled to the top or bottom edge.
                 if y0 < top || y1 > top + view { sel = Some((y0 - view, y1 + view)) }
             }
-            for (ix, (&i, &h)) in results.iter().zip(&heights).enumerate() {
+            for (ix, (&(i, at), &h)) in results.iter().zip(&heights).enumerate() {
                 let near = |(a, b): (f32, f32)| y + h > a && y < b;
                 list = if near((top - 100., top + view + 100.)) || sel.is_some_and(near) {
-                    list.child(self.search_row(i, ix, &q, window, cx).into_any_element())
+                    match at {
+                        Some(at) => list.child(self.search_more_row(i, at, ix, &q, cx).into_any_element()),
+                        None => list.child(self.search_row(i, ix, &q, window, cx).into_any_element()),
+                    }
                 } else {
                     list.child(div().flex_none().h(px(h)).into_any_element())
                 };
@@ -756,7 +887,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchCache, SearchOptions, body_hit, find_all, snippet};
+    use super::{SearchCache, SearchOptions, body_hit, find_all, hit_anchor, hit_line, more_hits, snippet};
     use crate::store::Entry;
 
     fn entry(id: &str, title: &str, body: &str) -> Entry {
@@ -890,5 +1021,58 @@ mod tests {
         // Switching back gives the plain hits again, not a stale cache.
         cache.options = SearchOptions::default();
         assert_eq!(cache.rows(&entries, "rust", vec![false; entries.len()]).rows, [0, 2, 1, 3]);
+    }
+
+    /// Words set apart are each to be found, in the title or the body, not
+    /// side by side; CJK written without spaces is still one term (#467).
+    #[test]
+    fn every_term_is_found_somewhere() {
+        let entries = vec![
+            entry("a", "Rust notes", "the borrow checker"),
+            entry("b", "Plans", "learn rust, then write notes"),
+            entry("c", "rust", "nothing else"),
+            entry("d", "笔记", "搜索功能的说明"),
+            entry("e", "Notes and Rust", ""),
+        ];
+        let mut cache = SearchCache::default();
+        let rows = |cache: &mut SearchCache, q: &str| cache.rows(&entries, q, vec![false; entries.len()]).rows.clone();
+        // Both in the title ranks first; one in the title and one in the body still counts.
+        assert_eq!(rows(&mut cache, "rust notes"), [0, 4, 1]);
+        assert_eq!(rows(&mut cache, "notes  rust notes"), [0, 4, 1]);
+        assert_eq!(rows(&mut cache, "rust borrow"), [0]);
+        assert_eq!(rows(&mut cache, "rust missing"), Vec::<usize>::new());
+        assert_eq!(rows(&mut cache, "搜索功能"), [3]);
+        assert_eq!(rows(&mut cache, "笔记 说明"), [3]);
+        assert!(body_hit(&entries[0], "rust borrow", SearchOptions::default()));
+        assert!(!body_hit(&entries[4], "rust notes", SearchOptions::default()));
+        cache.options = TITLE;
+        assert_eq!(rows(&mut cache, "rust notes"), [0, 4]);
+        // Every term is lit in a summary, the first found leading it.
+        let (s, r) = snippet("x\nlearn rust, then write notes", "notes rust", SearchOptions::default()).unwrap();
+        assert_eq!(r.iter().map(|r| &s[r.clone()]).collect::<Vec<_>>(), ["rust", "notes"]);
+    }
+
+    /// A result lists the hits on later lines, up to three, each line once,
+    /// and each opens at its own place (#467).
+    #[test]
+    fn further_hits_are_listed_and_found_again() {
+        let d = SearchOptions::default();
+        let body = "an apple here, apple there\nno fruit\nApple pie\npear\nbig apple\napple\napple again";
+        let more = more_hits(body, &body.to_lowercase(), "apple", d);
+        assert_eq!(more.iter().map(|&at| &body[at..at + 5]).collect::<Vec<_>>(), ["Apple", "apple", "apple"]);
+        let (text, hits) = hit_line(body, more[1], "apple", d);
+        assert_eq!((text.as_str(), hits.len(), hits[0].clone()), ("big apple", 1, 4..9));
+        let long = format!("{}apple", "字".repeat(30));
+        let (text, hits) = hit_line(&long, long.find("apple").unwrap(), "apple", d);
+        assert!(text.starts_with('…') && text.chars().count() == 22 && hits.len() == 1);
+        assert!(more_hits("apple apple", "apple apple", "apple", d).is_empty());
+        // Two terms: the next line with either.
+        assert_eq!(more_hits("rust\nnone\nnotes", "rust\nnone\nnotes", "notes rust", d), [10]);
+        // A hit's place: its line, and the hits before it on lines reading the same.
+        let body = "Apple pie\nan apple, apple\nAPPLE PIE\nan apple, apple";
+        assert_eq!(hit_anchor(body, 0, "apple", d), Some(("apple".into(), "Apple pie".into(), 0)));
+        assert_eq!(hit_anchor(body, 20, "apple", d), Some(("apple".into(), "an apple, apple".into(), 1)));
+        assert_eq!(hit_anchor(body, 26, "pie", d), Some(("pie".into(), "APPLE PIE".into(), 0)));
+        assert_eq!(hit_anchor(body, 46, "apple", d), Some(("apple".into(), "an apple, apple".into(), 3)));
     }
 }

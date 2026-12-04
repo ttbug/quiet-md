@@ -79,7 +79,7 @@ impl Toast {
             .when(self.close, |d| {
                 let close = close.clone();
                 d.child(div().id(("toast-close", id as usize)).absolute().top(px(-6.)).left(px(-6.)).size(px(20.)).rounded_full().flex().items_center().justify_center()
-                    .bg(color::popover()).border_1().border_color(color::border()).cursor_pointer().hover(|d| d.bg(color::muted()))
+                    .bg(color::popover()).border_1().border_color(color::border()).cursor_default().hover(|d| d.bg(color::muted()))
                     .child(icon("x", 12., color::foreground()))
                     .on_click(move |_, window, cx| { cx.stop_propagation(); if let Some(c) = &close { c(window, cx) } }))
             })

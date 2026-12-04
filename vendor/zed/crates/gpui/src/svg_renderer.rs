@@ -194,7 +194,14 @@ impl SvgRenderer {
                         }
                     }
 
-                    default_fallback_selection(ch, fonts, db)
+                    // quiet.md: never macOS's LastResort, which has a box for every
+                    // code point. By face order it came before Apple Color Emoji for
+                    // pictographs such as 🖥, and once in the text's font list it
+                    // drew every later character (CJK included) as a box too. With
+                    // it skipped, a character no font has is one box from the base font.
+                    let mut skip = fonts.to_vec();
+                    skip.extend(db.faces().filter(|f| f.families.iter().any(|(n, _)| n == ".LastResort")).map(|f| f.id));
+                    default_fallback_selection(ch, &skip, db)
                 };
                 let Some(fontdb) = enriched_fontdb.get() else {
                     return select(fonts);

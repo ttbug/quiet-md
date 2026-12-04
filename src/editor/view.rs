@@ -679,7 +679,7 @@ impl Editor {
         self.cat_generation = None;
         self.cat_width.0 = None;
         self.ro_doc = self.read_only.then(|| self.core.doc.clone());
-        self.vim = Default::default();
+        self.vim.reset_for_document();
         (self.which_key.0, self.which_key.1) = (false, None);
         self.follow_open_board(board_at, cx);
         self.refresh_find(false, cx);
@@ -1405,7 +1405,8 @@ impl Editor {
             Mark::Code => (|m| m.code, |m, v| m.code = v),
         };
         if let Some(ids) = self.whole_blocks() {
-            let all = ids.iter().all(|id| self.core.text_of(*id).is_none_or(|t| t.all_marks(0..t.len(), get)));
+            // Code takes no marks (`apply_marks_to_blocks`), so it has no say in whether they're all on.
+            let all = ids.iter().filter(|id| !self.core.is_code(**id)).all(|id| self.core.text_of(*id).is_none_or(|t| t.all_marks(0..t.len(), get)));
             if all {
                 self.core.apply_marks_to_blocks(&ids, move |m| set(m, false));
             } else {
@@ -1883,6 +1884,7 @@ impl Editor {
         } else {
             self.core.backspace_to_title = crate::settings::prefs().backspace_to_title;
             self.core.backspace();
+            self.vim.note_inserted_key(fdl_core::editor::vim::InsertKey::Backspace);
         }
         self.toolbar_hidden = true;
         self.changed(window, cx);
@@ -1989,9 +1991,11 @@ impl Editor {
             let indent: String = text[line_start..h.offset].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
             self.core.break_coalescing();
             self.core.insert_text(&format!("\n{indent}"));
+            self.vim.note_inserted_text(&format!("\n{indent}"));
             self.core.break_coalescing();
-        } else if !self.core.markdown_enter_shortcut() {
-            self.core.enter();
+        } else {
+            if !self.core.markdown_enter_shortcut() { self.core.enter(); }
+            self.vim.note_inserted_key(fdl_core::editor::vim::InsertKey::Enter);
         }
         self.changed(window, cx);
     }

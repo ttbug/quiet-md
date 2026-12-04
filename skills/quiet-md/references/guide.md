@@ -47,7 +47,7 @@ judgement on the previous result.
 ## Commands
 
 ```
-quiet ls [FOLDER] [-r] [--kind doc|md|board|table|folder]
+quiet ls [FOLDER] [-r] [--kind doc|md|board|table|folder] [--sort path|place|modified|created|title]   place: the sidebar's order
 quiet find WORDS… [--in FOLDER] [--limit N]    documents holding every word, best first, with matching blocks
 quiet outline DOC                              headings with refs and section sizes; rev
 quiet read DOC[#REF] [--section|--no-heading] [--as md|text|xml|json] [--max-chars N]   the body (the title is the document's name); 40000 chars by default, 0: all
@@ -56,22 +56,33 @@ quiet links DOC                                @mentions out of DOC and into it
 quiet path DOC|FOLDER [--relative]             the file or folder on disk (what Quiet's 复制路径 copies); every command takes it back as DOC
 quiet check                                    unreadable files, broken links, empty pages, unused assets
 
-quiet new TITLE [--in FOLDER] [--md TEXT|-] [--kind doc|md|board|table] [--fields A,B | --csv TEXT|-]
+quiet new TITLE [--in FOLDER | --child-of DOC] [--md TEXT|-] [--kind doc|md|board|table] [--fields A,B | --csv TEXT|-]
 quiet mkdir NAME [--in FOLDER]
 quiet insert DOC [--after|--before|--into|--end-of REF | --start | --end] --md TEXT|-
 quiet replace DOC#REF [--section] --md TEXT|-
 quiet delete DOC#REF [--section]
 quiet move DOC#REF --after|--before|--into|--end-of REF | --start | --end [--section]
 quiet set DOC#REF [--text TEXT] [--done|--undone] [--kind text|h1..h9|bullet|ordered|todo|quote|code] [--seq-auto|--no-seq-auto]
-quiet rename DOC TITLE
-quiet mv DOC FOLDER          (within the document's top folder; its name alone: its top)
-quiet rm DOC                 to the trash (kept 30 days)
-quiet duplicate DOC [TITLE]  a copy beside it ("<title> 副本")
-quiet pin|unpin DOC          the sidebar's 置顶 list
+              [--align left|center|right] [--bg COLOR] [--color COLOR] [--highlight COLOR]   none clears
+quiet replace-text DOC FIND WITH [--regex]   every hit, any case, one change ($1 with --regex)
+quiet tidy-spacing DOC       a space between Chinese and Latin letters or digits
+ITEM below is a document, or a folder written with a trailing slash (工作/项目/):
+quiet rename ITEM TITLE
+quiet mv ITEM… FOLDER        (into another top folder too; its name alone: its top)
+quiet mv ITEM --before ITEM | --after ITEM | --start | --end [--in FOLDER]   the sidebar's order
+quiet rm ITEM…               to the trash (kept 30 days unless `quiet settings` says otherwise)
+quiet duplicate ITEM [TITLE] a copy beside it ("<title> 副本")
+quiet pin|unpin ITEM…        the sidebar's 置顶 list
+quiet info ITEM              where, created/modified, words, characters, size, versions
+quiet props DOC [--icon EMOJI|none] [--cover FILE|none] [--width standard|wide|full]
+              [--reading on|off] [--refs on|off] [--outline on|off] [--info-row off|created,modified]
+quiet convert DOC --to md|doc [--force]      error confirm lists what would be lost
+quiet export DOC --to FILE.md [--all] [--force]   --all: pictures and files in FILE.assets/; a board: FILE.svg
 
 quiet folders                the folders the app's sidebar lists (name, path, key, default)
 quiet folders add PATH [--force]     open a folder there, where it is (nothing copied)
 quiet folders remove NAME|PATH|KEY   off the sidebar; its files stay
+quiet folders rename NAME NEW | quiet folders order NAME…   rename on disk; put first, in this order
 quiet open DOC[#REF]         show it in the app, scrolled to that block and selected (launches the app)
 quiet open --folder FOLDER | --trash   a folder's page, or the trash;  quiet new … --open: open what it made
 
@@ -80,26 +91,42 @@ quiet table DOC[#REF] [--table T] [--view V] [--where 'FIELD OP VALUE']… [--an
 quiet table add DOC[#REF] --set Field=Value … | --rows JSON|-
 quiet table update DOC[#REF] ROW --set Field=Value … | --rows JSON|-   (or --where COND… --set …)
 quiet table delete DOC[#REF] ROW… | --where COND…
+quiet table duplicate DOC ROW… | quiet table move DOC ROW… --before ROW|--after ROW|--to N|start|end
 quiet table import DOC (--csv FILE|- | --rows JSON|-) [--create-fields]
 quiet table field add DOC NAME --type T [--options A,B] [--formula EXPR] [--link TABLE] [--lookup LINK.FIELD] [--format F] [--after F]
 quiet table field change DOC NAME [--name N] [--type T] [--add-option X] [--remove-option X] [--rename-option OLD=NEW] …
-quiet table field rename DOC NAME NEW | quiet table field delete DOC NAME…
+quiet table field rename DOC NAME NEW | quiet table field delete DOC NAME… | quiet table field duplicate DOC NAME
 quiet table view DOC | view add DOC NAME [--kind K] | view set DOC NAME … | view rename DOC NAME NEW | view delete DOC NAME
 quiet table new DOC NAME [--fields A,B] | quiet table rename DOC NAME NEW | quiet table remove DOC NAME [--force]
 quiet board DOC[#REF] [--full]
 quiet board add DOC[#REF] --elements JSON|- [--replace]
 quiet board rm DOC[#REF] ID…
+quiet board set DOC ID… [--x N] [--y N] [--stroke #hex] [--fill #hex|none] [--opacity 0-100] [--link URL|none]
+quiet board duplicate|front|back|forward|backward|group|ungroup|lock|unlock DOC ID…
+quiet board align DOC left|right|top|bottom|center|middle ID… | board distribute DOC x|y ID… | board flip DOC x|y ID…
 
 quiet history DOC [VERSION]  versions kept (1 = newest), or what changed since one
 quiet restore DOC VERSION    put DOC back as it was (undoable: the current text is kept first)
+quiet history save DOC [--label NAME] | history label DOC VERSION [NAME] | history delete DOC VERSION… | history copy DOC VERSION [TITLE]
 quiet trash                  what is in the trash
-quiet untrash NAME           bring a document back
-quiet import FILE… [--in FOLDER]   .md/.txt, .xml, .csv/.tsv (as a 数据库), .excalidraw
+quiet trash purge NAME… --force | quiet trash empty --force   delete for good
+quiet untrash NAME…          bring documents and folders back
+quiet import PATH… [--in FOLDER]   .md/.txt, .xml, .csv/.tsv (as a 数据库), .excalidraw; a folder of notes
+                             (Obsidian, Typora…) with its folders; 思源笔记 (workspace, notebook, .sy.zip)
+quiet settings [--trash-days N] [--history-limit N]   days the trash keeps things, versions kept
+quiet assets | quiet assets clean [NAME…]   pictures and files no document uses
 quiet guide import [--in FOLDER] [--lang zh|en]   Quiet's 开始指南 as a new folder
 
 quiet run [FILE|-] [-e CODE] [--timeout SECS]
 quiet call OP [JSON]         any operation by name, as run's lib calls it
+quiet batch [JSON|-]         [{"op": NAME, "args": {…}}, …] as one commit: one fails, none is written
 ```
+
+For programs: `--json` (or `--format json`) prints one JSON object; an error
+goes to stderr as `{"error": {"code", "message", "hint"}}`. Exit codes: 0
+done; 2 usage, bad_args; 3 not_found, ambiguous, stale_ref; 4 stale_rev,
+conflict; 1 the rest (io, confirm: add --force, exists, bad_kind…). Fields
+are only ever added.
 
 Every write takes `--dry-run` (print what would change, write nothing) and
 `--expect-rev REV`. New content is Markdown: headings, lists, `- [ ]` todos,
@@ -125,8 +152,8 @@ one document has works without the top folder; one that several have is
 keys; a key works as the first part instead of the name. New documents,
 folders and imports go into the `--in` folder, else the first top folder,
 and the output's path says where. Each top folder keeps its own trash and
-versions; moving a document to another one is not supported
-(`cross_folder`). Global options: `--library DIR` (that folder on its own,
+versions; `mv` into another one moves the files over, mentions still
+working. Global options: `--library DIR` (that folder on its own,
 paths starting in it, not the app's list) and `--json` (every field, for
 parsing).
 
@@ -209,7 +236,10 @@ Top-level `await` and `return` work; a returned value is printed. `help()` and
 - `lib.create(title, {folder, md, kind, fields, csv})` → `Doc` (a table: `{path}`), written when the script ends
 - `lib.mkdir(name, {folder})`
 - `lib.check()` → `{documents, issues: [{path, code, message}]}`
-- `lib.trash()` → `[{id, title, folder, deleted}]`; `lib.untrash(name)`
+- `lib.trash()` → `[{id, title, folder, deleted}]`; `lib.untrash(name)`; `lib.purge(name | "all", {force})`
+- `lib.rename(path, title)`, `lib.move(path, folder, {before, after, to})`, `lib.remove(path)`, `lib.pin(path, on = true)`, `lib.duplicate(path, title?)` — documents and folders (`"工作/项目/"`) alike, applied when the script ends
+- `lib.info(path)` → `{path, id, kind, folder, created, modified, words?, chars?, size?, versions?, documents?, disk}`
+- `lib.settings({folder, trashDays, historyLimit})` → `{folders: [{folder, trash_days, history_limit}], quick_note_folder}`; `lib.unusedAssets()` → `[{path, size}]`
 - `lib.call(op, args)` → any operation, as `quiet call`; `load` is the one `lib.doc` uses (a document's path, title, rev… loaded into the script). It used to be called `open`, a name that still works for one more version, with a warning; `quiet open` is something else: it shows a document in the app
 - `doc.path`, `doc.title`, `doc.kind`, `doc.rev`, `doc.block_count`
 - `doc.outline()` → `{headings: [{ref, level, seq_auto, text, chars}], top?, chars, …}`
@@ -220,16 +250,20 @@ Top-level `await` and `return` work; a returned value is printed. `help()` and
 - `doc.append(md)`, `doc.prepend(md)`
 - `doc.replace(ref, md, {section})`, `doc.remove(ref, {section})`, `doc.move(ref, where, {section})`
 - `doc.setText(ref, text)` (inline Markdown), `doc.setDone(ref, done = true)`, `doc.setKind(ref, kind)`
-- `doc.rename(title)`, `doc.moveTo(folder)`, `doc.trash()`, `doc.duplicate(title?)`, `doc.pin(on = true)` — applied when the script ends
+- `doc.rename(title)`, `doc.moveTo(folder, {before, after, to: "start"|"end"})`, `doc.trash()`, `doc.duplicate(title?)`, `doc.pin(on = true)` — applied when the script ends
+- `doc.style(ref, {align, bg, color, highlight})`; `doc.replaceText(find, with, {regex})` → count; `doc.tidySpacing()` → spaces added
+- `doc.info()`; `doc.props({icon, cover, coverX, coverY, width, reading, refs, outline, infoRow})` → the settings (no argument: just read); `doc.convert("md"|"doc", {force})`
 - `doc.links()` → `{out: [{to, broken, text}], back: [{from, title, text}]}` (out: as edited in this script; back: as on disk)
 - `doc.table({at, table, view, where, any, sort, group, fields, stats, as, limit, offset})` → `{fields, schema, views, tables, total, rows: [{_id, field: text}], groups?, stats?, text?}` (every value is a string: `Number(r.评分)` to compare; `where`: `"状态 = 在读"`, `{field, op, value}` or a list; `sort`/`group`: `"F:desc"` or a list; `as: "csv"|"md"` gives `text`)
 - `doc.addRows([{field: value}], {at, table})` → `["r13", …]`; `doc.updateRow(row, {field: value})`; `doc.updateRows([{_id, field: value}])`; `doc.deleteRows(rows)`
 - `doc.updateWhere(where, {field: value}, {any, view})` → ids; `doc.deleteWhere(where)` → `["r3 三体", …]`; `doc.importRows([{field: value}] or csvText, {createFields})`
 - `doc.addField(name, type, {options, formula, link, lookup, rollup, format, after, twoWay})`; `doc.changeField(name, {name, type, options, addOptions, removeOptions, renameOptions: {old: new}, formula, format})` → `{converted, lost, lost_rows}`; `doc.deleteFields(names)`
 - `doc.views()` → `[{name, kind, where, sort, group, hidden, stats, rows}]`; `doc.addView(name, {kind})`; `doc.setView(name, {where, any, sort, group, hide, show, order, stack, date, end, stats: {field: stat}, clear})`; `doc.renameView(name, to)`; `doc.deleteView(name)`
+- `doc.duplicateRows(rows)` → new ids; `doc.moveRows(rows, {before, after, to})`; `doc.duplicateField(name)` → its name
 - `doc.addTable(name, {fields, csv})`; `doc.renameTable(name, to)`; `doc.removeTable(name, {force})` (each table op takes `{table}` to pick a table of the file)
 - `doc.board({at, full})` → `{elements, bounds}`; `doc.addToBoard(skeletons, {at, replace})` → ids; `doc.removeFromBoard(ids)`
-- `doc.history(version?)` → `{versions}` or `{diff}`; `doc.restore(version)`
+- `doc.boardAction(action, ids)` (action: duplicate, front, back, forward, backward, group, ungroup, align-left…middle, distribute-x|y, flip-x|y, lock, unlock); `doc.setOnBoard(ids, {x, y, stroke, fill, opacity, link})`
+- `doc.history(version?)` → `{versions}` or `{diff}`; `doc.restore(version)`; `doc.saveVersion(label?)`, `doc.labelVersion(v, label)`, `doc.deleteVersions(vs)`, `doc.copyVersion(v, title?)`
 - `console.log(...)` / `print(...)`: objects print as JSON
 
 Wherever a ref is taken, a block object or its id works too; wherever a row

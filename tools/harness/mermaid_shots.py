@@ -37,6 +37,9 @@ DIAGRAMS = [
 EXTRA = [
     ("A syntax error", "flowchart TD\n  A --> B[[[ oops"),
     ("A type Quiet does not draw", "sankey-beta\n  A,B,10"),
+    ("Only the header", "flowchart TD"),
+    ("Emoji in labels", "flowchart LR\n  A[🖥️ 服务器] --> B[👩‍💻 开发者] --> C[🇨🇳 #️⃣ 完成 ✅]"),
+    ("A long flowchart", "flowchart LR\n  " + " --> ".join(f"S{i}[Step number {i}]" for i in range(12))),
 ]
 
 

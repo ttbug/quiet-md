@@ -13,11 +13,15 @@ pub fn global_key() -> String { saved("global").unwrap_or_else(|| GLOBAL_DEFAULT
 pub const LAST_ID: &str = "global-last";
 pub const LAST_DEFAULT: &str = "cmd-alt-space";
 pub fn last_key() -> String { saved(LAST_ID).unwrap_or_else(|| LAST_DEFAULT.into()) }
+/// 显示 / 隐藏 Quiet from anywhere (#408): its id in the shortcuts file; no key until one is set.
+pub const TOGGLE_ID: &str = "global-toggle";
+pub const TOGGLE_DEFAULT: &str = "";
+pub fn toggle_key() -> String { saved(TOGGLE_ID).unwrap_or_else(|| TOGGLE_DEFAULT.into()) }
 fn saved(id: &str) -> Option<String> {
     fdl_core::vfs::read(path()).ok().and_then(|b| serde_json::from_slice::<BTreeMap<String,String>>(&b).ok()).and_then(|m| m.get(id).cloned())
 }
 /// The system-wide hotkeys: one stroke, kept apart from the app's.
-fn is_global(id: &str) -> bool { id == "global" || id == LAST_ID }
+fn is_global(id: &str) -> bool { id == "global" || id == LAST_ID || id == TOGGLE_ID }
 /// The host OS, the way GPUI spells keystrokes for it ("cmd-", "win-", "super-").
 pub const HOST_OS: OperatingSystem = if cfg!(target_os = "macos") { OperatingSystem::Mac } else if cfg!(target_os = "windows") { OperatingSystem::Windows } else { OperatingSystem::Linux };
 pub fn parse_key(stroke: &str) -> Result<Keystroke, InvalidKeystrokeError> { Keystroke::parse_with_os(stroke, HOST_OS) }
@@ -106,6 +110,18 @@ fn load(keys: &str, like: &KeyBinding) -> Option<KeyBinding> {
 mod tests {
     use super::{migrate_quick_switch, pc_binding, store, stored, unparse};
     use std::collections::BTreeMap;
+    /// #408: 显示 / 隐藏 Quiet is a global key of one stroke with none by default; a key set is kept.
+    #[test]
+    fn show_hide_quiet_has_no_key_until_set() {
+        use super::{is_global, TOGGLE_DEFAULT, TOGGLE_ID};
+        assert!(is_global(TOGGLE_ID) && TOGGLE_DEFAULT.is_empty());
+        let mut custom = BTreeMap::new();
+        assert_eq!(stored(&custom, TOGGLE_ID, TOGGLE_DEFAULT), "");
+        store(&mut custom, TOGGLE_ID, "ctrl-alt-q", TOGGLE_DEFAULT);
+        assert_eq!(stored(&custom, TOGGLE_ID, TOGGLE_DEFAULT), "ctrl-alt-q");
+        store(&mut custom, TOGGLE_ID, "", TOGGLE_DEFAULT);
+        assert!(custom.is_empty());
+    }
     #[test]
     fn a_cleared_key_is_off_until_reset() {
         let mut custom = BTreeMap::new();
@@ -429,6 +445,7 @@ fn migrate_quick_switch(custom: &mut BTreeMap<String, String>, quick_hotkey: boo
 fn default_key(s: &Shortcuts, id: &str) -> String {
     if id == "global" { return GLOBAL_DEFAULT.into(); }
     if id == LAST_ID { return LAST_DEFAULT.into(); }
+    if id == TOGGLE_ID { return TOGGLE_DEFAULT.into(); }
     if id.ends_with("::NewDoc") { return if cfg!(not(target_os = "macos")) { "ctrl-n" } else { "cmd-n" }.into(); }
     s.base.iter().find(|b| b.action().name() == id).map(|b| b.keystrokes().iter().map(unparse).collect::<Vec<_>>().join(" ")).unwrap_or_default()
 }
@@ -453,7 +470,7 @@ pub fn rows(cx: &App) -> Vec<(String, String, String)> {
         }
     }
     rows.sort_by_key(|r| r.0);
-    [("global".to_string(), tr("全局快速新建笔记窗口", "Quick note from anywhere").to_string(), global_key()), (LAST_ID.to_string(), tr("打开上次使用的文档", "Open last used document").to_string(), key_of(cx, LAST_ID))]
+    [("global".to_string(), tr("全局快速新建笔记窗口", "Quick note from anywhere").to_string(), global_key()), (LAST_ID.to_string(), tr("打开上次使用的文档", "Open last used document").to_string(), key_of(cx, LAST_ID)), (TOGGLE_ID.to_string(), tr("显示 / 隐藏 Quiet", "Show / hide Quiet").to_string(), key_of(cx, TOGGLE_ID))]
         .into_iter().filter(|_| cfg!(target_os = "macos"))
         .chain(rows.into_iter().map(|(_, id, t, k)| (id, t, k))).collect()
 }
@@ -525,12 +542,16 @@ fn change(id: &str, key: Option<String>, cx: &mut App) -> anyhow::Result<()> {
         if id != LAST_ID {
             anyhow::ensure!(!overlaps(&parsed, &sequence(last)?), tr("与全局打开上次文档的快捷键冲突，请先修改那一项", "Change the shortcut for opening the last document first"));
         }
+        let toggle = s.custom.get(TOGGLE_ID).map(String::as_str).unwrap_or(TOGGLE_DEFAULT);
+        if id != TOGGLE_ID {
+            anyhow::ensure!(!overlaps(&parsed, &sequence(toggle)?), tr("与全局显示 / 隐藏 Quiet 的快捷键冲突，请先修改那一项", "Change the shortcut for showing and hiding Quiet first"));
+        }
     }
     for other in conflicts(s, id, &key) { custom.insert(other, String::new()); }
     // Empty means explicitly unbound, rather than falling back to the default.
     store(&mut custom, id, &key, &default_key(s, id));
     let old = stored(&s.custom, id, &default_key(s, id));
-    let set = |key: &str, cx: &mut App| match id { "global" => crate::quick_note::set_hotkey(key, cx), LAST_ID => crate::quick_note::set_last_hotkey(key, cx), _ => Ok(()) };
+    let set = |key: &str, cx: &mut App| match id { "global" => crate::quick_note::set_hotkey(key, cx), LAST_ID => crate::quick_note::set_last_hotkey(key, cx), TOGGLE_ID => crate::quick_note::set_toggle_hotkey(key, cx), _ => Ok(()) };
     // a global key is registered while it has one, let go when cleared
     set(&key, cx)?;
     if let Err(e) = write(&custom) { let _ = set(&old, cx); return Err(e); }
@@ -581,6 +602,8 @@ impl Workspace {
         for other in conflicts(&defaults, "global", &global_key) { custom.insert(other, String::new()); }
         let last_key = custom.get(LAST_ID).map(String::as_str).unwrap_or(LAST_DEFAULT).to_string();
         for other in conflicts(&defaults, LAST_ID, &last_key) { custom.insert(other, String::new()); }
+        let toggle_key = custom.get(TOGGLE_ID).map(String::as_str).unwrap_or(TOGGLE_DEFAULT).to_string();
+        for other in conflicts(&defaults, TOGGLE_ID, &toggle_key) { custom.insert(other, String::new()); }
         match write(&custom) {
             Ok(()) => { cx.global_mut::<Shortcuts>().custom = custom; self.shortcut_error = None; }
             Err(e) => self.shortcut_error = Some((String::new(), e.to_string())),
@@ -681,8 +704,9 @@ impl Workspace {
         // The system-wide shortcuts, laid out as the rest: a cleared key is off (not registered).
         let global = global_key();
         let last = key_of(cx, LAST_ID);
+        let toggle = key_of(cx, TOGGLE_ID);
         let matches = |zh: &str, en: &str, key: &str| q.is_empty() || [zh.to_lowercase(), en.to_lowercase(), key.to_lowercase()].iter().any(|s| s.contains(&q));
-        let show_global = cfg!(target_os = "macos") && (matches("快速新建笔记", "Quick note", &pretty(&global)) || matches("打开上次使用的文档", "Open last used document", &pretty(&last)));
+        let show_global = cfg!(target_os = "macos") && (matches("快速新建笔记", "Quick note", &pretty(&global)) || matches("打开上次使用的文档", "Open last used document", &pretty(&last)) || matches("显示 / 隐藏 Quiet", "Show / hide Quiet", &pretty(&toggle)));
         let empty = empty && !show_global;
         let global_row = |id: &'static str, n: u32, title: &'static str, key: String, default: &'static str, cx: &mut Context<Self>| {
             let recording = self.shortcut_recording.as_deref() == Some(id);
@@ -702,6 +726,8 @@ impl Workspace {
         let global_group = crate::settings::group("shortcuts-global", Some(tr("全局", "Global")), vec![
             global_row("global", 1, tr("快速新建笔记", "Quick note"), global, GLOBAL_DEFAULT, cx),
             global_row(LAST_ID, 2, tr("打开上次使用的文档", "Open last used document"), last, LAST_DEFAULT, cx),
+            // #408: brings Quiet to the front, or hides it when it is in front; no key by default.
+            global_row(TOGGLE_ID, 3, tr("显示 / 隐藏 Quiet", "Show / hide Quiet"), toggle, TOGGLE_DEFAULT, cx),
         ]);
         div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap))
             .children(general_error.map(|e| div().px(px(4.)).text_size(px(12.)).line_height(px(18.)).text_color(Theme::danger()).child(e)))

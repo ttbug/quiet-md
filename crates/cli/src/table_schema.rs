@@ -210,6 +210,17 @@ impl Session {
         Ok(out)
     }
 
+    /// 复制字段: right after it, named `… 副本`, its cells copied where its type allows.
+    pub(crate) fn table_field_duplicate(&mut self, a: &Value) -> R<Value> {
+        let (k, tid) = self.open_table(a)?;
+        let fid = field_of(self.tab(k, tid), need(a, "field")?)?.id;
+        let made = self.tables[k].doc.duplicate_field(tid, fid).ok_or_else(|| fail("not_found", "no such field"))?;
+        let t = self.tab(k, tid);
+        let (name, ty) = t.field(made).map(|f| (f.name.clone(), f.ty.key().to_string())).unwrap_or_default();
+        self.tables[k].log.push(format!("+ field {name} (a copy)"));
+        Ok(json!({ "src": self.tables[k].src, "added": name, "type": ty }))
+    }
+
     pub(crate) fn table_field_delete(&mut self, a: &Value) -> R<Value> {
         let (k, tid) = self.open_table(a)?;
         let t = self.tab(k, tid);

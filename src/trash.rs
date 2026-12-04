@@ -652,7 +652,7 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .cursor_pointer()
+                            .cursor_default()
                             .on_click(cx.listener(|w, _, _, cx| {
                                 if let Some(Confirm::Refs { no_ask, .. }) = &mut w.confirm {
                                     *no_ask = !*no_ask;

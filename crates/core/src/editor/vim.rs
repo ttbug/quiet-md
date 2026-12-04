@@ -1,7 +1,7 @@
 //! GUI-independent Vim state machine, motions, operators, text objects and
 //! Flash jump target allocation, operating solely through [`Core`].
 
-use super::core::{next_grapheme, prev_grapheme, Core, DropPlace, EditKind, Pos, Selection, TITLE};
+use super::core::{next_grapheme, prev_grapheme, Core, DropPlace, EditKind, Pos, Seg, Selection, TITLE};
 use crate::model::{Block, BlockKind, RichText};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -167,26 +167,73 @@ enum Motion {
     ParagraphNext,
     HeadingPrev,
     HeadingNext,
-    FindChar(FindKind, char),
+    /// `f` `F` `t` `T`; `true` when repeated by `;` / `,` (a `t` then skips the match it stands before).
+    FindChar(FindKind, char, bool),
+    /// `{count}G` / `{count}gg`: that line, a block being one.
+    GotoLine(usize),
 }
 
+/// What Insert typed, keystroke by keystroke, for `.` and a count (`3ia<Esc>`).
+#[derive(Clone, Debug, PartialEq)]
+enum Typed {
+    Text(String),
+    Enter,
+    Backspace,
+}
+
+/// The keys of Insert the editor (not Vim) handles that `.` repeats too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertKey {
+    Enter,
+    Backspace,
+}
+
+/// How much a Visual operator took, for `.` to take as much from the caret (`:help visual-repeat`):
+/// whole lines, characters in one line, or lines with the last one up to a column (in characters).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Region {
+    Lines(usize),
+    Chars(usize),
+    Span { lines: usize, end_col: usize },
+}
+
+/// What began a change: Normal keys (counts left out) or a Visual operator.
 #[derive(Clone, Debug)]
-enum LastChange {
+enum Opener {
     Keys(Vec<VimKey>),
-    Insert { opener: Vec<VimKey>, inserted: String },
+    Visual(Operator, Region),
+}
+
+/// The last change, for `.`: its opener, its count and what it typed in Insert.
+#[derive(Clone, Debug)]
+struct Change {
+    opener: Opener,
+    count: Option<usize>,
+    typed: Option<Vec<Typed>>,
+}
+
+/// The Insert going on: what began it, and how many times Esc puts in what is typed (`3i`).
+#[derive(Clone, Debug)]
+struct InsertRec {
+    opener: Opener,
+    count: Option<usize>,
+    repeat: usize,
+    typed: Vec<Typed>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct VimState {
     pub mode: VimMode,
     pub count: Option<usize>,
+    /// The count typed before the operator (`2d3w`: 2); the two multiply.
+    pub op_count: Option<usize>,
     pub pending_op: Option<Operator>,
     pub pending_prefix: Option<PendingPrefix>,
     pub last_find: Option<(FindKind, char)>,
     pub register: Register,
     pub flash: FlashState,
-    last_change: Option<LastChange>,
-    recording_insert: Option<(Vec<VimKey>, String)>,
+    last_change: Option<Change>,
+    insert: Option<InsertRec>,
     replaying: bool,
     /// Keys buffered for the current Normal command (used to capture repeatable edits).
     cmd_buf: Vec<VimKey>,
@@ -229,9 +276,16 @@ impl VimState {
 
     pub fn clear_pending(&mut self) {
         self.count = None;
+        self.op_count = None;
         self.pending_op = None;
         self.pending_prefix = None;
         self.cmd_buf.clear();
+    }
+
+    /// Another document in the editor: Normal with nothing pending. The register, the last `f`
+    /// and the last change stay, as Vim's do across buffers.
+    pub fn reset_for_document(&mut self) {
+        *self = VimState { register: std::mem::take(&mut self.register), last_find: self.last_find, last_change: self.last_change.take(), ..Default::default() };
     }
 
     pub fn enter_normal(&mut self, core: &mut Core) {
@@ -240,9 +294,16 @@ impl VimState {
         self.clear_pending();
         self.flash = FlashState::default();
         if was_insert {
-            core.break_coalescing();
-            if let Some((opener, inserted)) = self.recording_insert.take() {
-                self.last_change = Some(LastChange::Insert { opener, inserted });
+            if let Some(rec) = self.insert.take() {
+                // A count puts in what was typed again (`3ia<Esc>`, `2oab<Esc>`: a new line each time).
+                let reopen = match &rec.opener { Opener::Keys(k) => k.last().and_then(|k| match k.ch { Some('o') => Some(true), Some('O') => Some(false), _ => None }), _ => None };
+                for _ in 1..rec.repeat {
+                    if let Some(below) = reopen { self.open_line(core, below); }
+                    replay_typed(core, &rec.typed);
+                }
+                if !self.replaying {
+                    self.last_change = Some(Change { opener: rec.opener, count: rec.count, typed: Some(rec.typed) });
+                }
             }
             // Standard Vim: leaving Insert steps one grapheme left inside the logical line.
             let h = core.sel.head;
@@ -258,27 +319,59 @@ impl VimState {
         } else if !core.sel.is_collapsed() {
             core.sel = Selection::caret(core.sel.head);
         }
+        // An Insert (or a command) ends here: what comes next is a step of its own.
+        core.end_group();
         core.block_sel = None;
         core.cell_sel = None;
         self.clamp_normal_caret(core);
     }
 
-    pub fn note_inserted_text(&mut self, text: &str) {
+    /// The caret moved in Insert other than by typing (a click): what comes next is an undo step
+    /// of its own, and `.` puts in only what is typed from here, as after `i` (Vim's `i_<Left>`).
+    pub fn insert_moved(&mut self, core: &mut Core) {
+        if self.mode != VimMode::Insert {
+            return;
+        }
+        core.end_group();
+        core.begin_group();
+        self.insert = Some(InsertRec { opener: Opener::Keys(vec![VimKey::char('i')]), count: None, repeat: 1, typed: vec![] });
+    }
+
+    /// Text the editor typed in Insert (one keystroke, or what an input method committed).
+    pub fn note_inserted_text(&mut self, text: &str) { self.note_typed(Typed::Text(text.to_string())); }
+
+    /// Enter or Backspace the editor did in Insert.
+    pub fn note_inserted_key(&mut self, key: InsertKey) { self.note_typed(match key { InsertKey::Enter => Typed::Enter, InsertKey::Backspace => Typed::Backspace }); }
+
+    fn note_typed(&mut self, t: Typed) {
         if self.mode == VimMode::Insert
             && !self.replaying
-            && let Some((_, buf)) = &mut self.recording_insert
+            && let Some(rec) = &mut self.insert
         {
-            buf.push_str(text);
+            rec.typed.push(t);
         }
     }
 
+    /// The count typed, the one before an operator times the one after (`2d3w` is six).
+    fn count_given(&self) -> Option<usize> {
+        match (self.op_count, self.count) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(1).saturating_mul(b.unwrap_or(1)).min(9999)),
+        }
+    }
+
+    fn count1(&self) -> usize { self.count_given().unwrap_or(1) }
+
     pub fn pending_display(&self) -> String {
         let mut s = String::new();
-        if let Some(c) = self.count {
+        if let Some(c) = self.op_count {
             s.push_str(&c.to_string());
         }
         if let Some(op) = self.pending_op {
             s.push(op.label());
+        }
+        if let Some(c) = self.count {
+            s.push_str(&c.to_string());
         }
         if let Some(p) = self.pending_prefix {
             match p {
@@ -335,25 +428,40 @@ impl VimState {
         }
     }
 
-    /// Enter Insert mode and begin recording inserted characters for `.`.
-    fn begin_insert(&mut self, opener: Vec<VimKey>) {
+    /// Enter Insert mode and begin recording what is typed for `.`; `repeat`: a count puts it in
+    /// that many times (`i a I A o O`, not an operator's `c`).
+    fn begin_insert(&mut self, opener: Opener, repeat: bool) {
+        let count = self.count_given();
         self.mode = VimMode::Insert;
+        self.insert = Some(InsertRec { opener, count, repeat: if repeat { count.unwrap_or(1) } else { 1 }, typed: vec![] });
         self.clear_pending();
-        if !self.replaying {
-            self.recording_insert = Some((opener, String::new()));
-        }
     }
 
     fn finish_edit(&mut self, keys: Vec<VimKey>, core: &mut Core) {
         core.break_coalescing();
-        if !self.replaying && !keys.is_empty() {
-            self.last_change = Some(LastChange::Keys(keys));
+        // A yank changes nothing: `.` keeps repeating the change before it.
+        if !self.replaying && !keys.is_empty() && self.pending_op != Some(Operator::Yank) {
+            self.last_change = Some(Change { opener: Opener::Keys(keys), count: self.count_given(), typed: None });
         }
         self.clear_pending();
         self.clamp_normal_caret(core);
     }
 
+    /// One key in Normal / Visual (or Esc in Insert). A command's edits undo as one step, and an
+    /// Insert's with the command that began it (`Core::begin_group`).
     pub fn handle_key(&mut self, core: &mut Core, key: VimKey) -> VimOutcome {
+        let top = !self.replaying;
+        if top && self.mode != VimMode::Insert {
+            core.begin_group();
+        }
+        let out = self.key(core, key);
+        if top && self.mode != VimMode::Insert {
+            core.end_group();
+        }
+        out
+    }
+
+    fn key(&mut self, core: &mut Core, key: VimKey) -> VimOutcome {
         if self.flash.active {
             // Flash keys are handled via `handle_flash_key` because target recomputation
             // needs the editor's visible text slices; Escape cancels right away.
@@ -398,8 +506,12 @@ impl VimState {
             return self.handle_non_char(core, &key);
         };
 
-        // Numeric count prefix (`1..=9`, or `0` when count already started).
+        // Numeric count prefix (`1..=9`, or `0` when count already started). Not kept for `.`:
+        // the change keeps its count apart (a count on `.` takes its place).
         if ch.is_ascii_digit() && (ch != '0' || self.count.is_some()) {
+            if !self.replaying {
+                self.cmd_buf.pop();
+            }
             let d = (ch as u8 - b'0') as usize;
             let next = self.count.unwrap_or(0).saturating_mul(10).saturating_add(d).min(9999);
             self.count = Some(next);
@@ -414,11 +526,11 @@ impl VimState {
         // Operator-pending doubled operators (`dd`, `cc`, `yy`, `>>`, `<<`) or Flash (`s`).
         if let Some(op) = self.pending_op {
             if ch == op.label() {
-                let count = self.count.unwrap_or(1);
+                let count = self.count1();
                 let keys = std::mem::take(&mut self.cmd_buf);
                 let changed = self.exec_line_operator(core, op, count);
                 if op == Operator::Change {
-                    self.begin_insert(keys);
+                    self.begin_insert(Opener::Keys(keys), false);
                 } else {
                     self.finish_edit(keys, core);
                 }
@@ -441,8 +553,14 @@ impl VimState {
     fn handle_ctrl_key(&mut self, core: &mut Core, key: &VimKey) -> VimOutcome {
         match key.key.as_str() {
             "r" => {
+                let count = self.count1();
                 self.clear_pending();
-                let ok = core.redo();
+                let mut ok = false;
+                for _ in 0..count {
+                    if !core.redo() { break }
+                    ok = true;
+                }
+                if ok { core.sel = Selection::caret(core.ordered().0) }
                 self.clamp_normal_caret(core);
                 VimOutcome::stay(ok)
             }
@@ -475,7 +593,7 @@ impl VimState {
             }
             "backspace" => {
                 if self.pending_op.is_none() && self.pending_prefix.is_none() {
-                    let count = self.count.unwrap_or(1);
+                    let count = self.count1();
                     self.clear_pending();
                     self.apply_motion(core, Motion::Left, count, extend);
                     return VimOutcome::stay(true);
@@ -492,8 +610,7 @@ impl VimState {
         match prefix {
             PendingPrefix::G => {
                 if key.ch == Some('g') {
-                    let count = self.count.unwrap_or(1);
-                    return self.dispatch_motion(core, Motion::DocStart, count);
+                    return self.dispatch_motion(core, Motion::DocStart, 1);
                 }
                 self.clear_pending();
                 VimOutcome::stay(false)
@@ -501,8 +618,8 @@ impl VimState {
             PendingPrefix::Find(kind) => {
                 if let Some(c) = key.ch {
                     self.last_find = Some((kind, c));
-                    let count = self.count.unwrap_or(1);
-                    return self.dispatch_motion(core, Motion::FindChar(kind, c), count);
+                    let count = self.count1();
+                    return self.dispatch_motion(core, Motion::FindChar(kind, c, false), count);
                 }
                 self.clear_pending();
                 VimOutcome::stay(false)
@@ -512,7 +629,7 @@ impl VimState {
                     self.clear_pending();
                     return VimOutcome::stay(false);
                 };
-                let count = self.count.unwrap_or(1);
+                let count = self.count1();
                 let keys = std::mem::take(&mut self.cmd_buf);
                 let changed = self.exec_replace_char(core, c, count);
                 self.finish_edit(keys, core);
@@ -528,7 +645,7 @@ impl VimState {
                         let keys = std::mem::take(&mut self.cmd_buf);
                         let changed = self.apply_operator_range(core, op, range, false);
                         if op == Operator::Change {
-                            self.begin_insert(keys);
+                            self.begin_insert(Opener::Keys(keys), false);
                         } else {
                             self.finish_edit(keys, core);
                         }
@@ -549,7 +666,7 @@ impl VimState {
                 if !key.ctrl {
                     let same = if next { ']' } else { '[' };
                     if key.ch == Some('h') || key.ch == Some(same) {
-                        let count = self.count.unwrap_or(1);
+                        let count = self.count1();
                         let m = if next { Motion::HeadingNext } else { Motion::HeadingPrev };
                         return self.dispatch_motion(core, m, count);
                     }
@@ -575,31 +692,21 @@ impl VimState {
     }
 
     fn handle_normal_char(&mut self, core: &mut Core, ch: char) -> VimOutcome {
-        let count = self.count.unwrap_or(1);
-        // Operators
+        let count = self.count1();
+        // Operators; a count typed before one waits apart (`2d3w`).
         if self.pending_op.is_none() {
-            match ch {
-                'd' => {
-                    self.pending_op = Some(Operator::Delete);
-                    return VimOutcome::stay(false);
-                }
-                'c' => {
-                    self.pending_op = Some(Operator::Change);
-                    return VimOutcome::stay(false);
-                }
-                'y' => {
-                    self.pending_op = Some(Operator::Yank);
-                    return VimOutcome::stay(false);
-                }
-                '>' => {
-                    self.pending_op = Some(Operator::Indent);
-                    return VimOutcome::stay(false);
-                }
-                '<' => {
-                    self.pending_op = Some(Operator::Outdent);
-                    return VimOutcome::stay(false);
-                }
-                _ => {}
+            let op = match ch {
+                'd' => Some(Operator::Delete),
+                'c' => Some(Operator::Change),
+                'y' => Some(Operator::Yank),
+                '>' => Some(Operator::Indent),
+                '<' => Some(Operator::Outdent),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.pending_op = Some(op);
+                self.op_count = self.count.take();
+                return VimOutcome::stay(false);
             }
         }
 
@@ -664,12 +771,12 @@ impl VimState {
                 VimOutcome::cmd(VimViewCmd::StartFlash)
             }
             'i' => {
-                self.begin_insert(keys);
+                self.begin_insert(Opener::Keys(keys), true);
                 VimOutcome::stay(true)
             }
             'I' => {
                 self.apply_motion(core, Motion::LineFirstNonBlank, 1, false);
-                self.begin_insert(keys);
+                self.begin_insert(Opener::Keys(keys), true);
                 VimOutcome::stay(true)
             }
             'a' => {
@@ -681,7 +788,7 @@ impl VimState {
                         core.sel = Selection::caret(Pos::new(h.block, next));
                     }
                 }
-                self.begin_insert(keys);
+                self.begin_insert(Opener::Keys(keys), true);
                 VimOutcome::stay(true)
             }
             'A' => {
@@ -690,17 +797,17 @@ impl VimState {
                     let (_, le) = line_bounds(&t.text, h.offset);
                     core.sel = Selection::caret(Pos::new(h.block, le));
                 }
-                self.begin_insert(keys);
+                self.begin_insert(Opener::Keys(keys), true);
                 VimOutcome::stay(true)
             }
             'o' => {
                 self.open_line(core, true);
-                self.begin_insert(keys);
+                self.begin_insert(Opener::Keys(keys), true);
                 VimOutcome::stay(true)
             }
             'O' => {
                 self.open_line(core, false);
-                self.begin_insert(keys);
+                self.begin_insert(Opener::Keys(keys), true);
                 VimOutcome::stay(true)
             }
             'v' => {
@@ -726,13 +833,13 @@ impl VimState {
                 VimOutcome::stay(changed)
             }
             'D' => {
-                let changed = self.dispatch_operator_to_eol(core, Operator::Delete);
+                let changed = self.dispatch_operator_to_eol(core, Operator::Delete, count);
                 self.finish_edit(keys, core);
                 VimOutcome::stay(changed)
             }
             'C' => {
-                let changed = self.dispatch_operator_to_eol(core, Operator::Change);
-                self.begin_insert(keys);
+                let changed = self.dispatch_operator_to_eol(core, Operator::Change, count);
+                self.begin_insert(Opener::Keys(keys), false);
                 VimOutcome::stay(changed)
             }
             'Y' => {
@@ -742,16 +849,16 @@ impl VimState {
             }
             'S' => {
                 let changed = self.exec_line_operator(core, Operator::Change, count);
-                self.begin_insert(keys);
+                self.begin_insert(Opener::Keys(keys), false);
                 VimOutcome::stay(changed)
             }
             'p' => {
-                let changed = self.exec_paste(core, true);
+                let changed = self.exec_paste(core, true, count);
                 self.finish_edit(keys, core);
                 VimOutcome::stay(changed)
             }
             'P' => {
-                let changed = self.exec_paste(core, false);
+                let changed = self.exec_paste(core, false, count);
                 self.finish_edit(keys, core);
                 VimOutcome::stay(changed)
             }
@@ -761,19 +868,26 @@ impl VimState {
                 VimOutcome::stay(changed)
             }
             'J' => {
-                let changed = self.exec_join(core);
+                let changed = self.exec_join(core, count);
                 self.finish_edit(keys, core);
                 VimOutcome::stay(changed)
             }
             'u' => {
                 self.clear_pending();
-                let ok = core.undo();
+                let mut ok = false;
+                for _ in 0..count {
+                    if !core.undo() { break }
+                    ok = true;
+                }
+                // At the start of what changed (the edit's own range when it had one).
+                if ok { core.sel = Selection::caret(core.ordered().0) }
                 self.clamp_normal_caret(core);
                 VimOutcome::stay(ok)
             }
             '.' => {
+                let count = self.count_given();
                 self.clear_pending();
-                let changed = self.replay_last_change(core);
+                let changed = self.replay_last_change(core, count);
                 VimOutcome::stay(changed)
             }
             '/' => {
@@ -874,14 +988,21 @@ impl VimState {
                 } else {
                     (a, inclusive_visual_end(core, a, b))
                 };
-                let keys = std::mem::take(&mut self.cmd_buf);
+                let region = visual_region(core, a, b, linewise);
+                self.cmd_buf.clear();
                 let changed = self.apply_operator_range(core, op, (start, end), linewise);
-                if op == Operator::Change {
-                    self.begin_insert(keys);
-                } else {
-                    self.enter_normal(core);
-                    if op != Operator::Yank {
-                        self.last_change = (!self.replaying).then_some(LastChange::Keys(keys));
+                match op {
+                    Operator::Change => self.begin_insert(Opener::Visual(op, region), false),
+                    // Back to where the selection starts (its top line, for whole lines).
+                    Operator::Yank => {
+                        core.sel = Selection::caret(a);
+                        self.enter_normal(core);
+                    }
+                    _ => {
+                        self.enter_normal(core);
+                        if !self.replaying {
+                            self.last_change = Some(Change { opener: Opener::Visual(op, region), count: None, typed: None });
+                        }
                     }
                 }
                 return VimOutcome::stay(changed);
@@ -898,21 +1019,35 @@ impl VimState {
     }
 
     fn dispatch_motion(&mut self, core: &mut Core, m: Motion, count: usize) -> VimOutcome {
+        // `{count}G` / `{count}gg` go to that line.
+        let m = match (m, self.count_given()) {
+            (Motion::DocStart | Motion::DocEnd, Some(n)) => Motion::GotoLine(n),
+            (m, _) => m,
+        };
         if let Some(op) = self.pending_op {
             let start = core.sel.head;
-            // Vim's special case: `cw` on a non-blank changes to the end of the word, as `ce`.
+            // Vim's special case: `cw` on a non-blank changes to the end of the word, as `ce`
+            // (on a word's last character, that character).
             let on_blank = core.text_of(start.block).is_none_or(|t| t.text[start.offset.min(t.len())..].chars().next().is_none_or(char::is_whitespace));
-            let m = match m {
-                Motion::WordStart if op == Operator::Change && !on_blank => Motion::WordEnd,
-                Motion::BigWordStart if op == Operator::Change && !on_blank => Motion::BigWordEnd,
-                m => m,
+            let cw = matches!(m, Motion::WordStart | Motion::BigWordStart) && op == Operator::Change && !on_blank;
+            let target = if cw {
+                let big = matches!(m, Motion::BigWordStart);
+                let first = word_end_at(core, start, big);
+                Some((motion_target(core, first, &if big { Motion::BigWordEnd } else { Motion::WordEnd }, count - 1, false), true, false))
+            } else {
+                self.compute_motion_target(core, start, &m, count)
             };
-            let (end, inclusive, linewise) = self.compute_motion_target(core, start, &m, count);
-            let range = ordered_operator_range(core, start, end, inclusive, linewise);
+            let Some((end, inclusive, linewise)) = target else {
+                // A motion that fails (`dfz` with no z) cancels the operator.
+                self.clear_pending();
+                return VimOutcome::stay(false);
+            };
+            let end = clamp_scope(core, start, end);
+            let (range, linewise) = operator_range(core, start, end, inclusive, linewise);
             let keys = std::mem::take(&mut self.cmd_buf);
             let changed = self.apply_operator_range(core, op, range, linewise);
             if op == Operator::Change {
-                self.begin_insert(keys);
+                self.begin_insert(Opener::Keys(keys), false);
             } else {
                 self.finish_edit(keys, core);
             }
@@ -928,74 +1063,82 @@ impl VimState {
 
         self.apply_motion(core, m, count, extend);
         self.clear_pending();
+        self.clamp_normal_caret(core);
         VimOutcome::stay(true)
     }
 
-    /// After the view finishes a `MoveVertical`, keep `head` clamped onto valid characters.
+    /// After the view finishes a `MoveVertical`, keep `head` clamped onto valid characters, and a
+    /// Visual selection inside the table cell(s) it began in.
     pub fn post_vertical_move(&mut self, core: &mut Core) {
         if self.mode != VimMode::Insert {
+            if self.is_visual() {
+                core.sel.head = clamp_scope(core, core.sel.anchor, core.sel.head);
+            }
             self.clamp_normal_caret(core);
         }
     }
 
     fn apply_motion(&self, core: &mut Core, m: Motion, count: usize, extend: bool) {
-        let mut p = core.sel.head;
         let clamp = self.mode != VimMode::Insert;
-        for _ in 0..count.max(1) {
-            p = step_motion(core, p, &m, clamp);
-        }
+        let p = motion_target(core, core.sel.head, &m, count, clamp);
         if extend {
-            core.sel.head = p;
+            // A selection never crosses a table's edge.
+            core.sel.head = clamp_scope(core, core.sel.anchor, p);
         } else {
             core.sel = Selection::caret(p);
         }
     }
 
-    fn compute_motion_target(&self, core: &Core, start: Pos, m: &Motion, count: usize) -> (Pos, bool, bool) {
-        let inclusive = matches!(m, Motion::WordEnd | Motion::BigWordEnd | Motion::LineEnd | Motion::FindChar(FindKind::Forward | FindKind::TillForward, _));
-        let mut linewise = matches!(m, Motion::Up | Motion::Down | Motion::DocStart | Motion::DocEnd | Motion::ParagraphPrev | Motion::ParagraphNext);
-        let mut p = start;
-        for _ in 0..count.max(1) {
-            p = step_motion(core, p, m, false);
+    /// Where an operator's motion goes: (end, inclusive, linewise); `None` when it fails.
+    fn compute_motion_target(&self, core: &Core, start: Pos, m: &Motion, count: usize) -> Option<(Pos, bool, bool)> {
+        let inclusive = matches!(m, Motion::WordEnd | Motion::BigWordEnd | Motion::LineEnd | Motion::FindChar(FindKind::Forward | FindKind::TillForward, _, _));
+        let linewise = matches!(m, Motion::Up | Motion::Down | Motion::DocStart | Motion::DocEnd | Motion::GotoLine(_));
+        if let Motion::FindChar(kind, c, repeat) = m {
+            return find_char(core, start, *kind, *c, count, *repeat).map(|p| (p, inclusive, linewise));
         }
-        if matches!(m, Motion::HeadingNext) && p.block != start.block && p.offset == 0 {
-            let us = core.units();
-            if let Some(ei) = us.iter().position(|u| u.id == p.block)
-                && ei > 0
-            {
-                let prev = us[ei - 1].id;
-                p = line_end_pos(core, Pos::new(prev, core.len_of(prev)));
-                linewise = true;
-            }
-        }
-        (p, inclusive, linewise)
+        Some((motion_target(core, start, m, count, false), inclusive, linewise))
     }
 
-    fn dispatch_operator_to_eol(&mut self, core: &mut Core, op: Operator) -> bool {
+    /// `D` / `C`: to the line's end, and the end of `count - 1` lines more.
+    fn dispatch_operator_to_eol(&mut self, core: &mut Core, op: Operator, count: usize) -> bool {
         let h = core.sel.head;
-        let end = line_end_pos(core, h);
+        let end = clamp_scope(core, h, motion_target(core, h, &Motion::LineEnd, count, false));
         self.apply_operator_range(core, op, (h, end), false)
+    }
+
+    /// The register takes `a..b` (the selection is left on it): its text, and its content as
+    /// blocks, so that `p` brings back formatting and inline objects as ⌘V does.
+    fn yank(&mut self, core: &mut Core, a: Pos, b: Pos, linewise: bool) {
+        core.sel = Selection { anchor: a, head: b };
+        let text = core.selected_text();
+        let blocks = if !linewise || a.block != b.block {
+            core.selected_blocks_content()
+        } else if is_full_block_span(core, a, b) {
+            core.block(a.block).cloned().into_iter().collect()
+        } else {
+            vec![]
+        };
+        self.register = Register { text, blocks, linewise };
     }
 
     fn apply_operator_range(&mut self, core: &mut Core, op: Operator, range: (Pos, Pos), linewise: bool) -> bool {
         let (a, b) = order_pair(core, range.0, range.1);
         match op {
-            Operator::Indent => {
+            Operator::Indent | Operator::Outdent => {
+                let indent = op == Operator::Indent;
                 core.sel = Selection { anchor: a, head: b };
                 if core.is_code(a.block) {
-                    indent_code_lines(core, a, b, true);
-                } else {
-                    core.indent();
+                    indent_code_lines(core, a, b, indent);
+                    return true;
                 }
-                true
-            }
-            Operator::Outdent => {
-                core.sel = Selection { anchor: a, head: b };
-                if core.is_code(a.block) {
-                    indent_code_lines(core, a, b, false);
-                } else {
-                    core.outdent();
+                // Nothing that can move: no edit (and no empty undo step).
+                let ids = core.selected_blocks();
+                if !ids.iter().any(|id| if indent { core.can_indent(*id) } else { core.can_outdent(*id) }) {
+                    core.sel = Selection::caret(a);
+                    return false;
                 }
+                if indent { core.indent() } else { core.outdent() }
+                core.sel = Selection::caret(first_non_blank(core, a));
                 true
             }
             Operator::Yank | Operator::Delete | Operator::Change => {
@@ -1003,26 +1146,24 @@ impl VimState {
                     return false;
                 }
                 let prev_sel = core.sel;
-                core.sel = Selection { anchor: a, head: b };
-                let yanked_text = core.selected_text();
-                let yanked_blocks = if linewise && a.block != b.block {
-                    core.selected_blocks_content()
-                } else if linewise && is_full_block_span(core, a, b) {
-                    core.block(a.block).cloned().into_iter().collect()
-                } else {
-                    vec![]
-                };
-                self.register = Register { text: yanked_text, blocks: yanked_blocks, linewise };
+                self.yank(core, a, b, linewise);
                 if op == Operator::Yank {
-                    core.sel = if self.mode == VimMode::Normal { Selection::caret(a) } else { prev_sel };
+                    // Op-pending: to the start of what was yanked; a linewise yank from its first line stays.
+                    core.sel = if self.mode != VimMode::Normal {
+                        prev_sel
+                    } else if linewise && line_start_pos(core, prev_sel.head) == a {
+                        Selection::caret(prev_sel.head)
+                    } else {
+                        Selection::caret(a)
+                    };
                     return false;
                 }
                 // Delete or Change
                 if linewise && a.block == b.block && is_full_block_span(core, a, b) && a.block != TITLE {
                     if op == Operator::Delete {
                         delete_single_block_safely(core, a.block);
+                        core.sel = Selection::caret(first_non_blank(core, core.sel.head));
                     } else {
-                        core.checkpoint(EditKind::Other);
                         core.delete_selection();
                     }
                     return true;
@@ -1033,9 +1174,14 @@ impl VimState {
                     let after = us.iter().position(|u| u.id == b.block).and_then(|i| us.get(i + 1)).map(|u| u.id);
                     core.select_blocks(a.block, b.block);
                     core.delete_selected_blocks();
+                    // Block mode, which that leaves on a picture or table before them, is not Vim's.
+                    if let Some(bs) = core.block_sel.take() {
+                        core.sel = Selection::caret(Pos::new(bs.head, 0));
+                    }
                     if let Some(n) = after.filter(|n| core.text_of(*n).is_some()) {
                         core.sel = Selection::caret(Pos::new(n, 0));
                     }
+                    core.sel = Selection::caret(first_non_blank(core, core.sel.head));
                     return true;
                 }
                 // For multi-line block with trailing `\n` on linewise delete
@@ -1044,6 +1190,10 @@ impl VimState {
                     core.sel = Selection { anchor: Pos::new(a.block, del.start), head: Pos::new(a.block, del.end) };
                 }
                 core.delete_selection();
+                // `dd` and its kin: on the next line's first non-blank.
+                if linewise && op == Operator::Delete {
+                    core.sel = Selection::caret(first_non_blank(core, core.sel.head));
+                }
                 true
             }
         }
@@ -1052,21 +1202,14 @@ impl VimState {
     fn exec_line_operator(&mut self, core: &mut Core, op: Operator, count: usize) -> bool {
         let h = core.sel.head;
         match op {
-            Operator::Indent => {
-                if core.is_code(h.block) {
-                    indent_code_lines(core, h, h, true);
-                } else {
-                    core.indent();
+            // `3>>`: this line and two below.
+            Operator::Indent | Operator::Outdent => {
+                let mut e = h;
+                for _ in 1..count {
+                    e = step_motion(core, e, &Motion::Down, false);
                 }
-                true
-            }
-            Operator::Outdent => {
-                if core.is_code(h.block) {
-                    indent_code_lines(core, h, h, false);
-                } else {
-                    core.outdent();
-                }
-                true
+                let e = clamp_scope(core, h, e);
+                self.apply_operator_range(core, op, (h, e), true)
             }
             Operator::Yank | Operator::Delete | Operator::Change => {
                 let text_has_nl = core.text_of(h.block).is_some_and(|t| t.text.contains('\n'));
@@ -1097,6 +1240,7 @@ impl VimState {
                     }
                     if op == Operator::Delete {
                         delete_single_block_safely(core, h.block);
+                        core.sel = Selection::caret(first_non_blank(core, core.sel.head));
                     } else {
                         let len = core.len_of(h.block);
                         core.sel = Selection { anchor: Pos::new(h.block, 0), head: Pos::new(h.block, len) };
@@ -1110,7 +1254,7 @@ impl VimState {
                 for _ in 1..count {
                     end_pos = step_motion(core, end_pos, &Motion::Down, false);
                 }
-                let end = line_end_pos(core, end_pos);
+                let end = line_end_pos(core, clamp_scope(core, h, end_pos));
                 self.apply_operator_range(core, op, (start, end), true)
             }
         }
@@ -1152,8 +1296,7 @@ impl VimState {
         if range.is_empty() {
             return false;
         }
-        self.register = Register { text: t.text[range.clone()].to_string(), blocks: vec![], linewise: false };
-        core.sel = Selection { anchor: Pos::new(h.block, range.start), head: Pos::new(h.block, range.end) };
+        self.yank(core, Pos::new(h.block, range.start), Pos::new(h.block, range.end), false);
         core.delete_selection();
         true
     }
@@ -1202,96 +1345,92 @@ impl VimState {
         true
     }
 
-    fn exec_paste(&self, core: &mut Core, after: bool) -> bool {
+    /// `p` / `P`, `count` times: whole lines as lines below / above, characters after / before the
+    /// caret, as ⌘V pastes them (formatting and inline objects kept).
+    fn exec_paste(&self, core: &mut Core, after: bool, count: usize) -> bool {
+        let n = count.max(1);
         let h = core.sel.head;
         if self.register.linewise {
-            if !self.register.blocks.is_empty() && h.block != TITLE && !core.is_code(h.block) {
-                let mut blocks: Vec<Block> = self.register.blocks.iter().map(|b| b.fresh_ids()).collect();
-                if core.is_in_table(h.block) {
+            // The title is one line: lines go below it, as the body's first; nothing goes above it.
+            let (target, after) = match h.block {
+                TITLE if !after => return false,
+                TITLE => match core.doc.blocks.first() { Some(b) => (b.id, false), None => return false },
+                id => (id, after),
+            };
+            let place = if after { DropPlace::After } else { DropPlace::Before };
+            if !self.register.blocks.is_empty() && !core.is_code(target) {
+                let mut blocks: Vec<Block> = (0..n).flat_map(|_| self.register.blocks.iter().map(|b| b.fresh_ids())).collect();
+                if core.is_in_table(target) {
                     blocks.retain(|b| !matches!(b.kind, BlockKind::Table(_)));
                 }
-                if blocks.is_empty() {
-                    return false;
-                }
-                let first_id = blocks[0].id;
-                let place = if after { DropPlace::After } else { DropPlace::Before };
-                core.insert_blocks_at(blocks, h.block, place);
-                core.sel = Selection::caret(Pos::new(first_id, 0));
+                let Some(first_id) = blocks.first().map(|b| b.id) else { return false };
+                core.insert_blocks_at(blocks, target, place);
+                core.sel = Selection::caret(first_non_blank(core, Pos::new(first_id, 0)));
                 return true;
             }
-            if let Some(t) = core.text_of(h.block) {
-                let (ls, le) = line_bounds(&t.text, h.offset);
-                let line = self.register.text.trim_end_matches('\n');
-                if h.block != TITLE && !core.is_code(h.block) && !t.text.contains('\n') {
-                    let b = Block::text(line);
-                    let id = b.id;
-                    let place = if after { DropPlace::After } else { DropPlace::Before };
-                    core.insert_blocks_at(vec![b], h.block, place);
-                    core.sel = Selection::caret(Pos::new(id, 0));
-                    return true;
-                }
-                core.checkpoint(EditKind::Other);
-                if after {
-                    let ins = format!("\n{line}");
-                    core.replace_in_block(h.block, le..le, &ins);
-                    core.sel = Selection::caret(Pos::new(h.block, le + 1));
-                } else {
-                    let ins = format!("{line}\n");
-                    core.replace_in_block(h.block, ls..ls, &ins);
-                    core.sel = Selection::caret(Pos::new(h.block, ls));
-                }
+            let line = self.register.text.trim_end_matches('\n');
+            let Some(t) = core.text_of(target) else { return false };
+            if h.block == TITLE || (!core.is_code(target) && !t.text.contains('\n')) {
+                let blocks: Vec<Block> = (0..n).map(|_| Block::text(line)).collect();
+                let id = blocks[0].id;
+                core.insert_blocks_at(blocks, target, place);
+                core.sel = Selection::caret(Pos::new(id, 0));
                 return true;
             }
+            let (ls, le) = line_bounds(&t.text, h.offset);
+            core.checkpoint(EditKind::Other);
+            let at = if after {
+                core.replace_in_block(target, le..le, &format!("\n{line}").repeat(n));
+                le + 1
+            } else {
+                core.replace_in_block(target, ls..ls, &format!("{line}\n").repeat(n));
+                ls
+            };
+            core.sel = Selection::caret(first_non_blank(core, Pos::new(target, at)));
+            return true;
+        }
+        if self.register.text.is_empty() && self.register.blocks.is_empty() {
             return false;
         }
-        if self.register.text.is_empty() {
-            return false;
-        }
-        let Some(t) = core.text_of(h.block) else { return false };
-        let (_, le) = line_bounds(&t.text, h.offset);
-        let at = if after && h.offset < le { next_grapheme(&t.text, h.offset).min(le) } else { h.offset };
+        let at = match core.text_of(h.block) {
+            Some(t) => {
+                let (_, le) = line_bounds(&t.text, h.offset);
+                if after && h.offset < le { next_grapheme(&t.text, h.offset).min(le) } else { h.offset }
+            }
+            None => h.offset,
+        };
         core.sel = Selection::caret(Pos::new(h.block, at));
-        core.checkpoint(EditKind::Other);
-        core.insert_text(&self.register.text);
-        let end = core.sel.head.offset;
-        if let Some(t2) = core.text_of(h.block)
-            && end > at
+        for _ in 0..n {
+            if self.register.blocks.is_empty() {
+                core.insert_text(&self.register.text);
+            } else {
+                core.paste_blocks(self.register.blocks.clone());
+            }
+        }
+        // On the last character put in; text of several lines: on its first.
+        let end = core.sel.head;
+        if self.register.text.contains('\n') || end.block != h.block {
+            if core.text_of(h.block).is_some() {
+                core.sel = Selection::caret(Pos::new(h.block, at));
+            }
+        } else if let Some(t) = core.text_of(end.block)
+            && end.offset > at
         {
-            core.sel = Selection::caret(Pos::new(h.block, prev_grapheme(&t2.text, end)));
+            core.sel = Selection::caret(Pos::new(end.block, prev_grapheme(&t.text, end.offset)));
         }
         true
     }
 
-    fn exec_join(&self, core: &mut Core) -> bool {
-        let h = core.sel.head;
-        let Some(t) = core.text_of(h.block) else { return false };
-        let (_, le) = line_bounds(&t.text, h.offset);
-        if le < t.len() && t.text[le..].starts_with('\n') {
-            // Join two logical lines inside the same block.
-            let next_start = le + 1;
-            let ws = t.text[next_start..].bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
-            let need_space = le > 0 && !t.text[..le].ends_with(' ') && next_start + ws < t.len() && !t.text[next_start + ws..].starts_with('\n');
-            core.checkpoint(EditKind::Other);
-            core.replace_in_block(h.block, le..next_start + ws, if need_space { " " } else { "" });
-            core.sel = Selection::caret(Pos::new(h.block, le));
-            return true;
+    /// `J`: `count` lines (two at least) into one.
+    fn exec_join(&self, core: &mut Core, count: usize) -> bool {
+        let mut any = false;
+        for _ in 1..count.max(2) {
+            if !join_once(core) {
+                break;
+            }
+            any = true;
         }
-        // Otherwise merge the next block via Core::delete_forward at the end of this block.
-        let us = core.units();
-        let Some(i) = us.iter().position(|u| u.id == h.block) else { return false };
-        let Some(next) = us.get(i + 1) else { return false };
-        if !next.text || next.scope != us[i].scope || core.is_code(h.block) || core.is_code(next.id) || h.block == TITLE {
-            return false;
-        }
-        let next_nonempty = core.len_of(next.id) > 0;
-        let prev_ends_space = t.text.ends_with(' ');
-        core.sel = Selection::caret(Pos::new(h.block, le));
-        core.delete_forward();
-        if le > 0 && next_nonempty && !prev_ends_space {
-            core.insert_text(" ");
-            core.sel = Selection::caret(Pos::new(h.block, le));
-        }
-        true
+        any
     }
 
     fn open_line(&self, core: &mut Core, below: bool) {
@@ -1320,47 +1459,78 @@ impl VimState {
             }
             return;
         }
-        if below {
-            let non_empty = core.text_of(h.block).is_some_and(|t| !t.is_empty());
-            if non_empty {
-                let len = core.len_of(h.block);
-                core.sel = Selection::caret(Pos::new(h.block, len));
-                core.enter();
-            } else {
-                let nid = core.insert_paragraph_after(h.block);
-                core.sel = Selection::caret(Pos::new(nid, 0));
-            }
+        // A list's new line is another item (an empty one too, where Enter would leave the list).
+        let kind = match core.kind_of(h.block) {
+            Some(k @ (BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. })) => k.clone().reset_for_split(),
+            _ => BlockKind::Text,
+        };
+        if below && core.text_of(h.block).is_some_and(|t| !t.is_empty()) {
+            let len = core.len_of(h.block);
+            core.sel = Selection::caret(Pos::new(h.block, len));
+            core.enter();
         } else {
-            let b = Block::text("");
+            let b = Block::new(kind, RichText::default());
             let nid = b.id;
-            core.insert_blocks_at(vec![b], h.block, DropPlace::Before);
+            core.insert_blocks_at(vec![b], h.block, if below { DropPlace::After } else { DropPlace::Before });
             core.sel = Selection::caret(Pos::new(nid, 0));
         }
     }
 
-    fn replay_last_change(&mut self, core: &mut Core) -> bool {
+    /// `.`: the last change again at the caret; `count` takes the place of its own (and is kept
+    /// for the next `.`).
+    fn replay_last_change(&mut self, core: &mut Core, count: Option<usize>) -> bool {
         let Some(last) = self.last_change.clone() else { return false };
         self.replaying = true;
-        let changed = match last {
-            LastChange::Keys(keys) => {
-                let mut any = false;
+        let mut changed = false;
+        match &last.opener {
+            Opener::Keys(keys) => {
+                self.count = count.or(last.count);
                 for k in keys {
-                    any |= self.handle_key(core, k).changed;
+                    changed |= self.handle_key(core, k.clone()).changed;
                 }
-                any
             }
-            LastChange::Insert { opener, inserted } => {
-                for k in opener {
-                    self.handle_key(core, k);
-                }
-                if !inserted.is_empty() {
-                    core.insert_text(&inserted);
-                }
-                self.enter_normal(core);
-                true
+            Opener::Visual(op, region) => changed |= self.visual_again(core, *op, *region),
+        }
+        if self.mode == VimMode::Insert {
+            let typed = last.typed.clone().unwrap_or_default();
+            replay_typed(core, &typed);
+            if let Some(rec) = &mut self.insert {
+                rec.typed = typed;
+            }
+            self.enter_normal(core);
+            changed = true;
+        }
+        self.replaying = false;
+        self.clear_pending();
+        self.clamp_normal_caret(core);
+        if let (Some(n), Some(lc)) = (count, &mut self.last_change) {
+            lc.count = Some(n);
+        }
+        changed
+    }
+
+    /// A Visual operator's `.`: as much text again from the caret (`Region`).
+    fn visual_again(&mut self, core: &mut Core, op: Operator, region: Region) -> bool {
+        let h = core.sel.head;
+        let down = |p: Pos, n: usize| (1..n).fold(p, |p, _| step_motion(core, p, &Motion::Down, false));
+        let chars = |p: Pos, n: usize| {
+            let Some(t) = core.text_of(p.block) else { return p };
+            let (_, le) = line_bounds(&t.text, p.offset);
+            Pos::new(p.block, (0..n).fold(p.offset, |o, _| if o < le { next_grapheme(&t.text, o).min(le) } else { o }))
+        };
+        let (range, linewise) = match region {
+            Region::Lines(n) => ((line_start_pos(core, h), line_end_pos(core, clamp_scope(core, h, down(h, n)))), true),
+            Region::Chars(n) => ((h, chars(h, n)), false),
+            Region::Span { lines, end_col } => {
+                let e = clamp_scope(core, h, down(h, lines));
+                let e = chars(line_start_pos(core, e), end_col);
+                ((h, inclusive_visual_end(core, e, e)), false)
             }
         };
-        self.replaying = false;
+        let changed = self.apply_operator_range(core, op, range, linewise);
+        if op == Operator::Change {
+            self.begin_insert(Opener::Visual(op, region), false);
+        }
         changed
     }
 
@@ -1377,6 +1547,16 @@ impl VimState {
         if !self.flash.active {
             return FlashKeyResult::Ignored;
         }
+        // An operator's jump (`ds`, `cs`) is one undo step, its Insert included.
+        core.begin_group();
+        let out = self.flash_key(core, key);
+        if self.mode != VimMode::Insert {
+            core.end_group();
+        }
+        out
+    }
+
+    fn flash_key(&mut self, core: &mut Core, key: &VimKey) -> FlashKeyResult {
         if key.key == "escape" || (key.ctrl && key.key == "[") {
             let back = self.flash.visual.unwrap_or(VimMode::Normal);
             self.flash = FlashState::default();
@@ -1436,10 +1616,10 @@ impl VimState {
         let dest = Pos::new(target.block, target.range.start);
         if let Some(op) = op {
             let start = core.sel.head;
-            let range = order_pair(core, start, dest);
+            let range = order_pair(core, start, clamp_scope(core, start, dest));
             let changed = self.apply_operator_range(core, op, range, false);
             if op == Operator::Change {
-                self.begin_insert(vec![]);
+                self.begin_insert(Opener::Keys(vec![]), false);
             } else {
                 self.finish_edit(vec![], core);
             }
@@ -1447,7 +1627,7 @@ impl VimState {
         }
         if let Some(vm) = visual {
             self.mode = vm;
-            core.sel.head = dest;
+            core.sel.head = clamp_scope(core, core.sel.anchor, dest);
             return FlashKeyResult::Jumped { changed: true };
         }
         core.sel = Selection::caret(dest);
@@ -1635,7 +1815,7 @@ fn char_to_motion(ch: char, last_find: Option<(FindKind, char)>) -> Option<Motio
         '}' => Motion::ParagraphNext,
         ';' => {
             let (kind, c) = last_find?;
-            Motion::FindChar(kind, c)
+            Motion::FindChar(kind, c, true)
         }
         ',' => {
             let (kind, c) = last_find?;
@@ -1645,7 +1825,7 @@ fn char_to_motion(ch: char, last_find: Option<(FindKind, char)>) -> Option<Motio
                 FindKind::TillForward => FindKind::TillBackward,
                 FindKind::TillBackward => FindKind::TillForward,
             };
-            Motion::FindChar(rev, c)
+            Motion::FindChar(rev, c, true)
         }
         _ => return None,
     })
@@ -1689,12 +1869,8 @@ fn vim_prev_word(s: &str, offset: usize, big_word: bool) -> usize {
     while gs.last().is_some_and(|(_, g)| g.chars().next().is_some_and(char::is_whitespace)) {
         gs.pop();
     }
-    let Some((_, last)) = gs.pop() else { return 0 };
+    let Some((mut start, last)) = gs.pop() else { return 0 };
     let cls = classify(last.chars().next().unwrap_or(' '), big_word);
-    let mut start = gs.last().map_or(0, |(i, _)| *i);
-    if gs.is_empty() {
-        return 0;
-    }
     // Walk back while same non-space class.
     let mut idx = gs.len();
     while idx > 0 {
@@ -1705,29 +1881,37 @@ fn vim_prev_word(s: &str, offset: usize, big_word: bool) -> usize {
         start = pos;
         idx -= 1;
     }
-    0
+    start
 }
 
-fn vim_word_end(s: &str, offset: usize, big_word: bool) -> usize {
-    let mut gs: Vec<(usize, &str)> = s[offset..].grapheme_indices(true).map(|(i, g)| (offset + i, g)).collect();
-    if gs.is_empty() {
-        return s.len();
-    }
-    // Step past current char first, like Vim `e`.
-    gs.remove(0);
-    let mut it = gs.into_iter().peekable();
-    while it.peek().is_some_and(|(_, g)| g.chars().next().is_some_and(char::is_whitespace)) {
-        it.next();
-    }
-    let Some((mut cur_pos, first)) = it.next() else { return s.len() };
+/// The last character of the first word at or after `from` (blanks and line breaks skipped);
+/// `None` when no word follows.
+fn word_end_from(s: &str, from: usize, big_word: bool) -> Option<usize> {
+    let mut it = s[from..].grapheme_indices(true).map(|(i, g)| (from + i, g)).skip_while(|(_, g)| g.chars().all(char::is_whitespace)).peekable();
+    let (mut cur, first) = it.next()?;
     let cls = classify(first.chars().next().unwrap_or(' '), big_word);
-    for (i, g) in it {
-        if classify(g.chars().next().unwrap_or(' '), big_word) != cls {
+    while let Some((i, g)) = it.next_if(|(_, g)| classify(g.chars().next().unwrap_or(' '), big_word) == cls) {
+        let _ = g;
+        cur = i;
+    }
+    Some(cur)
+}
+
+/// `cw`'s end: the current word's last character (where the caret is, on that character).
+fn word_end_at(core: &Core, p: Pos, big: bool) -> Pos {
+    let Some(t) = core.text_of(p.block) else { return p };
+    let (_, le) = line_bounds(&t.text, p.offset);
+    let line = &t.text[..le];
+    let Some(g) = line[p.offset..].graphemes(true).next() else { return p };
+    let cls = classify(g.chars().next().unwrap_or(' '), big);
+    let mut end = p.offset;
+    for (i, g) in line[p.offset..].grapheme_indices(true).skip(1) {
+        if classify(g.chars().next().unwrap_or(' '), big) != cls {
             break;
         }
-        cur_pos = i;
+        end = p.offset + i;
     }
-    cur_pos
+    Pos::new(p.block, end)
 }
 
 fn is_heading_unit(core: &Core, id: crate::model::BlockId) -> bool {
@@ -1796,13 +1980,23 @@ fn step_motion(core: &Core, p: Pos, m: &Motion, clamp_normal: bool) -> Pos {
                         return Pos::new(p.block, nw.min(le));
                     }
                 }
-                if le < t.len() && t.text[le..].starts_with('\n') {
-                    let next_ls = le + 1;
-                    let skip = t.text[next_ls..].grapheme_indices(true).take_while(|(_, g)| *g != "\n" && g.chars().all(char::is_whitespace)).last().map_or(0, |(i, g)| i + g.len());
-                    return Pos::new(p.block, (next_ls + skip).min(t.len()));
+                // The next line's first word; an empty line is one, a line of blanks is not.
+                let mut ls = le + 1;
+                while ls <= t.len() && t.text[..ls].ends_with('\n') {
+                    let (_, e) = line_bounds(&t.text, ls);
+                    let blank = t.text[ls..e].chars().all(char::is_whitespace);
+                    if ls == e || !blank {
+                        return first_non_blank(core, Pos::new(p.block, ls));
+                    }
+                    ls = e + 1;
                 }
             }
-            if let Some(n) = us.get(ui + 1) { Pos::new(n.id, 0) } else { p }
+            // The next block's first word (an operator's motion stops at its start).
+            match us.get(ui + 1) {
+                Some(n) if clamp_normal => first_non_blank(core, Pos::new(n.id, 0)),
+                Some(n) => Pos::new(n.id, 0),
+                None => p,
+            }
         }
         Motion::WordBack | Motion::BigWordBack => {
             let big = matches!(m, Motion::BigWordBack);
@@ -1828,39 +2022,42 @@ fn step_motion(core: &Core, p: Pos, m: &Motion, clamp_normal: bool) -> Pos {
         }
         Motion::WordEnd | Motion::BigWordEnd => {
             let big = matches!(m, Motion::BigWordEnd);
-            if let Some(t) = text_opt {
-                let (_, le) = line_bounds(&t.text, p.offset);
-                let we = vim_word_end(&t.text, p.offset, big);
-                if we < le {
-                    return Pos::new(p.block, we);
-                }
-                if le < t.len() && t.text[le..].starts_with('\n') {
-                    return Pos::new(p.block, vim_word_end(&t.text, le, big));
+            // Past the current character, to the end of the next word: in this block, or the
+            // first block after it with a word (blank lines skipped; a picture is a word).
+            if let Some(t) = text_opt
+                && let Some(e) = word_end_from(&t.text, next_grapheme(&t.text, p.offset.min(t.len())), big)
+            {
+                return Pos::new(p.block, e);
+            }
+            for u in &us[ui + 1..] {
+                match core.text_of(u.id) {
+                    Some(t) => {
+                        if let Some(e) = word_end_from(&t.text, 0, big) {
+                            return Pos::new(u.id, e);
+                        }
+                    }
+                    None => return Pos::new(u.id, 0),
                 }
             }
-            if let Some(n) = us.get(ui + 1) {
-                let off = core.text_of(n.id).map_or(0, |t| vim_word_end(&t.text, 0, big).min(t.len()));
-                Pos::new(n.id, off)
-            } else {
-                p
-            }
+            p
         }
-        Motion::DocStart => {
-            let first = us.get(1).unwrap_or(&us[0]);
-            Pos::new(first.id, 0)
-        }
-        Motion::DocEnd => {
-            let last = us.last().unwrap_or(&us[0]);
-            Pos::new(last.id, 0)
-        }
+        Motion::DocStart => first_non_blank(core, Pos::new(us.get(1).unwrap_or(&us[0]).id, 0)),
+        Motion::DocEnd => first_non_blank(core, Pos::new(us.last().unwrap_or(&us[0]).id, 0)),
+        Motion::GotoLine(n) => first_non_blank(core, Pos::new(us[(*n).clamp(1, us.len().max(2) - 1).min(us.len() - 1)].id, 0)),
         Motion::ParagraphNext => {
             for k in ui + 1..us.len() {
                 if core.text_of(us[k].id).is_some_and(|t| t.is_empty()) {
                     return Pos::new(us[k].id, 0);
                 }
             }
-            let last = us.last().unwrap_or(&us[0]);
-            Pos::new(last.id, 0)
+            // No blank line below: the last line's end.
+            let last = us.last().unwrap_or(&us[0]).id;
+            let len = core.len_of(last);
+            let end = Pos::new(last, len);
+            match core.text_of(last) {
+                Some(t) if clamp_normal && len > 0 => Pos::new(last, prev_grapheme(&t.text, len).max(line_start_pos(core, end).offset)),
+                _ => end,
+            }
         }
         Motion::ParagraphPrev => {
             for k in (0..ui).rev() {
@@ -1890,33 +2087,76 @@ fn step_motion(core: &Core, p: Pos, m: &Motion, clamp_normal: bool) -> Pos {
             }
             p
         }
-        Motion::FindChar(kind, target) => {
-            let Some(t) = text_opt else { return p };
-            let (ls, le) = line_bounds(&t.text, p.offset);
-            let slice = &t.text[ls..le];
-            let rel = p.offset.saturating_sub(ls);
-            match kind {
-                FindKind::Forward | FindKind::TillForward => {
-                    let after_cur = next_grapheme(slice, rel);
-                    if let Some((i, _)) = slice[after_cur..].char_indices().find(|(_, c)| *c == *target) {
-                        let hit = ls + after_cur + i;
-                        let pos = if matches!(kind, FindKind::TillForward) { prev_grapheme(&t.text, hit).max(ls) } else { hit };
-                        Pos::new(p.block, pos)
-                    } else {
-                        p
-                    }
-                }
-                FindKind::Backward | FindKind::TillBackward => {
-                    if let Some((i, g)) = slice[..rel].grapheme_indices(true).rfind(|(_, g)| g.starts_with(*target)) {
-                        let hit = ls + i;
-                        let pos = if matches!(kind, FindKind::TillBackward) { (hit + g.len()).min(le) } else { hit };
-                        Pos::new(p.block, pos)
-                    } else {
-                        p
-                    }
-                }
-            }
+        Motion::FindChar(kind, c, repeat) => find_char(core, p, *kind, *c, 1, *repeat).unwrap_or(p),
+    }
+}
+
+/// `count` motions from `start`. `2$`: the end of the line below; `G` / `gg` / `{count}G` once;
+/// `f` and its kin stay put when they find nothing.
+fn motion_target(core: &Core, start: Pos, m: &Motion, count: usize, clamp: bool) -> Pos {
+    match m {
+        Motion::LineEnd => {
+            let p = (1..count.max(1)).fold(start, |p, _| step_motion(core, p, &Motion::Down, false));
+            step_motion(core, p, m, clamp)
         }
+        Motion::DocStart | Motion::DocEnd | Motion::GotoLine(_) => step_motion(core, start, m, clamp),
+        Motion::FindChar(kind, c, repeat) => find_char(core, start, *kind, *c, count, *repeat).unwrap_or(start),
+        _ => (0..count).fold(start, |p, _| step_motion(core, p, m, clamp)),
+    }
+}
+
+/// `f` `F` `t` `T` in the caret's line: the `count`th match. A `t` / `T` repeated by `;` / `,`
+/// skips the match it stands next to, so it goes on to the next (Vim without `;` in 'cpo').
+fn find_char(core: &Core, p: Pos, kind: FindKind, target: char, count: usize, repeat: bool) -> Option<Pos> {
+    let t = core.text_of(p.block)?;
+    let (ls, le) = line_bounds(&t.text, p.offset);
+    let line = &t.text[..le];
+    let hit = |g: &str| g.starts_with(target);
+    let n = count.max(1);
+    match kind {
+        FindKind::Forward | FindKind::TillForward => {
+            let till = kind == FindKind::TillForward;
+            let mut gs = line[p.offset..].grapheme_indices(true).skip(1).map(|(i, g)| (p.offset + i, g)).peekable();
+            if till && repeat {
+                gs.next_if(|(_, g)| hit(g));
+            }
+            let (at, _) = gs.filter(|(_, g)| hit(g)).nth(n - 1)?;
+            Some(Pos::new(p.block, if till { prev_grapheme(&t.text, at).max(p.offset) } else { at }))
+        }
+        FindKind::Backward | FindKind::TillBackward => {
+            let till = kind == FindKind::TillBackward;
+            let mut gs: Vec<(usize, &str)> = t.text[ls..p.offset].grapheme_indices(true).map(|(i, g)| (ls + i, g)).collect();
+            if till && repeat && gs.last().is_some_and(|(_, g)| hit(g)) {
+                gs.pop();
+            }
+            let &(at, g) = gs.iter().rev().filter(|(_, g)| hit(g)).nth(n - 1)?;
+            Some(Pos::new(p.block, if till { at + g.len() } else { at }))
+        }
+    }
+}
+
+/// The first non-blank of `p`'s line (its start on an atomic block).
+fn first_non_blank(core: &Core, p: Pos) -> Pos {
+    step_motion(core, p, &Motion::LineFirstNonBlank, false)
+}
+
+/// `p` kept inside the table cell `from` is in (or outside tables, if `from` is): a selection, and
+/// so an operator's range, never crosses a cell's or a table's edge. Past it, the last line before.
+fn clamp_scope(core: &Core, from: Pos, p: Pos) -> Pos {
+    let us = core.units();
+    let (Some(fi), Some(pi)) = (us.iter().position(|u| u.id == from.block), us.iter().position(|u| u.id == p.block)) else { return p };
+    // The table cell (or the text outside tables) `from` is in, as a mouse selection keeps to one.
+    let home = |k: usize| (us[k].scope, core.cell_of(us[k].id));
+    let scope = home(fi);
+    if home(pi) == scope {
+        return p;
+    }
+    if pi > fi {
+        let k = (fi..pi).take_while(|&k| home(k) == scope).last().unwrap_or(fi);
+        Pos::new(us[k].id, core.len_of(us[k].id))
+    } else {
+        let k = (pi + 1..=fi).rev().take_while(|&k| home(k) == scope).last().unwrap_or(fi);
+        Pos::new(us[k].id, 0)
     }
 }
 
@@ -1930,10 +2170,26 @@ fn order_pair(core: &Core, a: Pos, b: Pos) -> (Pos, Pos) {
     order_pair_in(&core.units(), a, b)
 }
 
-fn ordered_operator_range(core: &Core, start: Pos, end: Pos, inclusive: bool, linewise: bool) -> (Pos, Pos) {
+/// An operator's range from its motion, and whether it is linewise. An exclusive motion that ends
+/// at the start of a later line ends at the end of the line before instead, and is linewise when
+/// it starts at or before its line's first non-blank (`:help o_v`'s "exclusive-linewise": `d}`,
+/// `dw` on an empty line, `d]h`).
+fn operator_range(core: &Core, start: Pos, end: Pos, inclusive: bool, linewise: bool) -> ((Pos, Pos), bool) {
     let (a, mut b) = order_pair(core, start, end);
+    if !linewise && !inclusive && b != a && line_start_pos(core, b) == b && line_start_pos(core, a) != b {
+        let us = core.units();
+        let prev = if b.offset > 0 {
+            Some(Pos::new(b.block, b.offset - 1))
+        } else {
+            us.iter().position(|u| u.id == b.block).filter(|&i| i > 1).map(|i| Pos::new(us[i - 1].id, core.len_of(us[i - 1].id)))
+        };
+        if let Some(prev) = prev.filter(|p| order_pair(core, a, *p).0 == a) {
+            let lw = a.offset <= first_non_blank(core, a).offset;
+            return if lw { ((line_start_pos(core, a), line_end_pos(core, prev)), true) } else { ((a, prev), false) };
+        }
+    }
     if linewise {
-        return (line_start_pos(core, a), line_end_pos(core, b));
+        return ((line_start_pos(core, a), line_end_pos(core, b)), true);
     }
     if inclusive && let Some(t) = core.text_of(b.block) {
         let (_, le) = line_bounds(&t.text, b.offset);
@@ -1941,7 +2197,88 @@ fn ordered_operator_range(core: &Core, start: Pos, end: Pos, inclusive: bool, li
             b.offset = next_grapheme(&t.text, b.offset).min(le);
         }
     }
-    (a, b)
+    ((a, b), false)
+}
+
+/// How much a Visual selection from `a` to `b` (inclusive) covers, for its `.`.
+fn visual_region(core: &Core, a: Pos, b: Pos, linewise: bool) -> Region {
+    let (bs, mut p, mut lines) = (line_start_pos(core, b), line_start_pos(core, a), 1);
+    while p != bs && lines < 100_000 {
+        let q = step_motion(core, p, &Motion::Down, false);
+        if q == p {
+            break;
+        }
+        (p, lines) = (line_start_pos(core, q), lines + 1);
+    }
+    let graphemes = |p: Pos, r: Range<usize>| core.text_of(p.block).map_or(0, |t| t.text[r].graphemes(true).count());
+    match (linewise, lines) {
+        (true, n) => Region::Lines(n),
+        (false, 1) => Region::Chars(graphemes(a, a.offset..inclusive_visual_end(core, b, b).offset)),
+        (false, n) => Region::Span { lines: n, end_col: graphemes(b, bs.offset..b.offset) },
+    }
+}
+
+/// `J` once: the caret's line and the next, one space between (none after a blank, before an
+/// empty line or a `)`), the next line's leading blanks dropped; the caret at the join. Lines of
+/// one block, or the next block of text in the same place (not code, the title, a table's next
+/// cell). False when there is nothing to join.
+fn join_once(core: &mut Core) -> bool {
+    let h = core.sel.head;
+    let Some(t) = core.text_of(h.block).map(|t| t.text.clone()) else { return false };
+    let (_, le) = line_bounds(&t, h.offset);
+    let space = |next: &str| le > 0 && !t[..le].ends_with(char::is_whitespace) && !next.is_empty() && !next.starts_with('\n') && !next.starts_with(')');
+    if le < t.len() {
+        let ws = t[le + 1..].bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+        let sp = space(&t[le + 1 + ws..]);
+        core.checkpoint(EditKind::Other);
+        core.replace_in_block(h.block, le..le + 1 + ws, if sp { " " } else { "" });
+        core.sel = Selection::caret(Pos::new(h.block, le));
+        return true;
+    }
+    let us = core.units();
+    let Some(i) = us.iter().position(|u| u.id == h.block) else { return false };
+    let Some(next) = us.get(i + 1).copied() else { return false };
+    let first_in_cell = core.path(next.id).is_some_and(|q| matches!(q.last(), Some(Seg::Cell(_, _, 0))));
+    if !next.text || next.scope != us[i].scope || first_in_cell || core.is_code(h.block) || core.is_code(next.id) || h.block == TITLE {
+        return false;
+    }
+    let nt = core.text_of(next.id).map(|t| t.text.clone()).unwrap_or_default();
+    let ws = nt.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+    let sp = space(&nt[ws..]);
+    if ws > 0 {
+        core.replace_in_block(next.id, 0..ws, "");
+    }
+    core.sel = Selection::caret(Pos::new(h.block, le));
+    core.delete_forward();
+    if sp {
+        core.insert_text(" ");
+    }
+    core.sel = Selection::caret(Pos::new(h.block, le));
+    true
+}
+
+/// What an Insert typed, put in again as the editor would (`Editor::type_text`, its Enter and
+/// Backspace): a line-start Markdown marker becomes its block, `**x**` its marks, and so on.
+fn replay_typed(core: &mut Core, typed: &[Typed]) {
+    for t in typed {
+        match t {
+            Typed::Text(s) => {
+                core.insert_text(s);
+                if s == " " {
+                    let _ = core.markdown_block_shortcut() || core.markdown_divider() || core.autolink();
+                } else if s == "-" {
+                    core.markdown_divider();
+                }
+                core.markdown_inline_shortcut();
+            }
+            Typed::Enter => {
+                if !core.markdown_enter_shortcut() {
+                    core.enter();
+                }
+            }
+            Typed::Backspace => core.backspace(),
+        }
+    }
 }
 
 fn is_full_block_span(core: &Core, a: Pos, b: Pos) -> bool {
@@ -1986,11 +2323,14 @@ fn indent_code_lines(core: &mut Core, a: Pos, b: Pos, indent: bool) {
     // A range running past the code block (`>j` on its last line) indents to the block's end.
     let le = if b.block == a.block { line_bounds(&t, b.offset.min(t.len())).1 } else { t.len() }.max(ls);
     let slice = &t[ls..le];
+    // Four spaces a level; empty lines stay empty (as Vim's `>`), `<` takes a tab too.
     let out: String = slice
         .split('\n')
         .map(|line| {
             if indent {
-                format!("    {line}")
+                if line.is_empty() { String::new() } else { format!("    {line}") }
+            } else if let Some(rest) = line.strip_prefix('\t') {
+                rest.to_string()
             } else {
                 let n = line.chars().take(4).take_while(|c| *c == ' ').count();
                 line[n..].to_string()
@@ -1998,9 +2338,11 @@ fn indent_code_lines(core: &mut Core, a: Pos, b: Pos, indent: bool) {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    core.checkpoint(EditKind::Other);
-    core.replace_in_block(a.block, ls..le, &out);
-    core.sel = Selection::caret(Pos::new(a.block, ls));
+    if out != slice {
+        core.checkpoint(EditKind::Other);
+        core.replace_in_block(a.block, ls..le, &out);
+    }
+    core.sel = Selection::caret(first_non_blank(core, Pos::new(a.block, ls)));
 }
 
 fn resolve_text_object(core: &Core, ch: char, inner: bool) -> Option<(Pos, Pos)> {
@@ -2023,6 +2365,15 @@ fn resolve_text_object(core: &Core, ch: char, inner: bool) -> Option<(Pos, Pos)>
             while r + 1 < gs.len() && classify(gs[r + 1].1.chars().next().unwrap_or(' '), big) == cls {
                 r += 1;
             }
+            // `aw` on blanks: the blanks and the word after them.
+            if !inner && cls == CharClass::Space && r + 1 < gs.len() {
+                let wc = classify(gs[r + 1].1.chars().next().unwrap_or(' '), big);
+                r += 1;
+                while r + 1 < gs.len() && classify(gs[r + 1].1.chars().next().unwrap_or(' '), big) == wc {
+                    r += 1;
+                }
+                return Some((Pos::new(h.block, ls + gs[l].0), Pos::new(h.block, ls + gs[r].0 + gs[r].1.len())));
+            }
             let mut start = gs[l].0;
             let mut end = gs[r].0 + gs[r].1.len();
             if !inner && cls != CharClass::Space {
@@ -2037,31 +2388,46 @@ fn resolve_text_object(core: &Core, ch: char, inner: bool) -> Option<(Pos, Pos)>
             (start, end)
         }
         '"' | '\'' | '`' => find_quote_pair(line, rel, ch, inner)?,
-        '(' | ')' | 'b' => find_bracket_pair(line, rel, '(', ')', inner)?,
-        '[' | ']' => find_bracket_pair(line, rel, '[', ']', inner)?,
-        '{' | '}' | 'B' => find_bracket_pair(line, rel, '{', '}', inner)?,
-        '<' | '>' => find_bracket_pair(line, rel, '<', '>', inner)?,
+        // Brackets pair across the block's lines (a code block's `{ … }`).
+        '(' | ')' | 'b' => return find_bracket_pair(&t.text, h.offset, '(', ')', inner).map(|(s, e)| (Pos::new(h.block, s), Pos::new(h.block, e))),
+        '[' | ']' => return find_bracket_pair(&t.text, h.offset, '[', ']', inner).map(|(s, e)| (Pos::new(h.block, s), Pos::new(h.block, e))),
+        '{' | '}' | 'B' => return find_bracket_pair(&t.text, h.offset, '{', '}', inner).map(|(s, e)| (Pos::new(h.block, s), Pos::new(h.block, e))),
+        '<' | '>' => return find_bracket_pair(&t.text, h.offset, '<', '>', inner).map(|(s, e)| (Pos::new(h.block, s), Pos::new(h.block, e))),
         _ => return None,
     };
     Some((Pos::new(h.block, ls + s), Pos::new(h.block, ls + e)))
 }
 
+/// `i"` / `a"` and the other quotes, in one line as Vim (`:help a"`): on a quote, the pairs count
+/// from the line's start; elsewhere the quotes around the caret, or before any, the first pair
+/// after it. A quote after a backslash is not one. `a"` takes the blanks after it (or before).
 fn find_quote_pair(line: &str, rel: usize, q: char, inner: bool) -> Option<(usize, usize)> {
-    let qs: Vec<usize> = line.char_indices().filter_map(|(i, c)| (c == q).then_some(i)).collect();
-    for pair in qs.as_chunks::<2>().0 {
-        let (a, b) = (pair[0], pair[1]);
-        if rel <= b {
-            let qlen = q.len_utf8();
-            return Some(if inner { (a + qlen, b) } else { (a, b + qlen) });
+    let qs: Vec<usize> = line.char_indices().filter(|&(i, c)| c == q && line[..i].chars().rev().take_while(|c| *c == '\\').count() % 2 == 0).map(|(i, _)| i).collect();
+    let (a, b) = if let Some(k) = qs.iter().position(|&i| i == rel) {
+        if k % 2 == 0 { (rel, *qs.get(k + 1)?) } else { (qs[k - 1], rel) }
+    } else {
+        match (qs.iter().rposition(|&i| i < rel), qs.iter().position(|&i| i > rel)) {
+            (Some(p), Some(n)) => (qs[p], qs[n]),
+            (None, Some(n)) => (qs[n], *qs.get(n + 1)?),
+            _ => return None,
         }
+    };
+    let qlen = q.len_utf8();
+    if inner {
+        return Some((a + qlen, b));
     }
-    None
+    let blank = |c: &char| *c == ' ' || *c == '\t';
+    let after: usize = line[b + qlen..].chars().take_while(blank).map(char::len_utf8).sum();
+    let before: usize = if after == 0 { line[..a].chars().rev().take_while(blank).map(char::len_utf8).sum() } else { 0 };
+    Some((a - before, b + qlen + after))
 }
 
-fn find_bracket_pair(line: &str, rel: usize, open: char, close: char, inner: bool) -> Option<(usize, usize)> {
+/// The innermost `open`…`close` around `rel` in `text`. Inner over whole lines (`{` ending its
+/// line, `}` alone on its own) leaves the brackets' lines as they are, as Vim's `i{`.
+fn find_bracket_pair(text: &str, rel: usize, open: char, close: char, inner: bool) -> Option<(usize, usize)> {
     let mut stack = Vec::new();
     let mut best: Option<(usize, usize)> = None;
-    for (i, c) in line.char_indices() {
+    for (i, c) in text.char_indices() {
         if c == open {
             stack.push(i);
         } else if c == close
@@ -2074,10 +2440,25 @@ fn find_bracket_pair(line: &str, rel: usize, open: char, close: char, inner: boo
         }
     }
     let (a, b) = best?;
-    let olen = open.len_utf8();
-    let clen = close.len_utf8();
-    Some(if inner { (a + olen, b) } else { (a, b + clen) })
+    if !inner {
+        return Some((a, b + close.len_utf8()));
+    }
+    let mut s = a + open.len_utf8();
+    let mut e = b;
+    if text[s..e].starts_with('\n') {
+        s += 1;
+        if let Some(ls) = text[s..e].rfind('\n').map(|i| s + i + 1)
+            && text[ls..e].chars().all(|c| c == ' ' || c == '\t')
+        {
+            e = ls;
+        }
+    }
+    Some((s, e))
 }
+
+#[cfg(test)]
+#[path = "vim_tests.rs"]
+mod review_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2380,5 +2761,50 @@ mod tests {
         assert_eq!(core.doc.blocks[0].text.text, "ABc 中D");
         type_seq(&mut vim, &mut core, "u");
         assert_eq!(core.doc.blocks[0].text.text, "ABc 中d");
+    }
+
+    /// Found by the fuzzer: from inside a table cell, `vGd` merged the paragraph after the table
+    /// into the cell and emptied the cell beside it, and `dgg` deleted the whole table. A Visual
+    /// selection and an operator's motion stop at the cell's edge (as a mouse selection does), and
+    /// one in the text outside stops before the table.
+    #[test]
+    fn operators_and_visual_stay_in_their_table_cell() {
+        let flat = |c: &Core| crate::docxml::serialize(&c.doc).lines().map(str::trim).filter(|l| l.starts_with("<p") || l.starts_with("<tr")).collect::<Vec<_>>().join(" ");
+        for (keys, from, want) in [
+            ("vGd", "cell one", "<p>before</p> <tr><td><p>ce</p></td><td><p>c2</p></td></tr> <p>after</p>"),
+            ("vggd", "cell one", "<p>before</p> <tr><td><p>l one</p></td><td><p>c2</p></td></tr> <p>after</p>"),
+            ("dG", "cell one", "<p>before</p> <tr><td><p></p></td><td><p>c2</p></td></tr> <p>after</p>"),
+            ("dgg", "cell one", "<p>before</p> <tr><td><p></p></td><td><p>c2</p></td></tr> <p>after</p>"),
+            ("d}", "cell one", "<p>before</p> <tr><td><p>ce</p></td><td><p>c2</p></td></tr> <p>after</p>"),
+            ("vwwwd", "before", "<p>be</p> <tr><td><p>cell one</p></td><td><p>c2</p></td></tr> <p>after</p>"),
+            ("vbbbd", "after", "<p>before</p> <tr><td><p>cell one</p></td><td><p>c2</p></td></tr> <p>er</p>"),
+            ("2dd", "cell one", "<p>before</p> <tr><td><p></p></td><td><p>c2</p></td></tr> <p>after</p>"),
+        ] {
+            let mut core = Core::new(crate::docxml::parse("<title>T</title><p>before</p><table><tr><td><p>cell one</p></td><td><p>c2</p></td></tr></table><p>after</p>").unwrap());
+            let mut at = None;
+            core.doc.for_each_block(|b| if b.text.text == from { at = Some(b.id) });
+            core.sel = Selection::caret(Pos::new(at.unwrap(), 2));
+            let mut vim = VimState::default();
+            vim.enter_normal(&mut core);
+            type_seq(&mut vim, &mut core, keys);
+            assert_eq!(flat(&core), want, "{keys} from {from:?}");
+        }
+    }
+
+    /// Found by the fuzzer: `2dd` (or `Vjd`) after a picture left block mode on it, where the
+    /// next keys were no longer Vim's (`j` moved the block selection, Backspace deleted the picture).
+    #[test]
+    fn deleting_lines_after_a_picture_stays_in_normal_mode() {
+        let mut core = Core::new(crate::docxml::parse("<title>T</title><img src=\"a.png\"/><p>a</p><p>b</p>").unwrap());
+        let (img, a) = (core.doc.blocks[0].id, core.doc.blocks[1].id);
+        core.sel = Selection::caret(Pos::new(a, 0));
+        let mut vim = VimState::default();
+        vim.enter_normal(&mut core);
+        type_seq(&mut vim, &mut core, "2dd");
+        assert_eq!(core.doc.blocks.len(), 1);
+        assert!(core.block_sel.is_none(), "{:?}", core.block_sel);
+        assert_eq!((vim.mode, core.sel), (VimMode::Normal, Selection::caret(Pos::new(img, 0))));
+        type_seq(&mut vim, &mut core, "u");
+        assert_eq!(core.doc.blocks.len(), 3);
     }
 }

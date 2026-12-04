@@ -430,7 +430,7 @@ impl R<'_> {
                             .justify_center()
                             .text_size(px(20.))
                             .line_height(px(24.))
-                            .cursor_pointer()
+                            .cursor_default()
                             .hover(|s| s.bg(Theme::fill_hover()))
                             .tip_above(crate::settings::text("点击更换图标"), None)
                             .child(emoji.clone())
@@ -571,7 +571,7 @@ impl R<'_> {
                 .w(px(16. + pad))
                 .h(px(16.))
                 .pl(px(pad))
-                .cursor_pointer()
+                .cursor_default()
                 .child(
                     icon("triangle-down", 16., Theme::icon())
                         .group_hover("fold-handler", |s| s.text_color(Theme::text()))
@@ -690,7 +690,7 @@ impl R<'_> {
             BlockKind::Ordered { .. } => div()
                 .id(("ordered-number", id.0))
                 .rounded(px(3.))
-                .cursor_pointer()
+                .cursor_default()
                 .hover(|s| s.bg(Theme::fill_hover()))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
@@ -725,7 +725,7 @@ impl R<'_> {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
+                    .cursor_default()
                     .when(done, |d| d.child(icon("todo-check", (box_size * 13. / 17.).round(), check)))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -847,7 +847,7 @@ impl R<'_> {
                 .text_size(px(14.))
                 .line_height(px(22.))
                 .text_color(Theme::text_caption())
-                .cursor_pointer()
+                .cursor_default()
                 .hover(|s| s.bg(Theme::fill_hover_strong()))
                 .active(|s| s.bg(crate::theme::adapt(rgba(0x1f232933).into())))
         };
@@ -913,7 +913,7 @@ impl R<'_> {
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
+            .cursor_default()
             .when(!folded, |d| d.opacity(0.).group_hover(g.clone(), |s| s.opacity(1.)))
             .child(
                 div()
@@ -1186,6 +1186,7 @@ impl Editor {
         self.core.doc.icon.is_some().hash(&mut h);
         self.core.doc.cover.as_ref().map(|_| cover_h.to_bits()).hash(&mut h);
         self.info.hidden.hash(&mut h);
+        (crate::settings::title_mode(), self.title_hidden()).hash(&mut h);
         let mut keys = vec![h.finish()];
         // The space below the last block changes with 打字机模式 and the page's height.
         let links = self.links_key() ^ (self.below_h.to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -1261,6 +1262,11 @@ impl Editor {
         self.item_keys = keys;
     }
 
+    /// 外观 › 标题 隐藏 (#558) leaves the title out while it has text and the caret is elsewhere.
+    pub(super) fn title_hidden(&self) -> bool {
+        crate::settings::title_mode() == 2 && !self.core.doc.title.is_empty() && self.core.sel.head.block != TITLE
+    }
+
     /// The list item showing `id` (the deepest row on its path).
     pub(super) fn item_of(&self, id: BlockId) -> Option<usize> {
         if id == TITLE {
@@ -1311,20 +1317,27 @@ impl Editor {
                 let tf = theme::title_font();
                 if tf != theme::body_font() { spec.font = Some(tf); }
                 cover = self.cover_el(window, cx);
-                div()
-                    .relative()
-                    .group("doc-header")
-                    .pt(px(if crate::settings::feishu() { 48. } else { 52. }))
-                    .pb(px(if crate::settings::feishu() { 22. } else { 24. }))
-                    .children(self.header_entries(cx))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .children(self.doc_icon_el(cx))
-                            .child(div().flex_1().min_w_0().child(r.text_el(TITLE, &self.core.doc.title, spec, Align::Left, Some(crate::settings::text("请输入标题").into())))),
-                    )
-                    .into_any_element()
+                // 外观 › 标题 隐藏 (#558): the page keeps its top margin and the icon; the title comes back with the caret.
+                if self.title_hidden() {
+                    div().relative().group("doc-header").pt(px(if crate::settings::feishu() { 48. } else { 52. }))
+                        .children(self.header_entries(cx)).children(self.doc_icon_el(cx).map(|ic| div().pb(px(8.)).child(ic)))
+                        .into_any_element()
+                } else {
+                    div()
+                        .relative()
+                        .group("doc-header")
+                        .pt(px(if crate::settings::feishu() { 48. } else { 52. }))
+                        .pb(px(if crate::settings::feishu() { 22. } else { 24. }))
+                        .children(self.header_entries(cx))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .children(self.doc_icon_el(cx))
+                                .child(div().flex_1().min_w_0().child(r.text_el(TITLE, &self.core.doc.title, spec, Align::Left, Some(crate::settings::text("请输入标题").into())))),
+                        )
+                        .into_any_element()
+                }
             }
             Item::Block { path, gap } => {
                 let Some((&bi, outer)) = path.split_last() else { return div().into_any_element() };
@@ -2193,7 +2206,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
                             .justify_center()
                             .text_size(px(20.))
                             .line_height(px(24.))
-                            .cursor_pointer()
+                            .cursor_default()
                             .hover(|s| s.bg(Theme::fill_hover()))
                             .tip_above(crate::settings::text("点击更换图标"), None)
                             .child(SharedString::from(emoji.clone()))
@@ -2371,7 +2384,7 @@ fn list_item_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env: Env, 
             BlockKind::Ordered { .. } => div()
                 .id(("ordered-number", id.0))
                 .rounded(px(3.))
-                .cursor_pointer()
+                .cursor_default()
                 .hover(|s| s.bg(Theme::fill_hover()))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
@@ -2405,7 +2418,7 @@ fn list_item_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env: Env, 
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
+                    .cursor_default()
                     .when(done, |d| d.child(icon("todo-check", box_size * 0.875, check)))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2524,7 +2537,7 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
                 .text_size(px(14.))
                 .line_height(px(22.))
                 .text_color(Theme::text_caption())
-                .cursor_pointer()
+                .cursor_default()
                 .hover(|s| s.bg(Theme::fill_hover_strong()))
                 .active(|s| s.bg(crate::theme::adapt(rgba(0x1f232933).into())))
         };
@@ -2590,7 +2603,7 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
+            .cursor_default()
             .when(!folded, |d| d.opacity(0.).group_hover(g.clone(), |s| s.opacity(1.)))
             .child(
                 div()

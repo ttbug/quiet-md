@@ -142,7 +142,7 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, r: &Rec
     let nav = |id: &'static str, up: bool, to: Option<RecId>| {
         let glyph = icon("chevron-down", 16., crate::design::color::foreground());
         div().id(id).flex_none().size(px(crate::design::geo().tool_h)).rounded(px(crate::design::geo().button_r.min(10.))).flex().items_center().justify_center()
-            .when(to.is_some(), |d| d.cursor_pointer().hover(|s| s.bg(crate::design::color::muted()))).when(to.is_none(), |d| d.opacity(0.5))
+            .when(to.is_some(), |d| d.cursor_default().hover(|s| s.bg(crate::design::color::muted()))).when(to.is_none(), |d| d.opacity(0.5))
             .child(if up { glyph.with_transformation(Transformation::rotate(percentage(0.5))) } else { glyph })
             .on_click(cx.listener(move |v, _, window, cx| if let Some(to) = to { open(v, to, window, cx) }))
     };
@@ -162,7 +162,7 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, r: &Rec
     // a value's box: a hairline while it is typed in, a tint under the pointer when a click would edit it
     let value_box = |id: ElementId, editing: bool, clickable: bool| div().id(id).flex_1().min_w_0().min_h(px(crate::design::geo().field_h)).px(px(8.)).py(px(6.)).flex().items_center().rounded(px(crate::design::geo().tool_r)).border_1()
         .border_color(if editing { Theme::primary() } else { transparent_black() })
-        .when(clickable && !editing, |d| d.cursor_pointer().hover(|s| s.bg(Theme::fill_hover())));
+        .when(clickable && !editing, |d| d.cursor_default().hover(|s| s.bg(Theme::fill_hover())));
     let input = |d: Stateful<Div>| d.children(ui.input.clone().map(|i| div().flex_1().min_w_0().child(i)));
     let empty = |text: &str| div().text_color(Theme::text_placeholder()).child(label(text));
 
@@ -184,7 +184,7 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, r: &Rec
             FieldType::Checkbox => Some(checkbox(matches!(val, Value::Bool(true))).into_any_element()),
             FieldType::Rating => {
                 let n = val.as_number().unwrap_or(0.);
-                Some(div().flex().items_center().gap(px(2.)).children((1..=f.stars()).map(|s| div().id(("tb-rec-star", (fid as usize) << 4 | s as usize)).cursor_pointer()
+                Some(div().flex().items_center().gap(px(2.)).children((1..=f.stars()).map(|s| div().id(("tb-rec-star", (fid as usize) << 4 | s as usize)).cursor_default()
                     .child(icon("star", 16., if (s as f64) <= n { star() } else { crate::design::color::border() }))
                     .on_click(cx.listener(move |v, _, window, cx| {
                         commit(v, true, window, cx);

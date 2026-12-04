@@ -12,11 +12,15 @@ pub mod changes;
 pub mod clip_html;
 pub mod data_images;
 pub mod diff;
+pub mod doc_stats;
 pub mod drop_later;
 pub mod docxml;
 pub mod editor;
 pub mod emoji;
 pub mod file_ids;
+pub mod find;
+#[cfg(test)]
+mod format_fuzz_tests;
 pub mod guides;
 pub mod lang;
 pub mod markdown;

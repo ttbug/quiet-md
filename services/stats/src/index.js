@@ -116,21 +116,27 @@ export function appRows(b, now) {
   return reportDays(b, now, (d) => count(d.opens, 100000) && d.opens > 0 ? { opens: d.opens } : null);
 }
 
-export async function collect(env, now = new Date()) {
+export async function collect(env, now = new Date(), { github: withGithub = true } = {}) {
   const yesterday = dayOf(new Date(now.getTime() - 86400e3));
   // Cloudflare: every day since the last good run, oldest first, at most MAX_DAYS per run
-  // (the analytics only reach 30 days back; a gap older than that is lost).
+  // (the analytics only reach 30 days back; a gap older than that is lost). The last
+  // REFRESH_DAYS days are always collected again: at 00:30 UTC Cloudflare may not have all
+  // of yesterday yet (2026-12-02 came in at a fifth of its traffic), and a day's rows are
+  // replaced whole, so the next run fills in what arrived late.
   const oldest = dayOf(new Date(now.getTime() - 30 * 86400e3));
+  const refresh = dayOf(new Date(now.getTime() - Number(env.REFRESH_DAYS || 2) * 86400e3));
   for (const [source, f] of [['cloudflare', cloudflare], ['site', site]]) {
     const last = await env.DB.prepare('SELECT max(day) AS d FROM runs WHERE source = ? AND error IS NULL').bind(source).first('d');
     let day = last ? next(last) : oldest;
+    if (day > refresh) day = refresh;
     if (day < oldest) day = oldest;
     for (let n = 0; day <= yesterday && n < Number(env.MAX_DAYS || 3); day = next(day), n++) {
       await run(env, source, day, () => f(env, day));
     }
   }
   // GitHub: one snapshot per day, filed under yesterday (the run is just after midnight UTC).
-  await run(env, 'github', yesterday, () => github(env, yesterday));
+  // A catch-up run later in the day passes github: false, or it would file today's counters as yesterday's.
+  if (withGithub) await run(env, 'github', yesterday, () => github(env, yesterday));
   // quiet's reports arrive when its user next runs it, often days later: the last week again.
   for (let day = dayOf(new Date(now.getTime() - 7 * 86400e3)); day <= yesterday; day = next(day)) {
     await run(env, 'cli', day, () => cli(env, day));

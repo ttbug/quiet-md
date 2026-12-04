@@ -66,15 +66,19 @@ impl Editor {
 
     /// 设置 turned Vim on or off: start in Normal, or drop what was pending.
     pub fn vim_pref_changed(&mut self, cx: &mut Context<Self>) {
+        // An Insert left open (Vim turned off in it) ends as one undo step.
+        self.core.end_group();
         self.vim = Default::default();
         (self.which_key.0, self.which_key.1) = (false, None);
         if self.vim_enabled() { self.vim.enter_normal(&mut self.core); }
         cx.notify();
     }
 
-    /// A mouse selection ended: a range is Visual, a click leaves Visual for Normal.
+    /// A mouse selection ended: a range is Visual, a click leaves Visual for Normal; in Insert a
+    /// click begins a new undo step (and what `.` repeats).
     pub(super) fn vim_after_pointer(&mut self) {
-        if !self.vim_enabled() || self.vim.mode == VimMode::Insert { return }
+        if !self.vim_enabled() { return }
+        if self.vim.mode == VimMode::Insert { return self.vim.insert_moved(&mut self.core) }
         if !self.core.sel.is_collapsed() && !self.core.in_block_mode() {
             if self.vim.mode == VimMode::Normal { self.vim.mode = VimMode::VisualChar; }
         } else {

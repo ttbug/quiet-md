@@ -258,7 +258,7 @@ pub(crate) fn window_controls(window: &Window) -> Option<Div> {
     let ink = crate::design::color::foreground();
     // Windows must receive mouse-down to arm its native caption buttons.
     let button = |id: &'static str, area: WindowControlArea, label: &'static str| {
-        div().id(id).size(px(crate::app::HEADER_ACTIONS_H)).mx(px(7.)).rounded(px(8.)).flex_none().flex().items_center().justify_center().cursor_pointer()
+        div().id(id).size(px(crate::app::HEADER_ACTIONS_H)).mx(px(7.)).rounded(px(8.)).flex_none().flex().items_center().justify_center().cursor_default()
             .occlude()
             .when(cfg!(target_os = "linux"), |d| d.no_drag())
             .when(cfg!(target_os = "windows"), |d| d.window_control_area(area))
@@ -420,7 +420,7 @@ pub fn cjk_punct_font() -> Option<&'static str> { crate::fonts::cjk_punct_instal
 /// caches its first, unconstrained measurement when nowrap).
 pub struct UiText {
     text: SharedString,
-    hit: Option<(std::ops::Range<usize>, Hsla)>,
+    hit: Option<(Vec<std::ops::Range<usize>>, Hsla)>,
     optical: bool,
     strut: bool,
 }
@@ -451,14 +451,15 @@ impl UiText {
     /// same text being edited.
     pub fn strut(mut self) -> Self { self.strut = true; self }
 
-    pub fn hit(mut self, range: Option<std::ops::Range<usize>>, color: Hsla) -> Self {
-        self.hit = range.map(|r| (r, color));
+    /// `ranges` in `color` (搜索's hits; each term's, #467).
+    pub fn hits(mut self, ranges: Vec<std::ops::Range<usize>>, color: Hsla) -> Self {
+        self.hit = (!ranges.is_empty()).then_some((ranges, color));
         self
     }
 
     fn runs(&self, style: &TextStyle) -> Vec<TextRun> {
         match &self.hit {
-            Some((r, c)) => ui_runs(&self.text, style, std::slice::from_ref(r), *c),
+            Some((r, c)) => ui_runs(&self.text, style, r, *c),
             None => ui_runs(&self.text, style, &[], style.color),
         }
     }
@@ -527,16 +528,30 @@ fn truncated(line: &ShapedLine, runs: &[TextRun], suffix: &str, font_size: Pixel
 
 thread_local! {
     /// `cap_height`'s answers, by font and size (measured once, then read every frame).
-    static CAPS: RefCell<std::collections::HashMap<(FontId, u32), Pixels>> = RefCell::new(std::collections::HashMap::new());
+    static CAPS: RefCell<std::collections::HashMap<(FontId, u32), Option<Pixels>>> = RefCell::new(std::collections::HashMap::new());
 }
 
-/// The capitals' height from an "H" (the font's own cap height where it has none).
-fn cap_height(ts: &WindowTextSystem, id: FontId, size: Pixels) -> Pixels {
+/// The capitals' height from the outline of an "H", else the font's own cap height; None when
+/// neither is a height inside the font's ascent. CoreText and DirectWrite measure the outline;
+/// cosmic-text (Linux, the website) answers with the glyph's advance box, as wide as its advance
+/// (an outline is narrower: an H has side bearings) and as tall as its vertical advance, ascent +
+/// descent in a font without vertical metrics: taken as the cap height it pushed `optical` text
+/// down by the descent, 3 pt below the icons on its line.
+fn cap_height(ts: &WindowTextSystem, id: FontId, size: Pixels) -> Option<Pixels> {
     let key = (id, f32::from(size).to_bits());
     if let Some(c) = CAPS.with(|m| m.borrow().get(&key).copied()) { return c }
-    let c = ts.typographic_bounds(id, size, 'H').map(|b| b.size.height.abs()).unwrap_or_else(|_| ts.cap_height(id, size));
+    let advance = ts.advance(id, size, 'H').map(|a| a.width).unwrap_or_default();
+    let h = ts.typographic_bounds(id, size, 'H').ok().map(|b| b.size.map(|v| v.abs()));
+    let c = pick_cap(h, advance, ts.cap_height(id, size), ts.ascent(id, size));
     CAPS.with(|m| m.borrow_mut().insert(key, c));
     c
+}
+
+/// `cap_height`'s choice: the "H"'s box `h` when it is narrower than the H's `advance` (an outline),
+/// else the font's own cap height `font_cap`; either only inside the `ascent`.
+fn pick_cap(h: Option<Size<Pixels>>, advance: Pixels, font_cap: Pixels, ascent: Pixels) -> Option<Pixels> {
+    let fits = |c: &Pixels| *c > px(0.) && *c < ascent;
+    h.filter(|b| b.width < advance - px(0.01)).map(|b| b.height).filter(fits).or_else(|| Some(font_cap).filter(fits))
 }
 
 impl Element for UiText {
@@ -618,10 +633,11 @@ impl Element for UiText {
                 // the capitals' height from an "H": PingFang's own cap height (0.86 em) is its ideographs',
                 // and taken at its word it pushed Latin text a point down instead of centring it
                 let id = ts.resolve_font(&run.font);
-                let cap = cap_height(&ts, id, layout.font_size);
                 // the capitals' middle sits (ascent - descent - cap) / 2 below the box's; to whole device pixels
-                let sf = window.scale_factor();
-                origin.y -= px((f32::from(line.ascent - line.descent - cap) / 2. * sf).round() / sf);
+                if let Some(cap) = cap_height(&ts, id, layout.font_size) {
+                    let sf = window.scale_factor();
+                    origin.y -= px((f32::from(line.ascent - line.descent - cap) / 2. * sf).round() / sf);
+                }
             }
             if self.strut {
                 let ts = window.text_system().clone();
@@ -767,3 +783,23 @@ pub fn header_icon(id: &'static str, name: &'static str) -> crate::design::Butto
     crate::design::Button::ghost(id).icon(name).size(px(crate::app::HEADER_ACTIONS_H)).no_drag()
 }
 
+
+#[cfg(test)]
+mod cap_tests {
+    use super::pick_cap;
+    use gpui::{px, size};
+
+    /// The three answers `typographic_bounds('H')` gives at 14 px (the breadcrumbs, 2026-12-04).
+    #[test]
+    fn the_cap_height_comes_from_an_outline_only() {
+        // CoreText (SF): the outline, side bearings and all
+        assert_eq!(pick_cap(Some(size(px(7.875), px(9.864))), px(10.4), px(9.864), px(13.535)), Some(px(9.864)));
+        // DirectWrite (Microsoft YaHei UI): the outline
+        assert_eq!(pick_cap(Some(size(px(8.094), px(10.589))), px(10.8), px(10.6), px(14.219)), Some(px(10.589)));
+        // cosmic-text (Arial): the advance box, ascent + descent tall; the font's cap height instead
+        assert_eq!(pick_cap(Some(size(px(10.11), px(15.64))), px(10.11), px(10.03), px(12.67)), Some(px(10.03)));
+        // ... and a font without one (DejaVu Sans: 0): no lift, the font's box centred as it is
+        assert_eq!(pick_cap(Some(size(px(10.53), px(16.30))), px(10.53), px(0.), px(13.0)), None);
+        assert_eq!(pick_cap(None, px(10.), px(10.03), px(12.67)), Some(px(10.03)));
+    }
+}

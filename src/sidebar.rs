@@ -71,7 +71,7 @@ pub(crate) fn footer_row(id: &'static str, glyph: &'static str, label: &'static 
         .flex()
         .items_center()
         .rounded(px(ROW_R))
-        .cursor_pointer()
+        .cursor_default()
         .text_size(px(theme::ui_font()))
         .line_height(px(20.))
         .text_color(Theme::sidebar_text())
@@ -349,7 +349,7 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
+                        .cursor_default()
                         .group("batch-all")
                         .child(checkbox(if all { Check::On } else if n > 0 { Check::Partial } else { Check::Off }, false))
                         .on_click(cx.listener(move |w, _, _, cx| {
@@ -379,7 +379,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .rounded(px(6.))
-                .cursor_pointer()
+                .cursor_default()
                 .hover(|s| s.bg(Theme::sidebar_hover()))
                 .tip(if folded { crate::settings::text("点击展开") } else { crate::settings::text("点击折叠") }, None)
                 .child(div().pr(px(4.)).text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::sidebar_section()).child(title))
@@ -455,7 +455,7 @@ impl Workspace {
             .group("doc-row")
             .mb(px(ROW_GAP))
             .rounded(px(ROW_R))
-            .cursor_pointer()
+            .cursor_default()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
