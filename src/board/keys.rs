@@ -173,7 +173,7 @@ fn key_down(me: &mut BoardView, ev: &KeyDownEvent, window: &mut Window, cx: &mut
     if super::chrome::color_picker::hotkey(me, ev, window, cx) { cx.stop_propagation(); return; }
     let m = &ev.keystroke.modifiers;
     let key = ev.keystroke.key.as_str();
-    let cmd = if cfg!(target_os = "macos") { m.platform } else { m.control };
+    let cmd = crate::shortcuts::secondary(m);
     // `onKeyDown`: ⌘⌫ asks to reset the canvas; G / S open the background /
     // stroke picker and ⇧F the font list, for the selection or the tool
     if cmd && !m.alt && matches!(key, "backspace" | "delete") { super::chrome::set_pop(Some(super::chrome::Pop::ClearCanvas), cx); cx.stop_propagation(); return; }
@@ -248,7 +248,7 @@ fn enter(me: &mut BoardView, window: &mut Window, cx: &mut Context<BoardView>) {
     let [e] = sel.as_slice() else { return };
     if e.is_image() { super::tools::crop::start(me, &e.id, cx); return; }
     let mods = window.modifiers();
-    let cmd = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
+    let cmd = crate::shortcuts::secondary(&mods);
     if cmd || e.is_line() {
         if e.is_linear() && !me.linear.as_ref().is_some_and(|l| l.is_editing && l.element_id == e.id) && !e.is_elbow_arrow() {
             me.store.schedule_capture();

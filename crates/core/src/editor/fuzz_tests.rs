@@ -289,6 +289,12 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
         }
         // A miss on the chance guard falls through to trailing_line below.
         24 if rng.chance(15) => format!("space_document = {}", c.space_document()),
+        // a version from elsewhere restored over the page (cloud history)
+        24 if rng.chance(5) => {
+            let doc = parse("<title>Restored</title><h1>Heading</h1><p>one</p><ul><li>two</li></ul>").unwrap();
+            c.replace_document(doc);
+            "replace_document".into()
+        }
         25 if rng.chance(40) => {
             // `$x$` typed delimiters first (#69), then the caret leaves it.
             let d = *rng.pick(&["$$", "$$$$"]);
@@ -1418,11 +1424,14 @@ pub(crate) fn run_seeds(seeds: std::ops::Range<u64>, run: impl Fn(u64) + Sync) -
     }
     let next = std::sync::atomic::AtomicU64::new(seeds.start);
     let fails = std::sync::Mutex::new(vec![]);
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    // Quiet only on the seed threads: other tests running alongside keep their panic messages.
+    thread_local! { static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) } }
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| { let prev = std::panic::take_hook(); std::panic::set_hook(Box::new(move |i| if !QUIET.with(|q| q.get()) { prev(i) })) });
     std::thread::scope(|s| {
         for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
             s.spawn(|| loop {
+                QUIET.with(|q| q.set(true));
                 let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if seed >= seeds.end { break }
                 if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(seed))) {
@@ -1432,7 +1441,6 @@ pub(crate) fn run_seeds(seeds: std::ops::Range<u64>, run: impl Fn(u64) + Sync) -
             });
         }
     });
-    std::panic::set_hook(hook);
     let mut fails = fails.into_inner().unwrap();
     fails.sort_by_key(|f| f.0);
     fails

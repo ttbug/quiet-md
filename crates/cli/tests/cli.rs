@@ -11,7 +11,10 @@ static N: AtomicU32 = AtomicU32::new(0);
 
 /// A fresh library holding `docs` (title, Markdown body).
 fn library(docs: &[(&str, &str)]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("quiet-cli-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    // The start time too: files beside it (`with_extension`: a usage file, sources) aren't removed, and a
+    // later run given the same process id would find them (a usage file already past its notice).
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("quiet-cli-test-{}-{}-{t}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&dir);
     let mut store = Store::open_at(dir.clone()).unwrap();
     for (title, md) in docs {

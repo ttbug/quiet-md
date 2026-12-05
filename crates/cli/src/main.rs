@@ -15,6 +15,7 @@ mod library;
 mod mcp;
 mod output;
 mod session;
+mod sync;
 mod table_schema;
 mod tables;
 mod usage;
@@ -40,7 +41,7 @@ pub struct Args {
     flags: Vec<String>,
 }
 
-const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "seq-auto", "no-seq-auto", "relative", "all", "regex"];
+const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "seq-auto", "no-seq-auto", "relative", "all", "regex", "device", "merge", "everywhere"];
 
 pub fn parse(raw: Vec<String>) -> R<Args> {
     let a = parse_as(raw.clone(), false)?;
@@ -527,6 +528,8 @@ pub fn execute(raw: Vec<String>, mut input: Input, out: &mut String) -> R<()> {
         _ if a.has("help") => { *out += &help::of(Some(&cmd))?; return Ok(()); }
         // The sidebar's list, which may be empty: no library to open first.
         "folders" => return app_control::folders(&a, out),
+        // Cloud sync: the account and the synced folders, no library to open first.
+        "sync" => return sync::sync(&a, out),
         _ => {}
     }
     let json_out = a.has("json");

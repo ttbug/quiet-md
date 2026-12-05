@@ -1135,7 +1135,7 @@ impl R<'_> {
         let below = below || code_too;
         let pic = shown.map(|d| {
             let k = (avail / d.size.0).min(1.);
-            div().w(px(d.size.0 * k)).h(px(d.size.1 * k)).max_w_full().child(img(d.image).size_full().object_fit(ObjectFit::Contain))
+            div().w(px(d.size.0 * k)).h(px(d.size.1 * k)).max_w_full().child(img(d.source()).size_full().object_fit(ObjectFit::Contain))
         });
         Some((
             div()
@@ -1216,6 +1216,12 @@ impl Editor {
         // Rows whose look depends on editor state, not the document.
         let mut nonces = self.grid_overrides();
         nonces.extend(self.image_nonces(focused).into_iter().chain(self.button_nonce()).chain(self.diagram_nonce(focused)));
+        // Cloud sync's conflict bars ride on the rows they sit over (the title's on the header).
+        let bars = self.place_cloud_bars();
+        if bars != 0 {
+            nonces.extend(self.cloud_place.at.keys().map(|id| (*id, bars)));
+            if !self.cloud_place.head.is_empty() { keys[0] ^= bars; }
+        }
         // Walking a long document costs ~1.5ms (1M chars): skip it when
         // nothing the rows depend on changed, as on every scrolling frame.
         let mut fh = FxHasher::default();
@@ -1340,16 +1346,19 @@ impl Editor {
                 let tf = theme::title_font();
                 if tf != theme::body_font() { spec.font = Some(tf); }
                 cover = self.cover_el(window, cx);
+                let bars = self.cloud_bars_el(None, false, cx);
                 // 外观 › 标题 隐藏 (#558): the page keeps its top margin and the icon; the title comes back with the caret.
                 if self.title_hidden() {
-                    div().relative().group("doc-header").pt(px(if crate::settings::feishu() { 48. } else { 52. }))
+                    div().relative().group("doc-header").children(bars.map(|b| div().pt(px(16.)).child(b))).pt(px(if crate::theme::compact(f32::from(window.viewport_size().width)) { 20. } else if crate::settings::feishu() { 48. } else { 52. }))
                         .children(self.header_entries(cx)).children(self.doc_icon_el(cx).map(|ic| div().pb(px(8.)).child(ic)))
                         .into_any_element()
                 } else {
                     div()
                         .relative()
                         .group("doc-header")
-                        .pt(px(if crate::settings::feishu() { 48. } else { 52. }))
+                        .children(bars.map(|b| div().pt(px(16.)).child(b)))
+                        // A phone's title sits just under the top bar.
+                        .pt(px(if crate::theme::compact(f32::from(window.viewport_size().width)) { 20. } else if crate::settings::feishu() { 48. } else { 52. }))
                         .pb(px(if crate::settings::feishu() { 22. } else { 24. }))
                         .children(self.header_entries(cx))
                         .child(
@@ -1427,7 +1436,11 @@ impl Editor {
                 if self.drag_fx_moving() {
                     window.request_animation_frame();
                 }
-                Shift::wrap(row, shift)
+                let (over, under) = (self.cloud_bars_el(Some(b.id), false, cx), self.cloud_bars_el(Some(b.id), true, cx));
+                if over.is_none() && under.is_none() { Shift::wrap(row, shift) } else {
+                    let left = 25. * depth as f32;
+                    div().w_full().children(over.map(|o| div().pt(px(gap)).pl(px(left)).child(o))).child(Shift::wrap(row, shift)).children(under.map(|u| div().pl(px(left)).child(u))).into_any_element()
+                }
             }
             Item::Below => div()
                 .id("below")
@@ -1624,7 +1637,9 @@ impl Editor {
     /// item and refined on the next frame.
     fn apply_reveal(&mut self, window: &mut Window) {
         let Some((req, tries)) = self.reveal.take() else { return };
-        let view = self.list.viewport_bounds();
+        let mut view = self.list.viewport_bounds();
+        // Touch: the keyboard bar covers the page's foot; the caret stays above it.
+        if let Some(top) = self.key_bar_top(window) && top < view.bottom() { view.size.height = (top - view.top()).max(px(0.)); }
         let caret_rect = |p: Pos| {
             self.cache.borrow().get(&p.block).map(|l| {
                 let at = if self.caret_row_end == Some((p.block, p.offset)) {
@@ -1793,6 +1808,7 @@ impl Editor {
         let active = window.is_window_active();
         if (!focused || (self.which_key.2 && !active)) && (self.which_key.0 || self.which_key.1.is_some()) { self.which_key.0 = false; self.which_key.1 = None; }
         self.which_key.2 = active;
+        self.touch_frame(focused, window, cx);
         self.below_h = self.below_height();
         self.sync_items(focused, super::cover::cover_height(window));
         self.sync_lit(window);
@@ -1885,12 +1901,18 @@ impl Editor {
                         }
                     });
                 }
-                // Touch screens (iOS): long press to select.
+                // Touch screens (iOS): long press to select, selection handles.
                 {
                     let e = entity.clone();
                     window.on_mouse_event(move |ev: &LongPressEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble && (ev.phase != TouchPhase::Started || bounds.contains(&ev.start_position)) {
                             e.update(cx, |ed, cx| ed.on_long_press(ev, window, cx));
+                        }
+                    });
+                    let e = entity.clone();
+                    window.on_mouse_event(move |ev: &TouchDragEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble && (ev.phase != TouchPhase::Started || bounds.contains(&ev.start_position)) {
+                            e.update(cx, |ed, cx| ed.on_touch_drag(ev, window, cx));
                         }
                     });
                 }
@@ -2045,7 +2067,8 @@ impl Editor {
                     ed.end_block_drag(Some(ev.position), window, cx);
                     ed.button_release(ev.position, cx);
                     ed.gap_release(ev.position, window, cx);
-                    ed.end_drag(Some(ev.position), cx)
+                    ed.end_drag(Some(ev.position), cx);
+                    ed.touch_up(ev, window, cx)
                 }),
             );
         self.register_actions(root, cx)

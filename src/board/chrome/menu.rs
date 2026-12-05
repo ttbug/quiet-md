@@ -36,15 +36,17 @@ pub(crate) fn main_menu(me: &BoardView, window: &mut Window, cx: &mut Context<Bo
     // read as the button draws: by its click the press outside the menu has already shut it, and
     // pressing the button again must shut it, not open it anew (Radix's trigger toggles)
     let open = matches!(pop(cx), Some(Pop::MainMenu | Pop::CanvasBackground));
+    // a phone's trigger is the first button of the tool bar (`toolbar::render`), which starts here
+    let phone = crate::theme::compact(f32::from(window.viewport_size().width));
     let trigger = bar("board-main-menu-bar").child(Button::ghost("board-main-menu").sized(ButtonSize::Sm).icon("menu").has_popup().selected(open)
         .on_click(cx.listener(move |_, _, _, cx| set_pop(if open { None } else { Some(Pop::MainMenu) }, cx))));
     // the board sits in the note pane, under the app's header (which names it)
-    let mut col = div().absolute().top(px(style::TOP_PADDING)).left(px(style::PADDING)).child(trigger);
+    let mut col = div().absolute().top(px(style::TOP_PADDING)).left(px(style::PADDING)).when(!phone, |d| d.child(trigger));
     if open {
         let run = |a: BoardAction| cx.listener(move |me: &mut BoardView, _: &ClickEvent, window, cx| { set_pop(None, cx); me.run(a.clone(), window, cx) });
         let menu = dropdown("board-main-menu-list").w(px(crate::design::menu_w::MD))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| if pop(cx) == Some(Pop::MainMenu) { set_pop(None, cx) }))
-            .child(dropdown_item("board-mm-help", Some("circle-question"), tr("帮助", "Help"), Some("?".into()), false).on_click(run(BoardAction::ShowHelp)))
+            .child(dropdown_item("board-mm-help", Some("circle-question"), tr("帮助", "Help"), (!cfg!(target_os = "ios")).then(|| "?".into()), false).on_click(run(BoardAction::ShowHelp)))
             // (upstream shows it on an empty canvas too)
             .child(dropdown_item("board-mm-clear", Some("bin"), tr("重置画布", "Reset the canvas"), None, false)
                 .on_click(cx.listener(|_, _, _, cx| set_pop(Some(Pop::ClearCanvas), cx))))

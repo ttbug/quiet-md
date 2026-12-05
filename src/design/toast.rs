@@ -36,8 +36,12 @@ const LINES: usize = 3;
 const LIFE: f32 = 4.;
 const LIFE_ACTION: f32 = 6.;
 const FADE: f32 = 0.3;
-/// Below the window's top edge.
-const TOP: f32 = 32.;
+/// A phone's: below the window's header, clear of the path in it (a toast over the breadcrumbs hid
+/// where a move went), above the keyboard.
+const TOP: f32 = crate::app::HEADER_H + 8.;
+/// Elsewhere at the bottom, Sonner's `bottom-center` and its offset: under the header a toast
+/// still covered a folder page's first cards.
+const BOTTOM: Option<f32> = if super::touch() { None } else { Some(24.) };
 
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -263,16 +267,17 @@ pub fn toaster(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let shown: Vec<_> = s.live.iter().take(SHOWN).map(|l| (l.id, l.toast.clone(), l.clock.opacity())).collect();
     let closer = |id: u64| -> Run { Rc::new(move |window, cx| close(window, id, cx)) };
     let stack_el = if over {
-        // spread out: each whole, the newest on top
-        div().flex().flex_col().gap(px(GAP)).children(shown.into_iter().map(|(id, t, op)| t.card(id, Some(closer(id)), window).opacity(op)))
+        // spread out: each whole, the newest nearest the edge
+        div().flex().map(|d| if BOTTOM.is_some() { d.flex_col_reverse() } else { d.flex_col() }).gap(px(GAP))
+            .children(shown.into_iter().map(|(id, t, op)| t.card(id, Some(closer(id)), window).opacity(op)))
     } else {
-        // the ones behind as bare cards peeking out under the front one, drawn first so it covers them
+        // the ones behind as bare cards peeking out past the front one (away from the edge), drawn first so it covers them
         let mut it = shown.into_iter();
         let (fid, front, fop) = it.next()?;
         let behind: Vec<_> = it.enumerate().map(|(i, (id, t, op))| (i + 1, id, t, op)).collect();
         div().relative()
             .children(behind.into_iter().rev().map(|(i, id, _, op)| {
-                let (dy, dx) = (PEEK * i as f32, NARROW * i as f32);
+                let (dy, dx) = (if BOTTOM.is_some() { -PEEK } else { PEEK } * i as f32, NARROW * i as f32);
                 div().id(("toast-behind", id as usize)).absolute().top(px(dy)).bottom(px(-dy)).left(px(dx)).right(px(dx)).rounded(px(geo().toast_r))
                     .bg(color::popover()).shadow(shadow::toast()).opacity(op)
             }))
@@ -283,6 +288,7 @@ pub fn toaster(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         .capture_any_mouse_down(|_, window, cx| take_focus(window, cx))
         .on_key_down(|e, window, cx| if e.keystroke.key == "escape" && dismiss_front(window, cx) { cx.stop_propagation() })
         .child(stack_el);
-    Some(deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(TOP)))
+    let at = match BOTTOM { Some(b) => anchored().anchor(Anchor::BottomLeft).position(point(px(0.), window.viewport_size().height - px(b))), None => anchored().position(point(px(0.), px(TOP))) };
+    Some(deferred(at.position_mode(AnchoredPositionMode::Window)
         .child(div().w(vw).flex().justify_center().child(area))).with_priority(20).into_any_element())
 }

@@ -6129,6 +6129,9 @@ impl Window {
         self.last_input_modality = match &event {
             PlatformInput::KeyDown(_) => InputModality::Keyboard,
             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
+            // Quiet: files dragged in come with the pointer (the drop's targets go by hover), not
+            // as mouse moves: right after typing, a drop would otherwise land on nothing.
+            PlatformInput::FileDrop(FileDropEvent::Entered { .. } | FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. }) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };
@@ -6391,6 +6394,11 @@ impl Window {
                 self.dispatch_mouse_event(&down, cx);
                 cx.propagate_event = true;
                 self.dispatch_mouse_event(&up, cx);
+                // quiet.md: a finger leaves nothing hovered once lifted (UIKit has no hover for
+                // touches): park the pointer outside the window so the tapped row's hover style
+                // doesn't stay until the next touch.
+                self.mouse_position = point(px(-1.0e4), px(-1.0e4));
+                self.refresh();
             }
             RecognizedTouchGesture::TouchDrag(touch_drag) => {
                 self.mouse_position = touch_drag.start_position;

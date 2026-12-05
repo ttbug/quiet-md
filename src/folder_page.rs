@@ -77,13 +77,20 @@ fn table_srcs(blocks: &[crate::model::Block], out: &mut Vec<String>) {
     }
 }
 
+thread_local! {
+    /// The top-level folder of the card being built: its 数据库 paths are relative to it, which on a
+    /// phone holding several folders need not be the one of the document in front (`active_dir`).
+    static CARD_ROOT: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+fn card_root() -> std::path::PathBuf { CARD_ROOT.with(|r| r.borrow().clone()).unwrap_or_else(crate::store::Store::active_dir) }
+
 /// When the files in `srcs` (relative to the library) last changed, as one number; and
 /// which of their card grids have come in (`card_grid`), so a preview drawn before its
 /// grid was read is built again once it is.
 fn tables_time(srcs: &[String]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = rustc_hash::FxHasher::default();
-    let root = crate::store::Store::active_dir();
+    let root = card_root();
     for s in srcs { modified(&root.join(s)).hash(&mut h); }
     if !srcs.is_empty() { GRIDS.with(|g| g.borrow().arrived).hash(&mut h); }
     h.finish()
@@ -99,7 +106,7 @@ struct CardGrids {
     /// asked for it: past `KEPT` grids the longest unasked goes.
     done: HashMap<GridKey, (Option<std::time::SystemTime>, Option<Rc<crate::table::still::Thumb>>, web_time::Instant)>,
     /// Asked for this frame, not yet being read.
-    asked: Vec<(GridKey, fdl_core::table::TableRef, Option<std::time::SystemTime>)>,
+    asked: Vec<(GridKey, fdl_core::table::TableRef, Option<std::time::SystemTime>, std::path::PathBuf)>,
     reading: std::collections::HashSet<GridKey>,
     /// Grids come in so far, for `tables_time`.
     arrived: u64,
@@ -109,15 +116,16 @@ const KEPT: usize = 128;
 
 /// A card's grid of the 数据库 `r` (`inline`: a block in a page), or none while it is read
 /// (`fetch_card_grids`); a grid of an older file time stands in meanwhile.
-fn card_grid(root: &std::path::Path, r: &fdl_core::table::TableRef, inline: bool) -> Option<Rc<crate::table::still::Thumb>> {
+fn card_grid(r: &fdl_core::table::TableRef, inline: bool) -> Option<Rc<crate::table::still::Thumb>> {
+    let root = card_root();
     let path = root.join(&r.src);
     let time = modified(&path);
     let key = (path, r.table.clone(), r.view.clone(), inline);
     GRIDS.with(|g| {
         let mut g = g.borrow_mut();
         let have = g.done.get_mut(&key).map(|(t, grid, used)| { *used = web_time::Instant::now(); (*t == time, grid.clone()) });
-        if have.as_ref().is_none_or(|(fresh, _)| !fresh) && !g.reading.contains(&key) && !g.asked.iter().any(|(k, _, _)| *k == key) {
-            g.asked.push((key, r.clone(), time));
+        if have.as_ref().is_none_or(|(fresh, _)| !fresh) && !g.reading.contains(&key) && !g.asked.iter().any(|(k, _, _, _)| *k == key) {
+            g.asked.push((key, r.clone(), time, root));
         }
         have.and_then(|(_, grid)| grid)
     })
@@ -127,10 +135,9 @@ fn card_grid(root: &std::path::Path, r: &fdl_core::table::TableRef, inline: bool
 /// view run, cut to what a card shows), and draws the window again as each comes in; the main
 /// thread only lays the cut copy out.
 fn fetch_card_grids(cx: &mut Context<Workspace>) {
-    let asked = GRIDS.with(|g| { let mut g = g.borrow_mut(); let asked = std::mem::take(&mut g.asked); for (k, _, _) in &asked { g.reading.insert(k.clone()); } asked });
+    let asked = GRIDS.with(|g| { let mut g = g.borrow_mut(); let asked = std::mem::take(&mut g.asked); for (k, _, _, _) in &asked { g.reading.insert(k.clone()); } asked });
     let (rows, width) = crate::table::still::Thumb::room();
-    for (key, r, time) in asked {
-        let root = crate::store::Store::active_dir();
+    for (key, r, time, root) in asked {
         let read = cx.background_executor().spawn({ let r = r.clone(); async move { let _s = crate::devtools::span("card-grid-read"); fdl_core::table::block_still(&root, &r, rows, width) } });
         cx.spawn(async move |this, cx| {
             let still = read.await;
@@ -192,7 +199,7 @@ fn thumb_blocks(blocks: &[crate::model::Block], budget: &mut usize, depth: usize
                 let mut kind = b.kind.clone();
                 // The file and missing dimensions found once per cached thumbnail, not each frame:
                 // finding the file asks the disk (`moved_asset`), which a frame must not wait on.
-                let path = crate::store::image_path(src);
+                let path = crate::store::image_path_in(&card_root(), src);
                 let dimensions = path.as_deref().and_then(crate::editor::image::shown_dims);
                 let (iw, ih) = dimensions.map(|(w, h)| (w.max(1) as f32, h.max(1) as f32)).unwrap_or((690., 460.));
                 let w = width.unwrap_or_else(|| height.map(|h| h * iw / ih).unwrap_or(iw)).max(1.);
@@ -205,6 +212,16 @@ fn thumb_blocks(blocks: &[crate::model::Block], budget: &mut usize, depth: usize
                 kind
             }
             BlockKind::Raw { tag, .. } => BlockKind::Raw { tag: tag.clone(), xml: String::new() },
+            // A 画板's pictures, found in the card's top-level folder now: drawn later, they were
+            // looked for in the one in front (`active_dir`) and stayed placeholders.
+            BlockKind::Board(bd) if bd.files.values().any(|f| f.path.is_some()) => {
+                let root = card_root();
+                let mut board = (**bd).clone();
+                for f in board.files.values_mut() {
+                    if let Some(p) = f.path.as_deref().and_then(|s| crate::store::image_path_in(&root, s)) { f.path = Some(p.to_string_lossy().into_owned()); }
+                }
+                BlockKind::Board(std::sync::Arc::new(board))
+            }
             kind => kind.clone(),
         };
         let text = b.text.slice(0..end);
@@ -236,7 +253,7 @@ fn thumb_blocks(blocks: &[crate::model::Block], budget: &mut usize, depth: usize
         let mut copy = crate::model::Block::new(kind, preview);
         if let Some(n) = numbers.get(&b.id) { eqnos.insert(copy.id, *n); }
         // a 数据库 in a page: the top-left of its grid, once read (the card is built again when it comes in or its file changes)
-        if let BlockKind::DataTable(r) = &b.kind && let Some(g) = card_grid(&crate::store::Store::active_dir(), r, true) { grids.insert(copy.id, g); }
+        if let BlockKind::DataTable(r) = &b.kind && let Some(g) = card_grid(r, true) { grids.insert(copy.id, g); }
         if let BlockKind::Ordered { seq } = &mut copy.kind { sequence = seq.unwrap_or(sequence + 1); *seq = Some(sequence); } else { sequence = 0; }
         copy.bg = b.bg.clone(); copy.align = b.align;
         copy.children = thumb_blocks(&b.children, budget, depth + 1, numbers, eqnos, grids);
@@ -531,8 +548,18 @@ pub(crate) fn view_sort_sub() -> SortSubSet {
 
 pub struct FolderPage {
     pub grid: bool,
+    /// A phone's own choice: its pages are cards, two to a row, unless a list is asked for there.
+    pub phone_list: bool,
+    /// A phone's cards: a preview not built yet is queued here and built between frames
+    /// (`pump_thumbs`), not in the frame that scrolls it into view.
+    pub(crate) thumb_queue: RefCell<Vec<String>>,
+    pub(crate) thumb_deferred: std::cell::Cell<bool>,
+    /// Documents that could not be read (still in iCloud, mid-write) and when: asked for again a little later, not every frame.
+    pub(crate) thumb_failed: RefCell<HashMap<String, web_time::Instant>>,
+    pub(crate) thumb_task: Option<Task<()>>,
     pub(crate) folder_grid_scroll: UniformListScrollHandle,
     pub(crate) folder_list_scroll: UniformListScrollHandle,
+
     grid_scrollbar: Rc<crate::design::ScrollBar>,
     list_scrollbar: Rc<crate::design::ScrollBar>,
     /// The 搜索 dialog's results (`search.rs`).
@@ -570,6 +597,11 @@ impl Default for FolderPage {
     fn default() -> Self {
         FolderPage {
             grid: true,
+            phone_list: false,
+            thumb_queue: Default::default(),
+            thumb_deferred: Default::default(),
+            thumb_failed: Default::default(),
+            thumb_task: None,
             folder_grid_scroll: Default::default(),
             folder_list_scroll: Default::default(),
             // both run down to the window's bottom corner
@@ -789,7 +821,7 @@ fn weight3(mut d: Div) -> Div {
 }
 
 /// A document's icon: its emoji, or the monochrome page glyph.
-fn entry_icon(e: &Entry) -> AnyElement {
+pub(crate) fn entry_icon(e: &Entry) -> AnyElement {
     if e.meta.folder.is_some() && e.note.is_none() { return icon("folder", 22., Theme::icon()).mr(px(13.)).into_any_element(); }
     match &e.icon {
         _ if e.meta.named_by_file() => crate::search::doc_icon_named(crate::search::file_glyph(&e.meta)).mr(px(12.)).into_any_element(),
@@ -990,6 +1022,14 @@ impl Workspace {
     }
 
     fn thumb(&self, e: &Entry) -> Thumb {
+        let root = self.store.top_of(&e.id).and_then(|k| self.store.top_path(&k));
+        let was = CARD_ROOT.with(|r| r.replace(root));
+        let t = self.thumb_in(e);
+        CARD_ROOT.with(|r| *r.borrow_mut() = was);
+        t
+    }
+
+    fn thumb_in(&self, e: &Entry) -> Thumb {
         use std::hash::{Hash, Hasher};
         let mut stamp = rustc_hash::FxHasher::default();
         e.meta.modified.hash(&mut stamp);
@@ -1007,6 +1047,14 @@ impl Workspace {
         let listed = (self.entries.generation(), base_stamp);
         if let Some((m, t, used)) = self.folder_page.thumbs.borrow_mut().get_mut(&e.id)
             && (if t.has_subpages { t.listed == listed } else { *m == base_stamp }) { *used = web_time::Instant::now(); return t.clone(); }
+        // A phone's cards: not read and laid out in the frame that scrolls the card in. What
+        // it showed last (or its title alone) stands in until `pump_thumbs` has built it.
+        if self.folder_page.thumb_deferred.get() {
+            let mut q = self.folder_page.thumb_queue.borrow_mut();
+            let waits = self.folder_page.thumb_failed.borrow().get(&e.id).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+            if !waits && !q.contains(&e.id) { q.push(e.id.clone()); }
+            return self.folder_page.thumbs.borrow().get(&e.id).map(|(_, t, _)| t.clone()).unwrap_or_else(|| Rc::new(ThumbContent { blocks: vec![], eqnos: HashMap::new(), grids: HashMap::new(), has_subpages: false, tables: vec![], listed: (0, 0) }));
+        }
         // A child-page list shows the other pages in the document's folder, as in
         // the open document (`sync_sub_pages`).
         let tree = crate::tree::Tree::new(&self.entries);
@@ -1040,14 +1088,15 @@ impl Workspace {
                 }
             }
         }
-        let mut budget = 32;
+        // A phone's card is half a desktop one: what fits on it is all that is laid out.
+        let mut budget = if crate::design::touch() { 8 } else { 32 };
         let (mut eqnos, mut grids) = (HashMap::new(), HashMap::new());
         let doc = { let _s = crate::devtools::span("thumb-load"); self.store.load(e.note.as_deref().unwrap_or(&e.id)) };
         let loaded = doc.as_ref().map(|doc| {
             // a table file: its grid, the card's whole face (its title is the card's)
             if e.meta.kind == crate::store::DocKind::Table {
                 return doc.blocks.iter().filter_map(|b| match &b.kind {
-                    BlockKind::DataTable(r) => { let g = card_grid(&crate::store::Store::active_dir(), r, false)?; let copy = b.clone(); grids.insert(copy.id, g); Some(copy) }
+                    BlockKind::DataTable(r) => { let g = card_grid(r, false)?; let copy = b.clone(); grids.insert(copy.id, g); Some(copy) }
                     _ => None,
                 }).collect();
             }
@@ -1075,6 +1124,42 @@ impl Workspace {
         }
         thumbs.insert(e.id.clone(), (stamp, t.clone(), web_time::Instant::now()));
         t
+    }
+
+    /// Builds the previews a phone's cards asked for, one document a turn, each file read
+    /// off the UI thread first: scrolling never waits for a card's document.
+    pub(crate) fn pump_thumbs(&mut self, cx: &mut Context<Self>) {
+        if self.folder_page.thumb_task.is_some() || self.folder_page.thumb_queue.borrow().is_empty() { return }
+        self.folder_page.thumb_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                // The card asked for last is the one on screen now.
+                let Ok(Some((id, path))) = this.update(cx, |w, _| { let id = w.folder_page.thumb_queue.borrow_mut().pop()?; let path = w.store.file_path(&id); Some((id, path)) }) else { break };
+                // Warms the file for the read below.
+                if let Some(path) = path { cx.background_executor().spawn(async move { let _ = std::fs::read(path); }).await; }
+                let built = this.update(cx, |w, cx| {
+                    let Some(e) = w.entries.iter().find(|e| e.id == id).cloned() else { return };
+                    let was = w.folder_page.thumb_deferred.replace(false);
+                    let _ = w.thumb(&e);
+                    w.folder_page.thumb_deferred.set(was);
+                    // the 数据库 grids it asked for, read off the main thread (the grid view does this per frame)
+                    fetch_card_grids(cx);
+                    if w.folder_page.thumbs.borrow().contains_key(&id) { w.folder_page.thumb_failed.borrow_mut().remove(&id); } else { w.folder_page.thumb_failed.borrow_mut().insert(id.clone(), web_time::Instant::now()); }
+                    cx.notify();
+                });
+                if built.is_err() { break }
+                cx.background_executor().timer(std::time::Duration::from_millis(1)).await;
+            }
+            let _ = this.update(cx, |w, _| w.folder_page.thumb_task = None);
+        }));
+    }
+
+    /// The grid's scroll position (a carried card scrolls it).
+    pub(crate) fn page_grid_scroll(&self) -> ScrollHandle { self.folder_page.folder_grid_scroll.0.borrow().base_handle.clone() }
+
+    /// Folder pages as cards: the desktop's choice, or a phone's own (its pages are
+    /// cards unless a list is asked for, `phone.rs`; 批量管理 there keeps the cards it had).
+    pub(crate) fn shows_grid(&self, window: &Window) -> bool {
+        if crate::theme::compact(f32::from(window.viewport_size().width)) { !self.folder_page.phone_list || self.batch.is_some() } else { self.folder_page.grid }
     }
 
     fn open_row_menu(&mut self, id: &str, key: &str, cx: &mut Context<Self>) {
@@ -1117,6 +1202,7 @@ impl Workspace {
     pub(crate) fn load_page_view(&mut self) {
         let s = self.store.settings();
         self.folder_page.grid = !s.page_list;
+        self.folder_page.phone_list = s.page_phone_list;
         self.folder_page.folders_first = s.page_folders_first;
         // Never set: 手动排序, the sidebar's own order; one picked stays as it was saved.
         self.folder_page.sort = s.page_sort.as_deref().map(PageSort::of).unwrap_or(PageSort::Manual);
@@ -1129,9 +1215,10 @@ impl Workspace {
         self.store.set_place_by_hand(self.folder_page.sort == PageSort::Manual);
     }
 
-    fn save_page_view(&mut self) {
+    pub(crate) fn save_page_view(&mut self) {
         let mut s = self.store.settings();
         s.page_folders_first = self.folder_page.folders_first;
+        s.page_phone_list = self.folder_page.phone_list;
         (s.page_list, s.page_sort) = (!self.folder_page.grid, Some(self.folder_page.sort.key().to_string()));
         s.page_sort_dir = Some(self.folder_page.sort_dir.key().to_string());
         s.folder_sorts = self.folder_page.saved_sorts.clone();
@@ -1210,6 +1297,8 @@ impl Workspace {
                     .id(key.clone())
                     .relative().child(ws.record_card(&e.id)).children(crate::devtools::anchor_probe(format!("list:{}", display_title(&e.title))))
                     .when(check.is_none(), |d| d.on_mouse_down(MouseButton::Left, cx.listener(move |w, ev: &MouseDownEvent, _, cx| w.arm_card_drag(&arm, ev.position, cx))))
+                    // Touch: a long press picks the row up, as a card's.
+                    .when(check.is_none() && crate::design::touch(), |d| d.child(ws.doc_card_hold(&e.id, cx)))
                     .when(over, |d| d.bg(Theme::sidebar_drop()).rounded(px(ROW_RADIUS)))
                     .h(px(56.))
                     .flex()
@@ -1344,7 +1433,7 @@ impl Workspace {
             }
     }
 
-    fn render_doc_card(&self, e: &Entry, card_h: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_doc_card(&self, e: &Entry, card_h: f32, cx: &mut Context<Self>) -> AnyElement {
             const RING: f32 = 3.;
             let id = e.id.clone();
             let id2 = e.id.clone();
@@ -1367,6 +1456,7 @@ impl Workspace {
                     .id(SharedString::from(format!("page-card-{}", e.id)))
                     .when(check.is_none(), |d| d.on_mouse_down(MouseButton::Left, cx.listener(move |w, ev: &MouseDownEvent, _, cx| w.arm_card_drag(&arm, ev.position, cx))))
                     .child(self.record_card(&e.id)).children(crate::devtools::anchor_probe(format!("card:{}", display_title(&e.title))))
+                    .when(check.is_none(), |d| d.child(self.doc_card_hold(&e.id, cx)))
                     .w_full().min_w_0().h(px(card_h)).relative().group("page-card")
                     .flex_none()
                     // A loose sheet on a folder page: squircle corners, a 0.5pt
@@ -1389,7 +1479,7 @@ impl Workspace {
                         .when(!menu_on, |d| d.opacity(0.).group_hover("page-card", |s| s.opacity(1.)))
                         .child(crate::ui::squircle_outline(radius + RING, RING, Theme::ring_sheet())))
                     .when_some(check, |d, c| d.child(div().absolute().top(px(18.)).left(px(18.)).h(px(20.)).flex().items_center().child(c)))
-                    .when(self.batch.is_none(), |d| d.child(
+                    .when(self.batch.is_none() && !crate::design::touch(), |d| d.child(
                         div().absolute().top(px(8.)).right(px(8.))
                             .when(!menu_on, |d| d.opacity(0.).group_hover("page-card", |s| s.opacity(1.)))
                             .child(self.card_more(e, format!("page-gmore-{}", e.id), cx).rounded_full().bg(Theme::bg_overlay())),
@@ -1399,7 +1489,7 @@ impl Workspace {
 
     /// 显示设置 and the sort dropdown: the menu panel; the sort item is a
     /// native menu row.
-    pub(crate) fn render_page_menus(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(crate) fn render_page_menus(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = vec![];
         if !matches!(self.view, crate::app::View::Default | crate::app::View::Folder) {
             return out;
@@ -1409,7 +1499,7 @@ impl Workspace {
         };
         if self.folder_page.view_menu && let Some(b) = self.folder_page.anchor("page-view") {
             let (pos, corner) = crate::design::hang(b, crate::design::Align::End, None);
-            out.push(place(pos, corner, self.view_menu(cx)));
+            out.push(place(pos, corner, self.view_menu(self.phone_pages(window), cx)));
             if let Some(folder) = self.folder_current.as_deref() { out.extend(self.folder_sort_sub(folder, self.folder_page.sort_sub, view_sort_sub(), cx)); }
         }
         out

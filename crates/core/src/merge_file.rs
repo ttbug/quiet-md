@@ -49,6 +49,15 @@ pub fn merge_file(base: Option<&[u8]>, ours: &[u8], theirs: &[u8], kind: Kind) -
     if regions.is_empty() { FileMerge::Clean(out) } else { FileMerge::Conflicts { merged: out, regions, theirs: theirs.to_vec() } }
 }
 
+/// A document file's contents as a document; None when it isn't one or doesn't parse.
+pub fn parse_doc(bytes: &[u8], kind: Kind) -> Option<Document> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    match kind { Kind::Xml => docxml::parse(s).ok(), Kind::Markdown => Some(markdown::parse_file(s, "", None)), Kind::Other => None }
+}
+
+/// `doc` written back as a file of `kind`, keeping what `original` had that the document doesn't hold.
+pub fn write_doc(doc: &Document, original: &str, kind: Kind) -> String { write(doc, original, kind) }
+
 /// Markdown keeps our front matter and, through `original`, every line of our
 /// file the merge left alone as it was written (a BOM is dropped).
 fn write(doc: &Document, ours: &str, kind: Kind) -> String {
@@ -116,7 +125,7 @@ mod tests {
         let (ours, theirs) = (xml(&["一", "今天上海天气好", "三"]), xml(&["一", "今天天气好！", "三"]));
         let FileMerge::Conflicts { merged, regions, theirs: t } = merge_file(Some(&base), &ours, &theirs, Kind::Xml) else { panic!() };
         assert_eq!((merged, t), (ours, theirs));
-        assert_eq!(regions, vec![Conflict::Blocks { parent: vec![], start: 1, len: 1 }]);
+        assert!(matches!(regions.as_slice(), [Conflict::Blocks { parent, start: 1, len: 1, .. }] if parent.is_empty()), "{regions:?}");
     }
 
     const MD: &str = "# 周报\n\nfirst paragraph with **bold** text.\n\n- item one\n- item two\n\nsecond paragraph with a [link](https://example.com).\n\n```rust\nfn main() {}\n```\n\nlast paragraph here.\n";

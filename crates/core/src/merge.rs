@@ -32,15 +32,16 @@ impl Merge {
 }
 
 /// Where the merged document kept ours over a different change of theirs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Conflict {
     Title,
     Icon,
     Cover,
     /// `len` blocks from `start` among the children of the block at `parent`
     /// (indices from the top; empty: the document's own blocks), in the merged
-    /// document. `len` is 0 where ours removed what theirs changed.
-    Blocks { parent: Vec<usize>, start: usize, len: usize },
+    /// document. `len` is 0 where ours removed what theirs changed. `theirs`:
+    /// their blocks there, which lost (what "use theirs" puts back).
+    Blocks { parent: Vec<usize>, start: usize, len: usize, theirs: Vec<Block> },
 }
 
 pub fn merge3(base: &Document, ours: &Document, theirs: &Document) -> Merge {
@@ -171,7 +172,7 @@ fn seq(base: &[Block], ours: &[Block], theirs: &[Block], parent: &[usize], regio
         else if same(&tk[gt.clone()], &bk[gb.clone()]) || same(&ok[go.clone()], &tk[gt.clone()]) { out.extend_from_slice(&ours[go]) }
         else if gb.is_empty() { out.extend_from_slice(&ours[go]); out.extend_from_slice(&theirs[gt]) }
         else {
-            regions.push(Conflict::Blocks { parent: parent.to_vec(), start: out.len(), len: go.len() });
+            regions.push(Conflict::Blocks { parent: parent.to_vec(), start: out.len(), len: go.len(), theirs: theirs[gt].to_vec() });
             out.extend_from_slice(&ours[go]);
         }
         if i == base.len() { break }
@@ -188,7 +189,7 @@ fn block(b: &Block, o: &Block, t: &Block, (bk, ok, tk): (&str, &str, &str), path
     if ok == bk { return t.clone() }
     let (hb, ho, ht) = (head(b), head(o), head(t));
     let mut r = if ho == hb { t.clone() } else { o.clone() };
-    let one = |r: &mut Vec<Conflict>| r.push(Conflict::Blocks { parent: path[..path.len() - 1].to_vec(), start: path[path.len() - 1], len: 1 });
+    let one = |r: &mut Vec<Conflict>| r.push(Conflict::Blocks { parent: path[..path.len() - 1].to_vec(), start: path[path.len() - 1], len: 1, theirs: vec![t.clone()] });
     let mut nested = vec![];
     let children = seq(&b.children, &o.children, &t.children, path, &mut nested);
     if !children.is_empty() && !(r.kind.nests() || r.kind.is_container()) {

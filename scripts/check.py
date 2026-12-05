@@ -34,6 +34,7 @@ try: targets = subprocess.run(["rustup", "target", "list", "--installed"], captu
 except OSError: targets = []
 if "wasm32-unknown-unknown" in targets:
     cargo("clippy", "--locked", "--target", "wasm32-unknown-unknown", "--bin", "quiet_md")
+    cargo("clippy", "--locked", "--target", "wasm32-unknown-unknown", "-p", "quiet_web_sync")
 else:
     print("Skipping the web (wasm32) check: rustup target add wasm32-unknown-unknown", file=sys.stderr)
 

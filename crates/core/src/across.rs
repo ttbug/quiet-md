@@ -102,6 +102,21 @@ impl Store {
     /// `.assets/` under the same name, another when that one holds something else.
     fn copy_asset(&self, from: &Path, made: &mut HashMap<PathBuf, PathBuf>) -> Option<PathBuf> {
         if let Some(p) = made.get(from) { return Some(p.clone()); }
+        // A picture the web client hasn't read yet (`vfs::lazy`): copied without reading it, under
+        // a name of its own unless that one is free (its bytes can't be compared).
+        if crate::vfs::lazy(from) {
+            let dir = Self::assets_in(&self.top_dir);
+            crate::vfs::create_dir_all(&dir).ok()?;
+            let name = from.file_name()?.to_string_lossy().into_owned();
+            let mut to = dir.join(&name);
+            if to.fs_exists() || crate::vfs::lazy(&to) {
+                let ext = Path::new(&name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                to = dir.join(format!("{}{ext}", uuid::Uuid::new_v4()));
+            }
+            crate::vfs::copy(from, &to).ok()?;
+            made.insert(from.to_path_buf(), to.clone());
+            return Some(to);
+        }
         let bytes = crate::vfs::read(from).ok()?;
         let dir = Self::assets_in(&self.top_dir);
         crate::vfs::create_dir_all(&dir).ok()?;

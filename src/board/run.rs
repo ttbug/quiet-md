@@ -369,10 +369,13 @@ fn embedded_scene(bytes: &[u8], mime: &str) -> Option<super::restore::SceneData>
 pub fn paste(me: &mut BoardView, plain: bool, window: &mut Window, cx: &mut Context<BoardView>) {
     me.finish_pending(window, cx);
     let fake = crate::clipboard::FAKE_CLIPBOARD.lock().unwrap().clone();
+    let mut paths = vec![];
     let (text, html, images): (Option<String>, Option<String>, Vec<Image>) = match fake {
         Some(f) => ((!f.text.is_empty()).then_some(f.text), f.html, f.images),
         None => {
             let item = cx.read_from_clipboard();
+            // pictures copied as files (the Finder's, a named one on the web): in under their names
+            if let Some(p) = item.as_ref().and_then(|i| i.entries().iter().find_map(|e| if let ClipboardEntry::ExternalPaths(p) = e { Some(p.paths().to_vec()) } else { None })) { paths = p }
             let text = item.as_ref().and_then(|i| i.text());
             let html = if plain { None } else { crate::clipboard::clipboard_html(item.as_ref()) };
             let images = item.map(|i| i.entries().iter().filter_map(|e| if let ClipboardEntry::Image(img) = e { Some(img.clone()) } else { None }).collect()).unwrap_or_default();
@@ -386,6 +389,10 @@ pub fn paste(me: &mut BoardView, plain: bool, window: &mut Window, cx: &mut Cont
         let c = me.canvas();
         me.scene_point(point(px((c.offset_left + c.width / 2.) as f32), px((c.offset_top + c.height / 2.) as f32)))
     };
+    if images.is_empty() && !plain && !paths.is_empty() && paths.iter().all(|p| crate::editor::image::is_local_image_file(p)) {
+        super::tools::image::insert_files(me, paths, at, window, cx);
+        return;
+    }
     let m = me.m.clone();
     let hooks = Hooks(&*m);
     match route_paste(&data, &mimes, plain) {

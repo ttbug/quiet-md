@@ -2494,6 +2494,22 @@ impl Core {
         true
     }
 
+    /// The whole document swapped for `doc` (a version from elsewhere restored), as one edit that
+    /// ⌘Z takes back; the caret goes to the start.
+    pub fn replace_document(&mut self, doc: Document) {
+        self.checkpoint(EditKind::Other);
+        // The icon is file-level meta (see `restore`), so it stays as it is.
+        self.doc.title = doc.title;
+        self.doc.cover = doc.cover;
+        self.doc.blocks = doc.blocks;
+        if self.doc.blocks.is_empty() { self.doc.blocks.push(Block::text("")); }
+        self.normalize();
+        self.clear_block_sel();
+        self.cell_sel = None;
+        self.sel = Selection::caret(Pos::new(TITLE, 0));
+        self.fix_selection();
+    }
+
     /// New blocks (dropped files) placed relative to `target`, as one edit; into one
     /// that holds no children (a picture, code), after it.
     pub fn insert_blocks_at(&mut self, blocks: Vec<Block>, target: BlockId, place: DropPlace) {

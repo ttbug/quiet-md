@@ -466,12 +466,13 @@ pub fn set_doc_live(pt: f32) {
 }
 
 /// `doc_len` for a theme that need not be the active one (外观's sample).
+// iOS: the reader's Dynamic Type size on top of it.
 pub fn doc_len_in(st: &Style, n: f32) -> f32 {
     let body = st.num("page.size");
     // a custom size is absolute: its step is from this theme's body, so every theme lands on it
     let abs = f32::from_bits(DOC_ABS.load(Ordering::Relaxed));
     let step = if abs > 0. { (abs - body).round() as i32 } else { DOC_STEP.load(Ordering::Relaxed) };
-    scale_len(n, body, step)
+    crate::phone::text(scale_len(n, body, step))
 }
 
 /// Whole pixels keep baselines crisp; step 0 returns `n` untouched.

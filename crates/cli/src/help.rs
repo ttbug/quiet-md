@@ -46,6 +46,8 @@ pub const HELP: &str = "quiet — read, search, edit and script a Quiet library
 
   quiet folders [add PATH | remove NAME | rename NAME NEW | order NAME…]   the sidebar's top-level folders
   quiet open DOC[#REF] | --folder F | --trash   show it in Quiet, at that block
+  quiet sync login|logout|status|devices|on F|off F|now [F]|list-remote|clone LIB DEST|history DOC|restore DOC V|export DEST
+                                         Quiet's cloud sync (`quiet help sync`)
 
   quiet run [FILE|-] [-e CODE]           a JavaScript script, as one transaction
   quiet call OP [JSON]                   any operation by name (what run's lib calls)
@@ -430,6 +432,30 @@ Quiet shows the change within a few seconds. --dry-run checks, writes nothing.
 
   quiet folders add ~/Documents/Notes
   quiet folders remove Notes"),
+    (&["sync"], "quiet sync login [--device] | logout [--everywhere] | status [--json]
+quiet sync devices [--json] | devices sign-out ID
+quiet sync on FOLDER [--join LIBRARY] | off FOLDER | now [FOLDER] [--merge]
+quiet sync list-remote | clone LIBRARY DEST | history DOC | restore DOC VERSION | export DEST
+
+Quiet's cloud sync. This computer's CLI and app are one device: one sign-in
+(kept in the system keychain), one set of synced folders. `login` opens the
+browser to sign in with Google (--device: a code to enter on another device);
+`logout --everywhere` signs every device of the account out first. `devices`
+lists where the account is signed in; `devices sign-out ID` signs one out
+(its folders stay on it).
+`on` uploads a top-level folder (resumable) and keeps it synced; --join links
+it to a library already in the cloud instead of making one. `off` stops; the
+files stay. `now` syncs one folder, or every synced one (one that can't says
+why on its line, the rest still sync); when both the folder and the
+cloud already had files, --merge puts them together. `list-remote` lists the
+cloud's libraries, `clone` downloads one into a new or empty DEST and adds it
+to Quiet's folders. `history` lists a document's cloud versions (DOC as
+FOLDER/path or a path on disk), `restore` puts one back (its number or
+commit) as a new edit. `export` downloads every library into DEST.
+QUIET_CLOUD_API picks the service (default https://api.quiet.md).
+
+  quiet sync on Notes
+  quiet sync history Notes/周报.xml && quiet sync restore Notes/周报.xml 2"),
     (&["open"], "quiet open DOC[#REF] [--dry-run] | quiet open --folder FOLDER | quiet open --trash
 
 Shows the document in Quiet, scrolled to the block REF names and with that

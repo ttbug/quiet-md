@@ -783,6 +783,12 @@ pub fn header_icon(id: &'static str, name: &'static str) -> crate::design::Butto
     crate::design::Button::ghost(id).icon(name).size(px(crate::app::HEADER_ACTIONS_H)).no_drag()
 }
 
+/// 展开侧栏 in a page's header, with the sidebar hidden. Without traffic lights it takes the place
+/// of the sidebar's 收起侧栏 (`sidebar_header`) at its size, so the icon stays put as the sidebar opens
+/// and closes; by the traffic lights, the plain button.
+pub fn sidebar_opener(id: &'static str) -> crate::design::Button {
+    if theme::traffic_lights() { crate::design::Button::ghost(id).icon("sidebar").no_drag() } else { header_icon(id, "sidebar") }
+}
 
 #[cfg(test)]
 mod cap_tests {

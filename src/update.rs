@@ -778,6 +778,10 @@ struct Proxy { url: String, bypass: String }
 /// The proxy set in macOS's network settings or Windows's Internet Options,
 /// which curl does not read itself. None when the environment names a proxy
 /// (curl takes that one) and on Linux, where the environment is the convention.
+/// The system's proxy as a URL, for cloud sync's own HTTP (which reads only the environment's).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn proxy_url() -> Option<String> { system_proxy().map(|p| p.url) }
+
 fn system_proxy() -> Option<Proxy> {
     let env = ["https_proxy", "HTTPS_PROXY", "http_proxy", "all_proxy", "ALL_PROXY"];
     if env.iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())) { return None }
@@ -875,6 +879,7 @@ fn noproxy_host(e: &str) -> Option<String> {
 /// When the system cannot tell, the connection counts as free.
 mod network {
     #[derive(Clone, Copy, Debug, PartialEq)]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
     pub enum Net { Free, Metered, Offline }
 
     /// Network.framework's path monitor, started on first use; its handler keeps

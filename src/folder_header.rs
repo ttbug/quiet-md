@@ -122,10 +122,12 @@ impl Workspace {
     }
 
     /// 显示 (Finder's and Notion's view options): 视图 and 排序 in one menu.
-    pub(crate) fn view_menu(&self, cx: &mut Context<Self>) -> Popover {
+    /// `phone`: a phone's page, whose view is its own (`FolderPage::phone_list`).
+    pub(crate) fn view_menu(&self, phone: bool, cx: &mut Context<Self>) -> Popover {
         let shut = self.sort_sub_shut(crate::folder_page::view_sort_sub(), cx);
-        let view = |id: &'static str, ic: &'static str, label: &'static str, grid: bool| MenuItem::new(id).icon(ic).label(label).checked(self.folder_page.grid == grid)
-            .on_click(cx.listener(move |w, _, _, cx| { w.folder_page.grid = grid; w.save_page_view(); w.folder_page.view_menu = false; cx.notify(); }));
+        let shown = if phone { !self.folder_page.phone_list } else { self.folder_page.grid };
+        let view = |id: &'static str, ic: &'static str, label: &'static str, grid: bool| MenuItem::new(id).icon(ic).label(label).checked(shown == grid)
+            .on_click(cx.listener(move |w, _, _, cx| { if phone { w.folder_page.phone_list = !grid } else { w.folder_page.grid = grid } w.save_page_view(); w.folder_page.view_menu = false; cx.notify(); }));
         let menu = Popover::new("view-menu").menu().w(px(crate::design::menu_w::SM))
             .on_mouse_down_out(cx.listener(|w, ev: &MouseDownEvent, _, cx| { if crate::folder_page::in_sort_sub(ev.position) { return } w.folder_page.view_menu = false; cx.notify(); }))
             .on_mouse_move(shut)

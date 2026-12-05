@@ -5,7 +5,7 @@
 //!
 //! Kept in `<data dir>/quiet-md/app-usage.json`; finished days go out with
 //! `curl` (as the update check fetches) soon after launch and every few hours,
-//! and are forgotten once accepted. Off with 设置 › 通用 › 匿名使用统计 (untouched,
+//! and are forgotten once accepted. Off with 设置 › 网络与隐私 › 匿名使用统计 (untouched,
 //! it follows 自动检查更新), `DO_NOT_TRACK` or `QUIET_NO_TELEMETRY`; turning it
 //! off forgets the id and the days. Scripted, test and development runs never count.
 //! The `quiet` command line tool counts its own runs the same way (crates/cli/src/usage.rs).

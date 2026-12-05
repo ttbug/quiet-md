@@ -93,8 +93,8 @@ fn new_window_size(document: bool, opener: Option<Opener>, main: [f32; 2], quick
 
 /// `document` in a window of its own (`None`: a new quick note).
 pub fn open_document(document: Option<String>, opener: Option<Opener>, cx: &mut App) {
-    let stored = cx.try_global::<crate::shared_store::SharedStore>().and_then(|s| s.settings().quick_note_size);
-    let main = cx.try_global::<Sizes>().and_then(|s| s.main).unwrap_or_else(|| { let s = main_window_size(cx); [f32::from(s.width), f32::from(s.height)] });
+    let stored = cx.try_global::<crate::shared_store::SharedStore>().and_then(|s| s.settings().quick_note_size).and_then(sane);
+    let main = cx.try_global::<Sizes>().and_then(|s| s.main).and_then(sane).unwrap_or_else(|| { let s = main_window_size(cx); [f32::from(s.width), f32::from(s.height)] });
     let remembered = new_window_size(document.is_some(), opener, main, cx.try_global::<Sizes>().and_then(|s| s.quick).or(stored));
     let mut previous = None;
     let handles = cx.try_global::<QuickWindows>().map(|w| w.0.clone()).unwrap_or_default();
@@ -216,6 +216,8 @@ pub fn hotkey_error(id: u32) -> Option<String> { HOTKEY_ERROR.lock().unwrap()[id
 /// Register the global hotkeys from the shortcuts file, each on its own: a cleared one is let go.
 /// Whether 快速笔记's went through.
 pub fn register(cx: &mut App) -> bool {
+    // A phone or tablet has no system-wide shortcuts: nothing to register, nothing to report.
+    if cfg!(target_os = "ios") { return false }
     let r = set_hotkey(&crate::shortcuts::global_key(), cx);
     if let Err(e) = &r { eprintln!("全局快捷键注册失败：{e}"); }
     if let Err(e) = set_last_hotkey(&crate::shortcuts::last_key(), cx) { eprintln!("全局快捷键注册失败：{e}"); }
@@ -240,6 +242,8 @@ pub fn remember(window: &Window, frame: Frame, cx: &mut App) {
 /// `sizes` with a window's new frame written down as its `frame` says.
 fn remembered(mut sizes: Sizes, frame: Frame, bounds: gpui::Bounds<Pixels>, display: Option<String>) -> Sizes {
     let s = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
+    // A frame no window can have (none, a minimized one's) is not written down.
+    if sane(s).is_none() || !(f32::from(bounds.origin.x).is_finite() && f32::from(bounds.origin.y).is_finite()) { return sizes }
     match frame {
         Frame::Quick => sizes.quick = Some(s),
         Frame::Main => { sizes.main = Some(s); sizes.main_pos = Some(([f32::from(bounds.origin.x), f32::from(bounds.origin.y)], display)); }
@@ -270,7 +274,8 @@ pub fn main_window_bounds(cx: &App) -> (Option<DisplayId>, gpui::Bounds<Pixels>)
     let Some(display) = display else { return (None, gpui::Bounds { origin: point(px(0.), px(0.)), size: wanted }) };
     let usable = display.visible_bounds();
     let size = wanted.min(&usable.size);
-    let mut bounds = match saved.as_ref().and_then(|s| s.window_origin) {
+    // A spot written down with a size no window has (a closing window's, before 0.2.2) is as bad: centred.
+    let mut bounds = match saved.as_ref().filter(|s| s.window_size.and_then(sane).is_some()).and_then(|s| s.window_origin) {
         Some(o) => gpui::Bounds { origin: point(px(o[0]), px(o[1])), size },
         None => Bounds::centered_at(usable.center(), size),
     };
@@ -282,11 +287,17 @@ pub fn main_window_bounds(cx: &App) -> (Option<DisplayId>, gpui::Bounds<Pixels>)
     (Some(display.id()), bounds)
 }
 
-/// The main window's size: last used, or 1280 × 800 (also before there is a library).
+/// The main window's size: last used, or 1280 × 800 (also before there is a library, or when
+/// what was written down is no size a window can have).
 pub fn main_window_size(cx: &App) -> gpui::Size<Pixels> {
-    let s = cx.try_global::<crate::shared_store::SharedStore>().and_then(|s| s.settings().window_size).unwrap_or_else(|| first_window_size(cx));
+    let s = cx.try_global::<crate::shared_store::SharedStore>().and_then(|s| s.settings().window_size).and_then(sane).unwrap_or_else(|| first_window_size(cx));
     size(px(s[0].max(480.)), px(s[1].max(480.)))
 }
+
+/// A remembered window size, if a window can have it: about as large as the smallest one (480 × 480,
+/// `window_min_size`) and a number. Anything else (a frame taken from a window not yet placed or
+/// minimized, a hand-edited file) means the default instead of a sliver.
+fn sane(s: [f32; 2]) -> Option<[f32; 2]> { s.iter().all(|v| v.is_finite() && *v >= 400. && *v <= 100_000.).then_some(s) }
 
 /// The first window, before the user has sized one: 1280×800. At 16:10 the
 /// first-launch film fills it with little cropped, and the 280pt sidebar
@@ -375,5 +386,18 @@ mod tests {
         assert_eq!((quick.quick, quick.main, quick.main_pos.clone()), (Some([900., 700.]), start.main, start.main_pos.clone()));
         let main = remembered(start.clone(), Frame::Main, at(300., 1000.), Some("e".into()));
         assert_eq!((main.quick, main.main, main.main_pos), (start.quick, Some([1000., 700.]), Some(([300., 40.], Some("e".into())))));
+    }
+
+    #[test]
+    fn a_size_no_window_can_have_is_neither_kept_nor_used() {
+        let start = Sizes { quick: Some([640., 800.]), main: Some(MAIN), main_pos: Some(([10., 20.], None)) };
+        // a frame from a window not placed yet, or minimized, leaves the last good one
+        for w in [0., 1., 160., f32::NAN, f32::INFINITY] {
+            let b = gpui::Bounds { origin: point(px(-32000.), px(-32000.)), size: size(px(w), px(w)) };
+            assert_eq!(remembered(start.clone(), Frame::Main, b, None), start);
+            assert_eq!(super::sane([w, 800.]), None);
+        }
+        assert_eq!(super::sane([480., 480.]), Some([480., 480.]));
+        assert_eq!(super::sane([2560., 1440.]), Some([2560., 1440.]));
     }
 }

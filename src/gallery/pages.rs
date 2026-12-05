@@ -94,6 +94,7 @@ pub fn buttons(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         .child(item(&format!("默认 {} 高", gg.button_h), variants(ButtonSize::Default, "bd", cx)))
         .child(item(&format!("Sm {} 高", gg.button_sm_h), variants(ButtonSize::Sm, "bs", cx)))
         .child(item("Xs 24 高（text-xs，图标 12）", variants(ButtonSize::Xs, "bxs", cx)))
+        .child(item("带标志（mark：资源里的 svg，随文字颜色）· 通过 Apple 登录", Button::outline("b-mark").mark("branding/apple-logo.svg").label("通过 Apple 登录").on_click(says(cx, "通过 Apple 登录"))))
         .child(item("图标按钮 · icon-lg 40 / icon 36 / icon-sm 32 / 工具栏 28 / icon-xs 24", div().flex().items_center().gap(px(8.))
             .children([ButtonSize::Lg, ButtonSize::Default, ButtonSize::Sm, ButtonSize::Tool, ButtonSize::Xs].into_iter().enumerate().map(|(i, sz)| Button::outline(("bis", i)).sized(sz).icon("plus").on_click(says(cx, "图标按钮"))))))
         .child(row()

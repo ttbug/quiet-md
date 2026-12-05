@@ -314,6 +314,9 @@ pub fn keys(s: &'static str) -> &'static str {
     cache.entry(s).or_insert_with(|| Box::leak(windows_keys(s).into_boxed_str()))
 }
 
+/// 新建文档's key: ⌘N, but ⌥⌘N on the web, where the browser keeps ⌘N (a new window) for itself.
+pub const NEW_DOC: &str = if cfg!(target_family = "wasm") { "alt-cmd-n" } else { "cmd-n" };
+
 /// The user's keys, for `hint` (which runs where no `App` is at hand).
 static CUSTOM: std::sync::RwLock<BTreeMap<String, String>> = std::sync::RwLock::new(BTreeMap::new());
 static HINTS: std::sync::Mutex<BTreeMap<String, &'static str>> = std::sync::Mutex::new(BTreeMap::new());
@@ -321,6 +324,8 @@ static HINTS: std::sync::Mutex<BTreeMap<String, &'static str>> = std::sync::Mute
 /// The key hint the UI shows for `action`: `default` (its built-in key,
 /// written as the UI writes it) unless the user changed it in 设置.
 pub fn hint(action: &str, default: &'static str) -> &'static str {
+    // the web's 新建文档 is ⌥⌘N (`NEW_DOC`)
+    let default = if !cfg!(target_family = "wasm") || action != "workspace::NewDoc" { default } else { match default { "⌘N" => "⌥⌘N", "⌘ N" => "⌥⌘ N", "⌘ + N" => "⌘ + ⌥ + N", d => d } };
     let Some(key) = CUSTOM.read().unwrap().get(action).cloned() else { return keys(default) };
     let mut cache = HINTS.lock().unwrap();
     if let Some(h) = cache.get(&key) { return h }
@@ -447,7 +452,7 @@ fn default_key(s: &Shortcuts, id: &str) -> String {
     if id == "global" { return GLOBAL_DEFAULT.into(); }
     if id == LAST_ID { return LAST_DEFAULT.into(); }
     if id == TOGGLE_ID { return TOGGLE_DEFAULT.into(); }
-    if id.ends_with("::NewDoc") { return if cfg!(not(target_os = "macos")) { "ctrl-n" } else { "cmd-n" }.into(); }
+    if id.ends_with("::NewDoc") && !cfg!(target_family = "wasm") { return if cfg!(not(target_os = "macos")) { "ctrl-n" } else { "cmd-n" }.into(); }
     s.base.iter().find(|b| b.action().name() == id).map(|b| b.keystrokes().iter().map(unparse).collect::<Vec<_>>().join(" ")).unwrap_or_default()
 }
 /// The key an action runs on now.

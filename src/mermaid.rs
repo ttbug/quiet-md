@@ -4,7 +4,10 @@
 //! dependencies) parses, lays out and writes the SVG on a background thread,
 //! coloured from the Theme tokens and in the interface font; text is measured
 //! by GPUI's SVG renderer, the resvg that then draws it (`img()`), so labels
-//! fit their boxes. A diagram that runs across turns to run down when the
+//! fit their boxes. In a browser (no system fonts for resvg, none bundled for
+//! CJK) the browser measures (canvas `measureText`) and draws it (the SVG as
+//! an `<img>`) in the system's own fonts, CJK included, as with the rest of
+//! the page's CJK text (gpui_web's canvas fallback). A diagram that runs across turns to run down when the
 //! text column is too narrow for it. Nothing goes over the network; every
 //! platform draws. Results are kept in memory by source, look and width.
 
@@ -33,6 +36,18 @@ const WIDTH_STEP: f32 = 40.;
 pub struct Diagram {
     pub image: Arc<Image>,
     pub size: (f32, f32),
+    /// The web: `image` as the browser drew it (`browser::raster`).
+    #[cfg(target_family = "wasm")]
+    pub raster: Option<Arc<RenderImage>>,
+}
+
+impl Diagram {
+    /// What `img()` shows.
+    pub fn source(&self) -> ImageSource {
+        #[cfg(target_family = "wasm")]
+        if let Some(r) = &self.raster { return ImageSource::Render(r.clone()); }
+        ImageSource::Image(self.image.clone())
+    }
 }
 
 /// What a block shows: the diagram, or while drawing / after an error, the
@@ -145,16 +160,23 @@ fn hex(c: Hsla, under: Hsla) -> String {
 
 /// A font list resvg finds: the interface font (the platform's own sans is
 /// a name only the system text stack knows) and a CJK sans for fallback.
+/// The web: the system's sans whatever the system, then its CJK, as the
+/// browser finds them (an SVG drawn as an image sees none of the page's fonts).
 fn font() -> String {
+    if cfg!(target_family = "wasm") { return WEB_FONT.into(); }
     let ui = crate::theme::ui_family();
     let own = if cfg!(target_os = "macos") { "\"Helvetica Neue\", \"PingFang SC\"" } else if cfg!(target_os = "windows") { "\"Segoe UI\", \"Microsoft YaHei\"" } else { "\"Noto Sans\", \"Noto Sans CJK SC\"" };
     if ui == crate::theme::SYSTEM_FONT || ui.starts_with('.') { format!("{own}, sans-serif") } else { format!("\"{}\", {own}, sans-serif", ui.replace('"', "")) }
 }
 
 fn mono() -> String {
+    if cfg!(target_family = "wasm") { return WEB_MONO.into(); }
     let own = if cfg!(target_os = "macos") { "Menlo, \"PingFang SC\"" } else if cfg!(target_os = "windows") { "Consolas, \"Microsoft YaHei\"" } else { "\"Noto Sans Mono\", \"Noto Sans CJK SC\"" };
     format!("{own}, monospace")
 }
+
+const WEB_FONT: &str = "system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Hiragino Sans\", \"Microsoft YaHei\", \"Noto Sans\", \"Noto Sans CJK SC\", sans-serif";
+const WEB_MONO: &str = "ui-monospace, Menlo, Consolas, \"PingFang SC\", \"Microsoft YaHei\", \"Noto Sans Mono\", \"Noto Sans CJK SC\", monospace";
 
 pub fn style() -> Style {
     use crate::theme::Theme;
@@ -269,6 +291,13 @@ pub fn look(block: u64, source: &str, width: f32, cx: &mut App) -> Look {
             let task = cx.background_executor().spawn(async move { draw(&source, &style, frame, &renderer) });
             cx.spawn(async move |cx| {
                 let done = match task.await {
+                    #[cfg(target_family = "wasm")]
+                    Ok(mut d) => {
+                        // resvg's picture stays for when the browser can't draw it
+                        d.raster = browser::raster(&d.image.bytes).await.map_err(|e| log::warn!("mermaid: {e}")).ok();
+                        Done::Ready(d)
+                    }
+                    #[cfg(not(target_family = "wasm"))]
                     Ok(d) => Done::Ready(d),
                     Err(m) => Done::Failed(m),
                 };
@@ -312,6 +341,8 @@ impl pele_rs::TextMeasurer for Measurer {
             weight: if style.has(S::BOLD) { "bold" } else { "normal" },
             style: if style.has(S::ITALIC) { "italic" } else { "normal" },
         };
+        #[cfg(target_family = "wasm")]
+        if let Some(w) = browser::width(text, &font) { return w; }
         self.renderer.measure_text_width(text, &font).map(f64::from).unwrap_or(0.)
     }
 }
@@ -335,7 +366,8 @@ pub fn draw(source: &str, style: &Style, frame: Frame, renderer: &SvgRenderer) -
         measurer: Some(Box::new(measurer)),
         ..Default::default()
     };
-    let source = one_glyph_emoji(source);
+    // (a browser draws emoji sequences as one glyph)
+    let source = if cfg!(target_family = "wasm") { source.into() } else { one_glyph_emoji(source) };
     let parsed = pele_rs::parse(&source, &pele_rs::ParseOptions { limits: options.limits, config: options.config.clone() });
     // A header alone would draw an empty frame (or fail on the end of text).
     if !matches!(&parsed, Err(e) if e.code == pele_rs::ErrorCode::Unsupported) && only_header(&source) { return Err(crate::settings::tr("图表还是空的", "The diagram is empty").into()); }
@@ -352,7 +384,62 @@ pub fn draw(source: &str, style: &Style, frame: Frame, renderer: &SvgRenderer) -
     let no_size = || crate::settings::tr("图表没有尺寸", "The diagram has no size").to_string();
     if !(r.width.is_finite() && r.height.is_finite() && r.width > 0. && r.height > 0.) { return Err(no_size()); }
     let svg = sized(&r.svg, (r.width, r.height), pixel_scale((r.width, r.height), frame.width as f64), &style.font).ok_or_else(no_size)?;
-    Ok(Diagram { image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())), size: (r.width as f32, r.height as f32) })
+    Ok(Diagram {
+        image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())),
+        size: (r.width as f32, r.height as f32),
+        #[cfg(target_family = "wasm")]
+        raster: None,
+    })
+}
+
+/// The browser's text stack, for a diagram's text in the system's fonts: the
+/// page's own text gets CJK the same way (gpui_web's canvas fallback).
+#[cfg(target_family = "wasm")]
+mod browser {
+    use gpui::{RenderImage, SvgTextFont};
+    use std::sync::Arc;
+    use wasm_bindgen::JsCast;
+    use web_sys::{OffscreenCanvas, OffscreenCanvasRenderingContext2d};
+
+    fn context(w: u32, h: u32) -> Option<OffscreenCanvasRenderingContext2d> {
+        OffscreenCanvas::new(w, h).ok()?.get_context("2d").ok()??.dyn_into().ok()
+    }
+
+    thread_local! {
+        static MEASURE: Option<OffscreenCanvasRenderingContext2d> = context(1, 1);
+    }
+
+    /// `text`'s advance as the browser lays it out (the SVG image draws it alike).
+    pub fn width(text: &str, f: &SvgTextFont<'_>) -> Option<f64> {
+        MEASURE.with(|c| {
+            let c = c.as_ref()?;
+            c.set_font(&format!("{} {} {}px {}", f.style, f.weight, f.size, f.family));
+            c.measure_text(text).ok().map(|m| m.width())
+        })
+    }
+
+    /// The SVG drawn by the browser at its own pixel size, as GPUI's BGRA.
+    pub async fn raster(svg: &[u8]) -> Result<Arc<RenderImage>, String> {
+        let e = |e: wasm_bindgen::JsValue| format!("{e:?}");
+        let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(svg));
+        let opts = web_sys::BlobPropertyBag::new();
+        opts.set_type("image/svg+xml");
+        let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).map_err(e)?;
+        let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(e)?;
+        let img = web_sys::HtmlImageElement::new().map_err(e)?;
+        img.set_src(&url);
+        let decoded = wasm_bindgen_futures::JsFuture::from(img.decode()).await;
+        let _ = web_sys::Url::revoke_object_url(&url);
+        decoded.map_err(e)?;
+        let (w, h) = (img.natural_width(), img.natural_height());
+        if w == 0 || h == 0 { return Err("no size".into()); }
+        let c = context(w, h).ok_or("no canvas")?;
+        c.draw_image_with_html_image_element(&img, 0., 0.).map_err(e)?;
+        let mut px = c.get_image_data(0., 0., w as f64, h as f64).map_err(e)?.data().0;
+        for p in px.as_chunks_mut::<4>().0 { p.swap(0, 2); }
+        let buf = image::RgbaImage::from_raw(w, h, px).ok_or("bad size")?;
+        Ok(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+    }
 }
 
 /// Nothing but the diagram's type line (`flowchart TD`, `pie showData`),

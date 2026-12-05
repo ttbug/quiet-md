@@ -23,6 +23,7 @@ pub mod field;
 pub mod focus;
 pub mod menu;
 pub mod scroll;
+pub mod status;
 pub mod toast;
 pub mod toolbar;
 
@@ -45,6 +46,8 @@ pub use dialog::{Dialog, DialogFocus, scrim};
 pub use field::{Field, FieldSize, Label, Textarea};
 #[allow(unused_imports)]
 pub use scroll::ScrollBar;
+#[allow(unused_imports)]
+pub use status::{Avatar, Notice, Progress, Spinner, StatusDot};
 pub use menu::{Align, MenuItem, MenuLabel, MenuSeparator, Popover, beside, menu_has_focus, beside_in, hang, room, sub_hover, sub_move, submenu_area};
 pub use toolbar::{ButtonGroup, ButtonGroupSeparator, Toggle, ToggleSize, Toolbar};
 
@@ -122,6 +125,13 @@ pub mod color {
     pub fn destructive_soft() -> Hsla { alpha(destructive(), if dark() { 0.2 } else { 0.1 }) }
     /// A destructive button under the pointer: `destructive/20`, `/30` in the dark.
     pub fn destructive_hover() -> Hsla { alpha(destructive(), if dark() { 0.3 } else { 0.2 }) }
+    /// Needs the person (a folder's sync waiting on them): Tailwind's amber-500, amber-400 in the
+    /// dark (shadcn has no warning colour; its charts and docs reach for amber).
+    pub fn warning() -> Hsla { pick(0xfe9a00, 0xffb900) }
+    /// Text on `warning_soft`: amber-700 / amber-300.
+    pub fn warning_foreground() -> Hsla { pick(0xbb4d00, 0xffd230) }
+    /// A notice that needs the person: `warning/10`, `/15` in the dark.
+    pub fn warning_soft() -> Hsla { alpha(warning(), if dark() { 0.15 } else { 0.1 }) }
     pub fn border() -> Hsla { if dark() { alpha(hex(N0), 0.10) } else { hex(N200) } }
     pub fn input() -> Hsla { if dark() { alpha(hex(N0), 0.15) } else { hex(N200) } }
     /// The keyboard's and the selection's mark.
@@ -314,14 +324,24 @@ pub const G: Geo = Geo {
     add_row_h: 36., footer_h: 40., group_h: 36.,
 };
 
+/// Touch (iPhone and iPad): the HIG's 44pt targets and 17pt body text.
+pub const fn touch() -> bool { cfg!(target_os = "ios") }
+
+/// `G` for touch: controls, fields, menu rows and tools 44pt tall, text 17pt.
+pub const T: Geo = Geo {
+    text: 17., text_xs: 13.,
+    button_h: 44., button_sm_h: 44., field_h: 44., field_sm_h: 40., menu_row_h: 44., tool_h: 44., seg_h: 40.,
+    ..G
+};
+
 /// How far a page's own surface sits in from the pane under the header, on the sides and at the
 /// foot: the header's margin round its buttons, so the surface lines up with them. At the top it
 /// starts at the header's foot (that margin is already above it). The 数据库's sheet and the board's
 /// floating controls (menu, tool bar, styles panel, zoom, help) both keep to it.
 pub const PAGE_INSET: f32 = (crate::app::HEADER_H - crate::app::HEADER_ACTIONS_H) / 2.;
 
-/// The geometry (a function, so a later density or step-up can choose).
-pub fn geo() -> &'static Geo { &G }
+/// The geometry (a function, so a later density or step-up can choose): `T` on touch.
+pub fn geo() -> &'static Geo { if touch() { &T } else { &G } }
 
 /// Shadows (Tailwind's, and affectUI's for floating things), each heavier in the dark look so it
 /// still reads. One ladder of elevation (docs/design/DESIGN_SYSTEM.md, 阴影层级): 0 flat (`plane`'s

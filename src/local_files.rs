@@ -84,11 +84,14 @@ impl Workspace {
         // failure's message) brings it into view.
         let unseen = std::mem::take(&mut self.for_files);
         let close = (unseen && outside && !failed && dirs.is_empty() && other.is_empty()).then(|| window.window_handle());
-        if unseen && close.is_none() && !crate::devtools::scripted() { window.activate_window(); }
+        if unseen && close.is_none() { if crate::devtools::scripted() { crate::devtools::start(window, cx) } else { window.activate_window(); } }
         if let Some(id) = last {
             if outside {
                 // This window is being updated: the others are looked through once it is done.
-                let opener = self.local_opener(window);
+                let mut opener = self.local_opener(window);
+                // Never shown, this window has no size to lend (Windows places a window only when it
+                // shows): the file's window takes the main window's remembered one.
+                if unseen && let Some(o) = &mut opener { let s = crate::quick_note::main_window_size(cx); o.size = [f32::from(s.width), f32::from(s.height)]; }
                 cx.defer(move |cx| {
                     // The unseen window may show this page itself (the last one read, reopened):
                     // it is going, so the page gets a window of its own regardless.
@@ -147,6 +150,8 @@ impl Workspace {
                 self.open_folder(&id, window, cx);
             }
             Ok(Target::Trash) => self.show_view(crate::app::View::Trash, cx),
+            // The system brought the app forward to hand it over: that was all.
+            Ok(Target::App) => {}
         }
     }
 

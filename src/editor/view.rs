@@ -56,6 +56,8 @@ pub enum EditorEvent {
     LibraryChanged,
     /// A note edited in a 数据库's record panel was saved: its row follows.
     NoteSaved(Box<crate::table::NoteSaved>),
+    /// A pick on a cloud sync conflict bar: the record it settles and what to keep.
+    CloudPick(std::path::PathBuf, crate::cloud::Keep),
 }
 
 /// A child page shown by 子页面列表 blocks.
@@ -208,6 +210,8 @@ pub struct Editor {
     pub(super) marquee: Option<Marquee>,
     /// A touch long press selected a word and its drag extends the selection (iOS).
     pub(super) long_press: bool,
+    /// Touch mode: selection handles, the edit menu, a tap's block handle (`touch.rs`).
+    pub(super) touch: super::touch::Touch,
     /// Text drag: the pointer's last position and when the page last scrolled
     /// under it (`text_autoscroll`).
     drag_at: Option<Point<Pixels>>,
@@ -286,6 +290,8 @@ pub struct Editor {
     pub(super) layout: super::catalogue::PageLayout,
     /// 文档目录 pinned open (per document).
     pub cat_pinned: bool,
+    /// A phone's outline, opened from the top bar over the text (not saved).
+    pub cat_float: bool,
     /// Child pages of the open document (kept current by the workspace).
     pub sub_pages: Vec<SubPage>,
     pub(super) cat_entries: Rc<Vec<super::catalogue::CatEntry>>,
@@ -367,12 +373,17 @@ pub struct Editor {
     pub history_drawer: bool,
     /// Blocks this snapshot added or rewrote, tinted while 显示改动 is on.
     pub diff_marks: Option<std::collections::HashMap<BlockId, fdl_core::changes::Change>>,
+    /// Cloud sync's conflict bars over this document (`cloud::ui::conflict`), which show the other
+    /// side, and where each sits as last placed (`cloud_place`).
+    pub cloud_bars: Vec<crate::cloud::ui::conflict::Bar>,
+    pub cloud_open: std::collections::HashSet<usize>,
+    pub(super) cloud_place: CloudPlace,
     /// The 文档信息 row under the title.
     pub info: crate::store::InfoRow,
     /// 阅读位置: where to put the page once this document's rows are laid out
     /// (item index, offset in item). Applied by the next render, then dropped.
     pub restore_top: Option<(usize, f32)>,
-    /// Vim 编辑模式 (设置 › 通用): its mode, pending keys and register (src/editor/vim.rs).
+    /// Vim 编辑模式 (设置 › 编辑): its mode, pending keys and register (src/editor/vim.rs).
     pub(super) vim: fdl_core::editor::vim::VimState,
     /// Vim's which-key card is up: a pending key held past `vim::WHICH_KEY_DELAY` (the timer);
     /// and whether the window was active at the last frame (a window going to the back takes the card).
@@ -381,6 +392,62 @@ pub struct Editor {
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
+
+/// Where the conflict bars sit: over (or, `true`, under) a block, or over the title; worked out
+/// again when the document or the bars change (the key).
+#[derive(Default)]
+pub struct CloudPlace { pub key: Option<(u64, u64)>, pub at: rustc_hash::FxHashMap<BlockId, Vec<(usize, bool)>>, pub head: Vec<usize>, pub bars: u64 }
+
+impl Editor {
+    /// New conflict bars for this document (none: they all go).
+    pub fn set_cloud_bars(&mut self, bars: Vec<crate::cloud::ui::conflict::Bar>, cx: &mut Context<Self>) {
+        if bars == self.cloud_bars { return }
+        self.cloud_bars = bars;
+        self.cloud_open.clear();
+        self.cloud_place.bars = self.cloud_place.bars.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Place the bars on the document as it is now (`sync_items`); returns a value that changes
+    /// whenever any bar moves, appears or opens, so the rows round them re-measure.
+    pub(super) fn place_cloud_bars(&mut self) -> u64 {
+        let open: u64 = self.cloud_open.iter().map(|i| 1u64 << (i % 64)).fold(0, |a, b| a ^ b);
+        let key = (self.core.generation, self.cloud_place.bars);
+        if self.cloud_place.key != Some(key) {
+            self.cloud_place.key = Some(key);
+            self.cloud_place.at.clear();
+            self.cloud_place.head.clear();
+            for (i, b) in self.cloud_bars.iter().enumerate() {
+                match crate::cloud::ui::conflict::locate(&self.core.doc, &b.place) {
+                    Some((id, after)) => self.cloud_place.at.entry(id).or_default().push((i, after)),
+                    None => self.cloud_place.head.push(i),
+                }
+            }
+        }
+        if self.cloud_bars.is_empty() { 0 } else { self.cloud_place.bars.wrapping_mul(31) ^ open.wrapping_mul(0x9E37_79B9) ^ 1 }
+    }
+
+    /// The bars over (`after` false) or under block `id`, or over the title (`id` None).
+    pub(super) fn cloud_bars_el(&self, id: Option<BlockId>, after: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.cloud_bars.is_empty() || self.preview { return None }
+        let list: Vec<usize> = match id {
+            Some(id) => self.cloud_place.at.get(&id)?.iter().filter(|(_, a)| *a == after).map(|(i, _)| *i).collect(),
+            None => self.cloud_place.head.clone(),
+        };
+        if list.is_empty() { return None }
+        let can_edit = true;
+        let mut col = div().w_full().flex().flex_col();
+        for i in list {
+            let bar = &self.cloud_bars[i];
+            let record = bar.record.clone();
+            let pick = cx.listener(move |_: &mut Editor, keep: &crate::cloud::Keep, _, cx| cx.emit(EditorEvent::CloudPick(record.clone(), *keep)));
+            let fold = cx.listener(move |e: &mut Editor, _: &(), _, cx| { if !e.cloud_open.remove(&i) { e.cloud_open.insert(i); } cx.notify(); });
+            col = col.child(crate::cloud::ui::conflict::bar_el(format!("cloud-bar-{i}"), bar, self.cloud_open.contains(&i), can_edit,
+                move |keep, window, cx| pick(&keep, window, cx), move |window, cx| fold(&(), window, cx)));
+        }
+        Some(col.into_any_element())
+    }
+}
 
 impl Focusable for Editor {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -511,6 +578,7 @@ impl Editor {
             dragging: false,
             marquee: None,
             long_press: false,
+            touch: Default::default(),
             drag_at: None,
             drag_scrolled: None,
             drag_active: None,
@@ -559,6 +627,7 @@ impl Editor {
             page_width,
             layout: Default::default(),
             cat_pinned: false,
+            cat_float: false,
             sub_pages: vec![],
             cat_entries: Rc::default(),
             cat_generation: None,
@@ -600,6 +669,9 @@ impl Editor {
             preview: false,
             history_drawer: false,
             diff_marks: None,
+            cloud_bars: vec![],
+            cloud_open: Default::default(),
+            cloud_place: Default::default(),
             info: Default::default(),
             restore_top: None,
             cd,
@@ -1240,19 +1312,15 @@ impl Editor {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(p) = paths.into_iter().next()
             {
-                let _ = this.update_in(cx, |e, window, cx| {
-                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("png").to_string();
-                    if let Ok(bytes) = fdl_core::vfs::read(&p) {
-                        e.insert_image_bytes(&bytes, &ext, window, cx);
-                    }
-                });
+                let _ = this.update_in(cx, |e, window, cx| e.insert_image_file(&p, window, cx));
             }
         })
         .detach();
     }
 
-    fn insert_image_bytes(&mut self, bytes: &[u8], ext: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let b = match super::image::image_block_from(bytes, ext) {
+    /// A picked picture: its copy in the assets keeps its name, as a dropped one's does.
+    fn insert_image_file(&mut self, p: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+        let b = match super::image::image_block_from_file(p) {
             Ok(b) => b,
             Err(msg) => return self.toast(msg, cx),
         };
@@ -2331,6 +2399,12 @@ impl Editor {
             }
         } else if let Some(b) = internal {
             self.core.paste_blocks(b);
+        } else if let Some(files) = file_refs.filter(|f| rich_target && !f.is_empty() && !f.iter().all(|p| super::image::is_local_image_file(p))) {
+            // Files besides pictures (a PDF copied in the Finder; any file pasted on the web):
+            // in as a drop puts them, the pictures first and the rest as attachments after them.
+            let (files, target) = (files.to_vec(), self.caret_drop());
+            self.slash = None;
+            return self.insert_files(&files, target, window, cx);
         } else if let Some(b) = html.filter(|b| !b.is_empty() && !restates(b) && !(image.is_some() && b.iter().all(|b| matches!(b.kind, BlockKind::Image { .. })))) {
             let remote = super::image::pasted_remote(&b);
             self.core.paste_blocks(b);
@@ -2714,6 +2788,9 @@ impl Editor {
 
     pub fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        let was = self.core.sel.is_collapsed().then_some(self.core.sel.head);
+        self.touch.menu = false;
+        self.touch_down(ev, window, cx);
         self.reminder_blur(window, cx);
         self.menu = None;
         self.menu_hovered = false;
@@ -2782,9 +2859,11 @@ impl Editor {
             self.set_caret(pos, false);
             self.caret_row_end = at_row_end.then_some((pos.block, pos.offset));
         }
+        self.touch_tap(was, ev.click_count, window, cx);
         // A click out of a `$x$` typed delimiters first makes it an equation.
         if self.core.equation_on_leave() { self.changed_preserving_viewport(window, cx); }
-        self.dragging = ev.click_count == 1;
+        // A finger moving pans the page: a tap starts no text drag (the handles do that).
+        self.dragging = ev.click_count == 1 && (!self.touch.on || self.touch.pinned);
         // Beside the text column a drag selects blocks instead (the caret above is a click's).
         if self.dragging && !ev.modifiers.shift && self.beside_column(ev.position) {
             self.marquee = self.top_block_near(ev.position.y).map(|anchor| Marquee { from: ev.position, scroll: self.list.scroll_px_offset_for_scrollbar().y, anchor, on: false, at: ev.position });
@@ -2848,11 +2927,36 @@ impl Editor {
     /// Touch: a long press selects the word under it (as a double click does)
     /// and moving the finger extends the selection.
     pub(super) fn on_long_press(&mut self, ev: &LongPressEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.touched(cx);
+        if ev.phase != TouchPhase::Moved { log::info!("touch: long press {:?} at {:?}", ev.phase, ev.position) }
         match ev.phase {
             TouchPhase::Started => {
+                // A link: lifted over its menu, with where it leads.
+                if self.hold_link(ev.position, cx) { window.prevent_default(); cx.stop_propagation(); return }
                 let Some((pos, _)) = self.pos_at(ev.position) else { return };
                 let text = self.core.text_of(pos.block).map(|t| t.text.clone()).unwrap_or_default();
-                if text.is_empty() { return; }
+                // An image: selected, for its toolbar (a tap opens it in the viewer).
+                if crate::design::touch() && !self.read_only && matches!(self.core.kind_of(pos.block), Some(BlockKind::Image { .. })) {
+                    crate::phone::haptic(crate::phone::Haptic::Medium);
+                    window.focus(&self.focus, cx);
+                    self.core.clear_block_sel();
+                    self.set_caret(Pos::new(pos.block, 0), false);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return cx.notify();
+                }
+                // A divider ...: nothing to select or put a caret in.
+                if pos.block != TITLE && !self.core.block(pos.block).is_some_and(|b| b.kind.has_text()) { return; }
+                // On the caret, or on an empty line: the caret's menu (粘贴 / 选择 / 全选).
+                if text.is_empty() || self.core.sel == Selection::caret(pos) {
+                    window.focus(&self.focus, cx);
+                    if text.is_empty() { self.core.clear_block_sel(); self.set_caret(pos, false); }
+                    self.touch.menu = true;
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return cx.notify();
+                }
+                self.touch.menu = false;
                 window.focus(&self.focus, cx);
                 self.core.clear_block_sel();
                 self.goal_x = None;
@@ -2863,13 +2967,19 @@ impl Editor {
                 self.core.sel.head = Pos::new(pos.block, r.end);
                 self.toolbar_hidden = false;
                 self.long_press = true;
+                crate::phone::haptic(crate::phone::Haptic::Medium);
                 window.prevent_default();
                 cx.stop_propagation();
                 self.restart_blink(window, cx);
                 cx.notify();
             }
             TouchPhase::Moved if self.long_press => self.drag_to(ev.position, cx),
-            TouchPhase::Ended | TouchPhase::Cancelled => self.long_press = false,
+            // Let go of a word or what the drag reached: its menu.
+            TouchPhase::Ended | TouchPhase::Cancelled if self.long_press => {
+                self.long_press = false;
+                self.touch.menu = true;
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -2981,6 +3091,9 @@ impl Editor {
     }
 
     pub fn on_hover_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.touch.moused() {
+            cx.notify();
+        }
         if self.resizing_image() {
             return match ev.pressed_button {
                 Some(MouseButton::Left) => self.resize_to(ev.position.x, cx),
@@ -3032,25 +3145,29 @@ impl Editor {
         if ev.pressed_button.is_some() || matches!(self.menu, Some(Menu::Block { .. }) | Some(Menu::Add { .. })) {
             return;
         }
-        let best = {
-            let bb = self.block_bounds.borrow();
-            let mut best: Option<(f32, BlockId)> = None;
-            for id in &self.handle_targets {
-                let Some(b) = bb.get(id) else { continue };
-                let ext = Bounds::from_corners(point(b.left() - px(60.), b.top()), b.bottom_right());
-                if ext.contains(&p) {
-                    let area = f32::from(b.size.width) * f32::from(b.size.height);
-                    if best.is_none_or(|(a, _)| area < a) {
-                        best = Some((area, *id));
-                    }
-                }
-            }
-            best.map(|(_, id)| id)
-        };
+        let best = self.hover_target(p);
         if best.is_some() && best != self.hover {
             self.hover = best;
             cx.notify();
         }
+    }
+
+    /// The block whose handle `p` would show: the smallest handle target
+    /// under it, or in the 60px left of one.
+    pub(super) fn hover_target(&self, p: Point<Pixels>) -> Option<BlockId> {
+        let bb = self.block_bounds.borrow();
+        let mut best: Option<(f32, BlockId)> = None;
+        for id in &self.handle_targets {
+            let Some(b) = bb.get(id) else { continue };
+            let ext = Bounds::from_corners(point(b.left() - px(60.), b.top()), b.bottom_right());
+            if ext.contains(&p) {
+                let area = f32::from(b.size.width) * f32::from(b.size.height);
+                if best.is_none_or(|(a, _)| area < a) {
+                    best = Some((area, *id));
+                }
+            }
+        }
+        best.map(|(_, id)| id)
     }
 
     /// Click in the empty area below the content: focus a trailing empty paragraph.
@@ -3101,6 +3218,10 @@ impl Editor {
             BlockAct::Copy => {
                 self.core.select_block(block);
                 self.copy_selection(cx);
+            }
+            BlockAct::Download => {
+                if let Some(BlockKind::File(f)) = self.core.block(block).map(|b| b.kind.clone()) { self.download_file(&f, cx); }
+                return cx.notify();
             }
             BlockAct::Delete => {
                 self.core.select_block(block);
@@ -3236,6 +3357,8 @@ pub enum Mark {
 pub enum BlockAct {
     Cut,
     Copy,
+    /// An attachment's 下载 (the web's handle menu).
+    Download,
     Delete,
     Indent,
     Outdent,

@@ -16,6 +16,8 @@ use std::rc::Rc;
 const PAD: f32 = 66.;
 /// Kept between an outline in the margin and the text: the block handle (42 wide) fits in it.
 const GAP: f32 = 52.;
+/// The side margin on a phone (`theme::compact`).
+const COMPACT_PAD: f32 = 20.;
 /// CATALOGUE_MAX_UNFOLD_WIDTH: the widest outline; longer headings end in an ellipsis.
 const UNFOLD: f32 = 236.5;
 /// The narrowest outline (the 展开目录 button and a short heading).
@@ -30,7 +32,8 @@ const RESPONSE_MAX: f32 = 265.;
 const CAT_TOP: f32 = 54.;
 const PIN_H: f32 = 40.;
 /// Item height: a 22px line plus 8px padding-bottom.
-const ROW_H: f32 = 30.;
+/// 36pt on touch: denser than a 44pt list, a long outline reads at a glance.
+const ROW_H: f32 = if crate::design::touch() { 36. } else { 30. };
 /// Indent per level.
 const INDENT: f32 = 14.;
 /// A heading this close below the viewport top already counts as current.
@@ -71,6 +74,12 @@ pub struct PageLayout {
 /// full-width column (no `max`) narrows for it while it stays readable.
 /// `right`: the outline's margin is the right one.
 pub fn page_layout(o: f32, max: Option<f32>, cat: Option<f32>, pinned: bool, right: bool) -> PageLayout {
+    // A phone (iOS, narrow pane): the text takes the width, with the system's
+    // usual side margin. The outline opens from the top bar's button instead, floating over the text.
+    if crate::theme::compact(o) {
+        let mode = if cat.is_some() && pinned { CatMode::Forced } else { CatMode::None };
+        return PageLayout { ml: COMPACT_PAD, mr: COMPACT_PAD, content: o - 2. * COMPACT_PAD, cat: mode, right };
+    }
     let centered = |cat| {
         let m = max.map_or(PAD, |w| ((o - w) / 2.).max(PAD));
         PageLayout { ml: m, mr: m, content: o - 2. * m, cat, right }
@@ -353,7 +362,8 @@ impl Editor {
         // 外观 › 文档大纲 off, or 专注模式: as a document without headings, no outline and no button
         let p = crate::settings::prefs();
         let shown = !p.hide_outline && !self.focus_mode && !self.cat_entries.is_empty();
-        self.layout = page_layout(o, self.column_max(), shown.then_some(self.cat_width.1), self.cat_pinned, p.outline_right);
+        let pinned = if crate::theme::compact(o) { self.cat_float } else { self.cat_pinned };
+        self.layout = page_layout(o, self.column_max(), shown.then_some(self.cat_width.1), pinned, p.outline_right);
     }
 
     /// The outline's width with every row whole (semibold, as the current row
@@ -430,13 +440,39 @@ impl Editor {
         self.item_of(id).unwrap_or(0)
     }
 
+    /// A phone (`theme::compact`): the top bar's outline button, shown when
+    /// the document has headings, and whether the outline is open.
+    /// It has its own state, never saved: the document's pinned outline is the desktop's.
+    pub fn outline(&self) -> Option<bool> { (!self.cat_entries.is_empty()).then_some(self.cat_float) }
+
+    pub fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cat_float = !self.cat_float;
+        // Opened over the note: its keyboard, edit menu and handles step aside.
+        if self.cat_float { self.step_aside(window, cx); }
+        cx.notify();
+    }
+
+    /// Something opens over the note (a drawer, the outline): the keyboard
+    /// goes with the focus, and with it the touch edit menu, the selection's
+    /// handles and the format toolbar (all drawn only while focused).
+    pub fn step_aside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.touch.menu = false;
+        self.touch.handle = None;
+        self.touch.format = false;
+        if self.focus.is_focused(window) { window.blur(cx); }
+        cx.notify();
+    }
+
     pub(super) fn set_cat_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
+
         self.cat_pinned = pinned;
         cx.emit(EditorEvent::Catalogue(pinned));
         cx.notify();
     }
 
     fn jump_to_heading(&mut self, id: BlockId, cx: &mut Context<Self>) {
+        // A phone's outline floats over the text: it closes once used.
+        if self.cat_float { self.cat_float = false; cx.notify(); }
         self.cat_active = Some(id);
         self.cat_jump = Some(id);
         if id == TITLE {
@@ -463,6 +499,14 @@ impl Editor {
         if mode == CatMode::None {
             return None;
         }
+        // Touch: a tapped block's handle sits where the folded outline's
+        // button does (the first paragraph on screen); the button steps aside
+        // while it shows.
+        if self.touch.on && mode == CatMode::Unpinned && self.handle_block().is_some() {
+            return None;
+        }
+        let compact = crate::theme::compact(f32::from(self.pane_size().width));
+        if compact { return Some(self.render_outline_drawer(window, cx)); }
         let floating = mode == CatMode::Forced;
         let pinned = self.cat_pinned;
         let right = self.layout.right;
@@ -505,10 +549,35 @@ impl Editor {
                 // the list reads as a layer above the page, not as text over text.
                 .when(floating, |d| d.bg(crate::design::alpha(crate::design::color::popover(), 0.95)).rounded(px(crate::design::R)).shadow(crate::design::shadow::popover()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(pin)
+                .when(!compact, |d| d.child(pin))
+                .when(compact, |d| d.pt(px(8.)).bg(Theme::bg_body()).shadow(crate::design::shadow::popover()))
                 .children(body)
                 .into_any_element(),
         )
+    }
+
+    /// A phone's outline: a drawer from the right over the whole window, as
+    /// the sidebar's is from the left; tapping the scrim or a heading closes it.
+    fn render_outline_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let size = window.viewport_size();
+        let (vw, vh) = (f32::from(size.width), f32::from(size.height));
+        let insets = window.insets();
+        let (top, bottom) = (f32::from(insets.safe_area.top), f32::from(insets.safe_area.bottom));
+        let w = (vw * 0.8).min(300.);
+        let body = self.catalogue_list(w - 16., vh - top - bottom - 24. - 44., window, cx);
+        deferred(anchored().position(point(px(0.), px(0.))).child(
+            div().id("outline-drawer").relative().w(px(vw)).h(px(vh))
+                .child(div().id("outline-scrim").absolute().inset_0().bg(crate::design::color::overlay()).occlude()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|ed, _, _, cx| { cx.stop_propagation(); ed.cat_float = false; cx.notify(); })))
+                .child(div().id("outline-panel").absolute().top_0().right_0().h_full().w(px(w)).pt(px(top + 12.)).pb(px(bottom)).pl(px(8.))
+                    .bg(Theme::bg_body()).shadow(crate::design::shadow::dialog()).occlude().cursor(CursorStyle::Arrow)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Named, as a panel is: 目录.
+                    .child(div().h(px(44.)).pl(px(24.)).flex().items_center().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text())
+                        .child(crate::settings::tr("目录", "Outline")))
+                    // Clipped under the header: a scrolled row doesn't show above it.
+                    .child(div().overflow_hidden().child(body))),
+        )).with_priority(3).into_any_element()
     }
 
     fn catalogue_list(&mut self, width: f32, max_h: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -554,9 +623,13 @@ impl Editor {
                     let (e, parent) = &rows[ix];
                     let folded = collapsed.contains(&e.id);
                     let title = e.id == TITLE;
-                    let size = if title { 14. } else { 13. };
-                    let indent = INDENT * (e.level - 1) as f32;
-                    let avail = text_w - indent - 16.;
+                    // Touch: an iOS list's density, body-size text centred in
+                    // its 44pt row, the deeper levels a step smaller.
+                    let touch = crate::design::touch();
+                    let size = match (touch, title || e.level <= 2) { (true, true) => 17., (true, false) => 15., (false, _) => if title { 14. } else { 13. } };
+                    let fold_w = if touch { 24. } else { 16. };
+                    let indent = if touch { 16. } else { INDENT } * (e.level - 1) as f32;
+                    let avail = text_w - indent - fold_w;
                     // The outline: quiet secondary rows, the current one in full text colour.
                     let on = Some(e.id) == active;
                     let strong = title || e.h1 || on;
@@ -575,7 +648,8 @@ impl Editor {
                         .group(group.clone())
                         .w(px(text_w))
                         .h(px(ROW_H))
-                        .pb(px(8.))
+                        .when(!touch, |d| d.pb(px(8.)))
+                        .when(touch, |d| d.items_center())
                         .pl(px(indent))
                         .flex()
                         .cursor_default()
@@ -583,17 +657,18 @@ impl Editor {
                             div()
                                 .id(("cat-fold", ix))
                                 .flex_none()
-                                .w(px(16.))
-                                .h(px(22.))
-                                .px(px(3.))
-                                .py(px(6.))
+                                .w(px(fold_w))
+                                .h(px(if touch { ROW_H } else { 22. }))
+                                .when(!touch, |d| d.px(px(3.)).py(px(6.)))
+                                .when(touch, |d| d.flex().items_center().justify_center())
+                                // Touch has no hover: the triangles always show.
                                 .when(*parent, |d| {
                                     d.child(
                                         div()
-                                            .size(px(10.))
-                                            .when(!folded, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+                                            .size(px(if touch { 12. } else { 10. }))
+                                            .when(!folded && !touch, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
                                             .child(
-                                                icon(if folded { "triangle-right" } else { "triangle-down" }, 10., Theme::icon())
+                                                icon(if folded { "triangle-right" } else { "triangle-down" }, if touch { 12. } else { 10. }, Theme::icon())
                                                     .hover(|s| s.text_color(Theme::text())),
                                             ),
                                     )
@@ -647,7 +722,7 @@ impl Editor {
                                 }),
                         )
                         .on_click(move |_, _, cx| ent.update(cx, |ed, cx| ed.jump_to_heading(id, cx)));
-                    if full_w > avail { row.tip_label(e.text.to_string(), if right { TipSide::Below } else { TipSide::Right }) } else { row }
+                    if !touch && full_w > avail { row.tip_label(e.text.to_string(), if right { TipSide::Below } else { TipSide::Right }) } else { row }
                 })
                 .collect()
         })

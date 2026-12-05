@@ -174,10 +174,11 @@
 | 导入 | 打开 Markdown 文件…（原位编辑库外文件） | — | 只属于界面（「本机文件」只在打开它的窗口里存在；CLI 直接读写那个文件即可） |
 | 回收站 | 打开回收站、列出、恢复 | `quiet open --trash`、`quiet trash`、`quiet untrash NAME…` | 有 |
 | 回收站 | 彻底删除、清空回收站 | `quiet trash purge NAME… --force`、`quiet trash empty --force` | 有 |
-| 设置 › 文档库 | 回收站自动删除天数、每篇保留的版本数 | `quiet settings [--trash-days N] [--history-limit N]` | 有 |
-| 设置 › 文档库 | 清理未使用的图片和附件 | `quiet assets`、`quiet assets clean [NAME…]` | 有 |
-| 设置 › 文档库 | 快速笔记存到哪个文件夹 | `quiet settings` 显示 | 部分（只读：它是应用的偏好，不在文档库里） |
-| 设置 › 文档库 | 迁移旧版布局 | — | 只属于界面（要用户在应用里同意；CLI 打开旧布局时照样能读写） |
+| 回收站 / 设置 › 编辑 | 回收站自动删除天数、每篇保留的版本数 | `quiet settings [--trash-days N] [--history-limit N]` | 有 |
+| 文件夹的 ⋯ | 检查未使用资源 | `quiet assets`、`quiet assets clean [NAME…]` | 有 |
+| 设置 › 编辑 | 快速笔记存到哪个文件夹 | `quiet settings` 显示 | 部分（只读：它是应用的偏好，不在文档库里） |
+| 设置 › 同步 | 迁移旧版布局 | — | 只属于界面（要用户在应用里同意；CLI 打开旧布局时照样能读写） |
+| 设置 › 同步 | 登录、退出、设备列表、文件夹同步开关、立即同步、云端文件夹、版本历史、导出 | `quiet sync login\|logout\|devices\|status\|on\|off\|now\|list-remote\|clone\|history\|restore\|export` | 有 |
 | 设置 › 关于 | 导入最新的开始指南 | `quiet guide import` | 有 |
 | 设置 › 其他 | 语言、主题、字体、动画、快捷键、检查更新、匿名统计 | `quiet telemetry` 管 CLI 自己的统计 | 只属于界面 |
 | 文件操作撤销 | ⌘Z 撤销移动、删除 | `--dry-run`、`untrash`、`history`/`restore` | 只属于界面（撤销栈在窗口里） |
@@ -292,7 +293,7 @@ CLI 能做应用里数据表的大部分事：读视图、按条件查、改字�
 **默认开启**（用户 2026-11-22 定的）：
 - 第一次运行时在 stderr 说明一次。
 - `quiet telemetry off` 关闭并忘掉 id，`quiet telemetry status` 查看本地记了什么。
-- 以下情况完全不计数：设置了 `DO_NOT_TRACK` 或 `QUIET_NO_TELEMETRY`；在 CI 里；应用「设置 › 通用 › 网络与隐私」里关了「匿名使用统计」（没动过这个开关时跟随「自动检查更新」）。
+- 以下情况完全不计数：设置了 `DO_NOT_TRACK` 或 `QUIET_NO_TELEMETRY`；在 CI 里；应用「设置 › 网络与隐私」里关了「匿名使用统计」（没动过这个开关时跟随「自动检查更新」）。
 - 应用设置里这个开关旁写明发什么、不发什么，用户在应用里就能看到并关掉（CLI 多数由 Agent 调用，首次提示用户本人看不到）。
 - README 的隐私说明相应写明了这一点。
 

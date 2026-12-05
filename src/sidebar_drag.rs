@@ -323,14 +323,70 @@ impl Workspace {
         // A top-level folder's row moves among the others only (`project_folder_drop`), never into one; in 批量操作 not at all.
         let top = crate::shared_store::top_of_row(&d.id).is_some();
         if !d.started && (!top || (self.batch.is_none() && self.store.shown_tops().len() > 1)) && (f32::from(at.x - d.start.x).hypot(f32::from(at.y - d.start.y)) >= 4.) {
-            d.started = true; d.lift.to = 1.;
-            self.folder_drag.icon_press = false;
-            self.folder_drag.icon_alt = false;
-            self.row_menu = None; self.create_menu = None;
-            window.focus(&self.focus, cx);
+            self.lift_folder_drag(window, cx);
         }
         self.project_folder_drop();
         cx.notify();
+    }
+
+    fn lift_folder_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.folder_drag.active.as_mut() else { return };
+        d.started = true; d.lift.to = 1.;
+        self.folder_drag.icon_press = false;
+        self.folder_drag.icon_alt = false;
+        self.row_menu = None; self.create_menu = None;
+        window.focus(&self.focus, cx);
+    }
+
+    /// Touch: a long press on a row lifts it at once (as a press and a 4pt move
+    /// does with the mouse). Returns whether it did.
+    fn touch_row_press(&mut self, id: &str, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if crate::shared_store::top_of_row(id).is_some() { return false; }
+        // A phone's drawer: the row's menu first; the finger moving on carries the row (`on_row_long_press`).
+        if self.drawer(window) { self.hold_drawer_row(id, at, cx); return true; }
+        self.lift_row(id, at, window, cx)
+    }
+
+    fn lift_row(&mut self, id: &str, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.arm_folder_drag(id, at, cx);
+        if self.folder_drag.active.is_none() { return false; }
+        log::info!("touch: sidebar row {id} picked up at {at:?}");
+        crate::phone::haptic(crate::phone::Haptic::Medium);
+        self.lift_folder_drag(window, cx);
+        self.project_folder_drop();
+        true
+    }
+
+    /// Touch: the rest of a long press that lifted a row.
+    pub(crate) fn on_row_long_press(&mut self, ev: &LongPressEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match self.held_moved(ev, cx) {
+            Ok(id) => { if !self.lift_row(&id, ev.position, window, cx) { return; } }
+            Err(true) => return,
+            Err(false) => {}
+        }
+        if !self.folder_drag.active.as_ref().is_some_and(|d| d.started) { return; }
+        match ev.phase {
+            TouchPhase::Started => {}
+            TouchPhase::Moved => self.move_folder_drag(ev.position, window, cx),
+            TouchPhase::Ended => {
+                log::info!("touch: sidebar row let go at {:?}", ev.position);
+                self.move_folder_drag(ev.position, window, cx);
+                self.end_folder_drag(false, cx);
+            }
+            TouchPhase::Cancelled => { log::info!("touch: sidebar row drag cancelled"); self.end_folder_drag(true, cx); }
+        }
+    }
+
+    /// Touch: a row's long press, which lifts it. The hitbox keeps a menu over
+    /// the row from passing the press through.
+    pub(crate) fn sidebar_row_hold(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let (id, ws) = (id.to_string(), cx.entity());
+        canvas(|b, window, _| window.insert_hitbox(b, HitboxBehavior::Normal), move |_, hitbox, window, _| {
+            window.on_mouse_event(move |ev: &LongPressEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || ev.phase != TouchPhase::Started || !hitbox.is_hovered(window) { return; }
+                if ws.update(cx, |w, cx| w.touch_row_press(&id, ev.position, window, cx)) { window.prevent_default(); cx.stop_propagation(); }
+            });
+        }).absolute().inset_0().into_any_element()
     }
 
     fn project_folder_drop(&mut self) {
@@ -361,6 +417,7 @@ impl Workspace {
         if let Some((i, r)) = folder {
             if d.hover.as_ref().is_none_or(|(id, _)| *id != r.entry.id) {
                 d.hover = Some((r.entry.id.clone(), Instant::now()));
+                crate::phone::haptic(crate::phone::Haptic::Light);
                 d.initial_depth = r.depth + 1; d.start.x = d.at.x;
                 // The folder notices the row: a small bounce as its lid opens.
                 if let Some(f) = self.folder_drag.fx.get_mut(&r.entry.id) { f.pop.v += 3.2; }
@@ -514,6 +571,13 @@ impl Workspace {
     pub(crate) fn render_folder_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let now = Instant::now();
         let dt = self.folder_drag.last_frame.replace(now).map_or(1. / 120., |last| now.duration_since(last).as_secs_f32().min(0.032));
+        // Touch: a row carried near the list's top or bottom scrolls it, as a carried card does its page.
+        if crate::design::touch() && let Some(at) = self.folder_drag.active.as_ref().filter(|d| d.started).map(|d| d.at) {
+            let (v, off, max) = (self.list_scroll.bounds(), self.list_scroll.offset(), self.list_scroll.max_offset());
+            let dir = crate::folder_card::edge_scroll(f32::from(at.y), f32::from(v.top()), f32::from(v.bottom()));
+            let y = (off.y - px(dir * crate::folder_card::EDGE_SPEED * dt)).clamp(-max.y, px(0.));
+            if y != off.y { self.list_scroll.set_offset(point(off.x, y)); window.request_animation_frame(); }
+        }
         self.project_folder_drop();
         self.update_sidebar_here();
         let rows = self.drag_rows();
@@ -935,6 +999,9 @@ impl Workspace {
         else { self.folder_drag.active = None; }
     }
 
+    /// The row pressed and not yet dragged: the one a release now clicks.
+    pub(crate) fn pressed_row(&self) -> Option<&str> { self.folder_drag.active.as_ref().filter(|d| !d.started).map(|d| d.id.as_str()) }
+
     pub(crate) fn finish_sidebar_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let click = self.folder_drag.active.as_ref().filter(|d| !d.started).map(|d| d.id.clone());
         if let Some(id) = click { self.folder_drag.active = None; self.sidebar_click(&id, window, cx); }
@@ -943,7 +1010,13 @@ impl Workspace {
     pub(crate) fn render_folder_drag_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(pin) = self.render_pin_drag_overlay(cx) { return Some(pin); }
         let d = self.folder_drag.active.as_ref().filter(|d| d.started)?;
-        let mut layer = div().id("folder-drag-overlay").absolute().inset_0().occlude()
+        let ws = cx.entity();
+        let held = canvas(|_, _, _| {}, move |_, _, window, _| {
+            window.on_mouse_event(move |ev: &LongPressEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble { ws.update(cx, |w, cx| w.on_row_long_press(ev, window, cx)); }
+            });
+        }).absolute().inset_0();
+        let mut layer = div().id("folder-drag-overlay").absolute().inset_0().occlude().child(held)
             .on_mouse_move(cx.listener(|w, ev: &MouseMoveEvent, window, cx| {
                 if ev.pressed_button != Some(MouseButton::Left) { w.end_folder_drag(true, cx); return; }
                 w.move_folder_drag(ev.position, window, cx);

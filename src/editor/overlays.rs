@@ -175,6 +175,10 @@ fn color_title(t: &'static str) -> Div {
     div().mt(px(7.)).mb(px(4.)).text_size(px(12.)).line_height(px(20.)).text_color(Theme::text()).child(crate::settings::text(t))
 }
 
+/// An attachment's handle menu offers 下载 on the web, where the file is the browser's to save
+/// (on the desktop it is a file already; its toolbar has 下载 everywhere).
+fn menu_downloads(kind: &BlockKind) -> bool { cfg!(target_family = "wasm") && matches!(kind, BlockKind::File(_)) }
+
 /// 在下方添加 ›: hovering opens the insert panel next to the handle menu.
 fn add_below_row(open: bool, cx: &Context<Editor>) -> MenuItem {
     row("bm-add", "square-plus", "在下方添加", true, open)
@@ -188,7 +192,16 @@ fn add_below_row(open: bool, cx: &Context<Editor>) -> MenuItem {
                 cx.notify();
             }
         })))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, cx.listener(|e: &mut Editor, _: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            // No hover on a touch screen: a tap opens it.
+            if e.touch.on && let Some(Menu::Block { sub, .. }) = &mut e.menu && !matches!(sub, Some(BlockSub::Add(_))) {
+                *sub = Some(BlockSub::Add(usize::MAX));
+                e.size_pick = (0, 0);
+                e.slash_scroll.set_offset(Point::default());
+                cx.notify();
+            }
+        }))
 }
 
 /// Split the basic grid into rows of 6, a plain 6-column grid, so items
@@ -282,6 +295,12 @@ impl Editor {
         Some(Bounds::new(point(b.left() + px(self.handle_dx(id, add)), top + (lh - px(26.)) / 2.), size(w, px(26.))))
     }
 
+    /// The block's handle lies in the page's margin, clear of the text (a phone's
+    /// page has no margin that wide: its blocks are reached from the keyboard bar).
+    pub(super) fn handle_fits(&self, id: BlockId) -> bool {
+        self.handle_rect(id, self.is_empty_line(id)).is_some_and(|r| r.left() >= self.list.viewport_bounds().left())
+    }
+
     /// The handle's left edge relative to the block (tables aside).
     fn handle_dx(&self, id: BlockId, add: bool) -> f32 {
         let mut dx = if add { -34. } else { -48. };
@@ -296,7 +315,7 @@ impl Editor {
         dx
     }
 
-    fn is_empty_line(&self, id: BlockId) -> bool {
+    pub(super) fn is_empty_line(&self, id: BlockId) -> bool {
         self.core.block(id).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty())
     }
 
@@ -309,6 +328,7 @@ impl Editor {
             if let Some(Menu::Ctx { pos, kind: kind @ CtxKind::ReadOnly { .. }, sub }) = self.menu.clone() {
                 out.extend(self.ctx_menu(pos, kind, sub, cx));
             }
+            out.extend(self.touch_layers(window, cx));
             return out;
         }
         let menu_el = match self.menu.clone() {
@@ -337,9 +357,11 @@ impl Editor {
         out.extend(self.image_toolbar(window, cx));
         out.extend(self.file_toolbar(window, cx));
         out.extend(self.link_card(window, cx));
+        out.extend(self.link_held(window, cx));
         out.extend(self.button_layers(window, cx));
         out.extend(self.reminder_layers(window, cx));
         out.extend(self.countdown_overlays(window, cx));
+        out.extend(self.touch_layers(window, cx));
         out
     }
 
@@ -354,7 +376,10 @@ impl Editor {
             // A right-click menu brings no handle: the pointer is not there
             // to drag anything.
             Some(Menu::Ctx { .. }) => None,
-            Some(Menu::Block { block, .. }) | Some(Menu::Add { block, .. }) => Some(*block),
+            // Touch: only where the margin has room for it, never over the text.
+            Some(Menu::Block { block, .. }) | Some(Menu::Add { block, .. }) => Some(*block).filter(|id| !self.touch.on || self.handle_fits(*id)),
+            // No hover on a touch screen: the block a tap was in.
+            _ if self.touch.on => self.touch.handle.filter(|id| !self.typing && self.handle_fits(*id)),
             _ => self.hover.filter(|_| !self.hover_clipped && !self.typing),
         }
     }
@@ -382,20 +407,25 @@ impl Editor {
                     if !add {
                         e.press_handle(id, ev.position);
                     }
-                    let open = match &e.menu {
-                        Some(Menu::Block { block, .. }) | Some(Menu::Add { block, .. }) => *block == id,
-                        _ => false,
-                    };
-                    if open {
-                        e.menu = None;
-                        e.core.clear_block_sel();
-                        cx.notify();
-                    } else {
-                        e.open_block_menu(id, add, window, cx);
-                    }
+                    e.toggle_block_menu(id, add, window, cx);
                 }),
             );
         Some(at(point(px(left), px(top)), Anchor::TopLeft, el))
+    }
+
+    /// A click on a block's handle: opens its menu, or closes it when open.
+    pub(super) fn toggle_block_menu(&mut self, id: BlockId, add: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let open = match &self.menu {
+            Some(Menu::Block { block, .. }) | Some(Menu::Add { block, .. }) => *block == id,
+            _ => false,
+        };
+        if open {
+            self.menu = None;
+            self.core.clear_block_sel();
+            cx.notify();
+        } else {
+            self.open_block_menu(id, add, window, cx);
+        }
     }
 
     /// The handle as the drag card carries it, white as the card, under the pointer
@@ -726,17 +756,19 @@ impl Editor {
         let (indent_icon, indent_label) = if shape == menus::MenuShape::Text && !self.markdown { ("indent-align", crate::settings::text("缩进和对齐")) } else { ("indent-increase", crate::settings::text("缩进")) };
         m = m.child(
             row("bm-indent", indent_icon, indent_label, true, sub == Some(BlockSub::Indent))
-                .on_mouse_move(set_sub(Some(BlockSub::Indent))),
+                .on_mouse_move(set_sub(Some(BlockSub::Indent)))
+                .on_mouse_down(MouseButton::Left, super::touch::tap_sub(cx, BlockSub::Indent)),
         );
         let colorable = shape == menus::MenuShape::Text && !self.markdown;
         if colorable {
-            m = m.child(row("bm-color", "palette", crate::settings::text("颜色"), true, sub == Some(BlockSub::Color)).on_mouse_move(set_sub(Some(BlockSub::Color))));
+            m = m.child(row("bm-color", "palette", crate::settings::text("颜色"), true, sub == Some(BlockSub::Color)).on_mouse_move(set_sub(Some(BlockSub::Color))).on_mouse_down(MouseButton::Left, super::touch::tap_sub(cx, BlockSub::Color)));
         }
         let adding = matches!(sub, Some(BlockSub::Add(_)));
         m = m
             .child(separator_h().on_mouse_move(set_sub(None)))
             .child(row("bm-cut", "scissors", crate::settings::text("剪切"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Cut)))
             .child(row("bm-copy", "copy", crate::settings::text("复制"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Copy)))
+            .when(menu_downloads(&kind), |m| m.child(row("bm-download", "download", crate::settings::text("下载"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Download))))
             .child(row("bm-del", "trash-2", crate::settings::text("删除"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Delete)))
             .child(separator_h().on_mouse_move(set_sub(None)))
             .child(add_below_row(adding, cx));
@@ -808,8 +840,8 @@ impl Editor {
     /// Top of the 在下方添加 row inside the handle menu (mirrors its layout).
     fn block_menu_add_y(&self, block: BlockId) -> f32 {
         let Some(b) = self.core.block(block) else { return 0. };
-        // 剪切 / 复制 / 删除 sit between two separators.
-        let tail = SEP_H + ROW_H * 3. + SEP_H;
+        // 剪切 / 复制 / 删除 (and an attachment's 下载 on the web) sit between two separators.
+        let tail = SEP_H + ROW_H * if menu_downloads(&b.kind) { 4. } else { 3. } + SEP_H;
         if matches!(b.kind, BlockKind::Table(_)) {
             return PAD + ROW_H + tail + ROW_H * 3. + SEP_H;
         }
@@ -1156,6 +1188,8 @@ impl Editor {
     // ---- floating text toolbar
 
     fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Touch: the selection gets the edit menu alone; the formats are the keyboard bar's Aa.
+        if self.touch.on { return None }
         let dropdown = match &self.menu {
             None => None,
             Some(m @ (Menu::TurnInto | Menu::Align | Menu::Color | Menu::TbMore)) => Some(m.clone()),
@@ -1755,7 +1789,7 @@ impl Editor {
         let m = Popover::new("block-menu")
             .menu()
             .w(px(MENU_W))
-            .child(row("bm-indent", "indent-align", crate::settings::text("缩进"), true, sub == Some(BlockSub::Indent)).on_mouse_move(set_sub(Some(BlockSub::Indent))))
+            .child(row("bm-indent", "indent-align", crate::settings::text("缩进"), true, sub == Some(BlockSub::Indent)).on_mouse_move(set_sub(Some(BlockSub::Indent))).on_mouse_down(MouseButton::Left, super::touch::tap_sub(cx, BlockSub::Indent)))
             .child(separator_h().on_mouse_move(set_sub(None)))
             .child(plain("bm-cut", "scissors", crate::settings::text("剪切"), BlockAct::Cut))
             .child(plain("bm-copy", "copy", crate::settings::text("复制"), BlockAct::Copy))

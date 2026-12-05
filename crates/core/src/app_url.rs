@@ -18,6 +18,9 @@ pub enum Target {
     Folder { top: String, folder: Option<String> },
     /// 回收站 (every top-level folder's).
     Trash,
+    /// Nothing more than the app itself (`quietmd://open`): it comes forward as it is. The
+    /// website's 打开 Quiet after the desktop signs in.
+    App,
 }
 
 /// A key or id as the library writes them (uuids, hashes, `local:` ids): nothing to escape into.
@@ -56,6 +59,7 @@ impl Target {
                 if let Some(f) = folder { q.push(("folder", f)); }
             }
             Target::Trash => q.push(("view", "trash")),
+            Target::App => return format!("{SCHEME}://open"),
         }
         format!("{SCHEME}://open?{}", q.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect::<Vec<_>>().join("&"))
     }
@@ -68,6 +72,7 @@ impl Target {
         let (action, query) = rest.split_once('?').unwrap_or((rest, ""));
         let query = query.split_once('#').map_or(query, |(q, _)| q);
         if action.trim_end_matches('/') != "open" { return Err(format!("unknown action {:?}: links only open things", action.trim_end_matches('/'))); }
+        if !rest.contains(['?', '#']) { return Ok(Target::App) }
         let (mut top, mut doc, mut block, mut folder, mut view) = (None, None, None, None, None);
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -106,11 +111,13 @@ mod tests {
             Target::Folder { top: "0123456789abcdef".into(), folder: Some("f-1".into()) },
             Target::Folder { top: "k".into(), folder: None },
             Target::Trash,
+            Target::App,
         ] {
             let url = t.to_url();
-            assert!(url.starts_with("quietmd://open?"), "{url}");
+            assert!(url.starts_with("quietmd://open?") || t == Target::App, "{url}");
             assert_eq!(Target::parse(&url), Ok(t), "{url}");
         }
+        assert_eq!(Target::parse("quietmd://open/"), Ok(Target::App));
         assert_eq!(Target::parse("QuietMD://open/?doc=d&block=%232"), Ok(Target::Doc { top: None, doc: "d".into(), block: Some("#2".into()) }));
     }
 

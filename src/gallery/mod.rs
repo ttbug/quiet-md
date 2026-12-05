@@ -9,6 +9,7 @@
 //! never opens, reads or sets up a library.
 
 mod pages;
+mod sync;
 
 use crate::design::{Button, ButtonSize, Segment, Segmented, Toast, ToastTone, color, icon};
 use crate::input::{TextField, TextFieldEvent};
@@ -53,7 +54,7 @@ pub(crate) type K = (&'static str, usize);
 
 /// The pages: name, what is on it, how to draw it.
 type Page = fn(&mut Gallery, &mut Window, &mut Context<Gallery>) -> Div;
-const PAGES: [(&str, &str, Page); 14] = [
+const PAGES: [(&str, &str, Page); 15] = [
     ("按钮", "Button：六种变体、五种尺寸、图标按钮、工具按钮", pages::buttons),
     ("输入", "Field、Select、Textarea、Label", pages::fields),
     ("选择控件", "Checkbox、Radio、Switch、Segmented、Swatch、Slider", pages::toggles),
@@ -68,6 +69,7 @@ const PAGES: [(&str, &str, Page); 14] = [
     ("记录详情", "展开一条记录", pages::record),
     ("单元格编辑器", "日期、关联、编辑选项", pages::editors),
     ("编辑器工具条", "Toggle、ButtonGroup、Toolbar；选中文字工具条、块手柄", pages::toolbars),
+    ("同步", "云同步：设置 › 同步的各状态、文件夹行、侧栏标记、冲突提示条；Progress、Avatar、Spinner、StatusDot、Notice", sync::sync),
 ];
 
 /// The text inputs the pages type into.

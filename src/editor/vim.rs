@@ -1,4 +1,4 @@
-//! Vim 编辑模式 (设置 › 通用 › 编辑, off by default): the editor's side of
+//! Vim 编辑模式 (设置 › 编辑, off by default): the editor's side of
 //! `fdl_core::editor::vim` — key dispatch, `j`/`k` by laid-out rows, Flash's
 //! labels, the mode badge and the which-key card. The state machine edits only
 //! through `Core`; each consumed key ends in `Editor::changed()` as other edits do.

@@ -436,6 +436,12 @@ impl CosmicTextSystemState {
         let cosmic_features = cosmic_font_features(features)?;
 
         let mut loaded_font_ids = SmallVec::new();
+        // quiet.md: a family none of whose faces has an 'm' (KaTeX_Size1–4, AMS: big
+        // delimiters and symbols only) is still loaded when asked for by name; it was
+        // skipped, and the web (no system fonts to fall back to) panicked on a formula.
+        let any_with_m = families.iter().any(|(id, _)| {
+            self.font_system.get_font(*id, cosmic_text::Weight::NORMAL).is_some_and(|f| f.as_swash().charmap().map('m') != 0)
+        });
         for (database_id, postscript_name) in families {
             let key = LoadedFontKey {
                 database_id,
@@ -467,7 +473,8 @@ impl CosmicTextSystemState {
             // and emoji fonts often have no Latin glyphs, and they are exactly
             // what cosmic-text falls back to when the primary font lacks a
             // glyph.
-            if font.as_swash().charmap().map('m') == 0
+            if any_with_m
+                && font.as_swash().charmap().map('m') == 0
                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
             {
                 continue;

@@ -189,7 +189,9 @@ impl Workspace {
         };
         // A header "+" sits at the right edge, so its menu hangs by its right edge.
         let header_new = self.folder_page.anchor("create-folder").is_some_and(|b| crate::design::hang(b, crate::design::Align::End, None).0 == pos);
-        let corner = if header_new { Anchor::TopRight } else { Anchor::TopLeft };
+        // A phone's 新建 sits at the bottom right: its menu rises from it.
+        let phone_new = self.folder_page.anchor("phone-new").is_some_and(|b| point(b.right(), b.top() - px(8.)) == pos);
+        let corner = if header_new { Anchor::TopRight } else if phone_new { Anchor::BottomRight } else { Anchor::TopLeft };
         // Only a folder's "+" opens this menu: the sidebar's opens a folder straight away.
         let parent = Some(parent?);
         let (sel, sub, n) = (nav.sel, nav.sub, Self::create_list().len());
@@ -366,6 +368,15 @@ impl Workspace {
     }
 
     /// The folder shown when no page is picked (`View::Default`): the documents folder, else the first top-level folder.
+    /// iOS: the top-level folder the window opens on (there is no page above them): the one read in
+    /// last, else the first that syncs, else the default folder (`default_folder`).
+    pub(crate) fn start_top(&self, cx: &App) -> Option<String> {
+        let tops = self.store.shown_tops();
+        let synced = |k: &str| cx.try_global::<crate::cloud::Cloud>().is_some_and(|_| crate::cloud::Cloud::folder(k, cx).is_some());
+        let last = self.entries.iter().filter(|e| e.meta.opened > 0 && tops.iter().any(|t| t.0 == e.top)).max_by_key(|e| e.meta.opened).map(|e| e.top.clone());
+        last.or_else(|| tops.iter().find(|t| synced(&t.0)).map(|t| t.0.clone())).map(|k| crate::shared_store::top_row(&k)).or_else(|| self.default_folder())
+    }
+
     pub(crate) fn default_folder(&self) -> Option<String> {
         let tops = self.store.shown_tops();
         let docs = crate::store::Store::legacy_dir();
@@ -380,8 +391,15 @@ impl Workspace {
         let children = self.level_entries(Some(&id));
         // the grid scrolls right up to the header: its 8 above the cards is inside the list (`render_page_grid`),
         // not a band between, where a scrolling row was cut off 8 under the header
-        let grid = self.folder_page.grid && !children.is_empty();
-        let body = if children.is_empty() {
+        // a phone's 批量管理 keeps the cards its page had (`shows_grid`)
+        let grid = self.shows_grid(window) && !children.is_empty();
+        let body = if children.is_empty() && self.first_downloading(&id, cx) {
+            // its folder still coming down (a first download): the grid's skeleton cards, not 还是空的
+            let avail = (f32::from(window.viewport_size().width) - if self.sidebar_open { self.sidebar_w(window) } else { 0. } - 48.).max(1.);
+            let n = (((avail + 16.) / (200. + 16.)).floor() as usize).clamp(1, 6);
+            let col_w = (avail - 16. * (n - 1) as f32) / n as f32;
+            div().pt(px(8.)).px(px(24.)).child(self.skeleton_cards(n * 2, 0, n, col_w, col_w * 6. / 5., 16., window)).into_any_element()
+        } else if children.is_empty() {
             crate::trash::empty_state("illus/empty-list.svg", tr("这个文件夹还是空的", "This folder is empty")).into_any_element()
         } else {
             let items = if grid { self.render_page_grid(&children, window, cx) } else { self.render_page_list(&children, cx) };
@@ -412,14 +430,14 @@ impl Workspace {
                 .child(row("fr-new-doc", "doc", tr("新建文档", "New document")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_child(&doc, window, cx); })))
                 .child(row("fr-new-folder", "folder", tr("新建文件夹", "New folder")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_folder(Some(folder.clone()), window, cx); }))))
             // as a page's row menu has it (after 新建, before the rest): its page in a window of its own
-            .child(row("fr-window", "copy", crate::settings::text("在新窗口中打开")).on_click(cx.listener(move |w, _, window, cx| w.open_in_new_window(win.clone(), window, cx))))
+            .when(!cfg!(target_family = "wasm"), |d| d.child(row("fr-window", "copy", crate::settings::text("在新窗口中打开")).on_click(cx.listener(move |w, _, window, cx| w.open_in_new_window(win.clone(), window, cx)))))
             .child(row("fr-rename", "pen-line", tr("重命名", "Rename")).on_click(cx.listener(move |w, _, window, cx| w.start_rename(&rename, window, cx))))
             // the folder with everything in it, in the background, as a document's 创建副本 is
             .child(row("fr-copy", "copy", tr("创建副本", "Duplicate")).on_click(cx.listener(move |w, _, window, cx| w.duplicate_doc(&dup, window, cx))))
             .child(row("fr-move", "folder-input", tr("移动到", "Move to")).on_click(cx.listener(move |w, _, window, cx| w.open_move(vec![mv.clone()], window, cx))))
             // 文件夹级排序: how this folder sorts what is in it
             .child(self.folder_sort_row("fr-sort", crate::settings::text("排序"), m.sub, sub.clone(), cx))
-            .when_some(self.store.folder_dir(Some(&m.id)), |d, dir| d.child(row("fr-reveal", "folder", crate::local_folders::show_in_files()).on_click(cx.listener(move |w, _, _, cx| { w.row_menu = None; cx.reveal_path(&dir); cx.notify(); }))))
+            .when_some(self.store.folder_dir(Some(&m.id)).filter(|_| !cfg!(target_family = "wasm")), |d, dir| d.child(row("fr-reveal", "folder", crate::local_folders::show_in_files()).on_click(cx.listener(move |w, _, _, cx| { w.row_menu = None; cx.reveal_path(&dir); cx.notify(); }))))
             .children(crate::copy_path::items(&m.id, true, cx))
             .child(row("fr-delete", "bin", tr("删除", "Delete")).on_click(cx.listener(move |w, _, _, cx| w.ask_delete(&del, cx))));
         let mut out = vec![deferred(anchored().anchor(m.corner).position(pos).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(2).into_any_element()];

@@ -17,3 +17,9 @@
 
 # Task scratch files.
 /.tmp/
+
+# Cloud sync's service (cloud/): dependencies and wrangler's local state.
+/cloud/node_modules/
+
+# The iOS Xcode project, made from packaging/ios/project.yml by archive.sh
+packaging/ios/Quiet.xcodeproj/

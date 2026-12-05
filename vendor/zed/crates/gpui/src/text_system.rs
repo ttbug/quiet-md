@@ -604,7 +604,18 @@ impl TextSystem {
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
             } else {
-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                let mut font_id = self.fallback_font_stack.iter().find_map(&mut lookup_font);
+                // quiet.md: then any font there is, in the same weight and style: a browser
+                // has no system fonts behind the stack, and the panic below left every later
+                // event finding the app already borrowed. A face that can't draw it beats that.
+                if font_id.is_none() {
+                    let mut names = self.platform_text_system.all_font_names();
+                    names.sort();
+                    font_id = names.into_iter().find_map(|name| {
+                        let candidate = Font { family: name.into(), features: FontFeatures::default(), fallbacks: None, ..font.clone() };
+                        lookup_font(&candidate)
+                    });
+                }
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));

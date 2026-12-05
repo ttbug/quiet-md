@@ -291,6 +291,9 @@ pub struct Settings {
     /// Folder pages: list instead of grid, and the sort order ("visited" …); `home_*` on disk.
     #[serde(default, rename = "home_list", skip_serializing_if = "std::ops::Not::not")]
     pub page_list: bool,
+    /// A phone shows folder pages as cards whatever `page_list` says; this asks for its list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub page_phone_list: bool,
     #[serde(default, rename = "home_sort", skip_serializing_if = "Option::is_none")]
     pub page_sort: Option<String>,
     /// 升序 / 降序 for `page_sort`; absent in settings from before it existed.
@@ -642,6 +645,8 @@ mod folders;
 mod subdocs;
 #[path = "across.rs"]
 mod across;
+#[path = "reid.rs"]
+mod reid;
 #[path = "guide_import.rs"]
 mod guide_import;
 pub use across::Place;
@@ -799,6 +804,16 @@ fn write_atomic_then(path: &std::path::Path, bytes: &[u8], sync_dir: bool) -> Re
 
 /// `write_atomic_then` with the file synced as far as `flush` says before its rename.
 pub(crate) fn write_atomic_with(path: &std::path::Path, bytes: &[u8], sync_dir: bool, flush: Flush) -> Result<()> {
+    write_atomic_fill(path, sync_dir, flush, &mut |f| f.write_all(bytes))
+}
+
+/// [`write_atomic`] of contents that come in pieces (a large download, chunk by
+/// chunk): `fill` writes them into the temporary file, so they are never all in memory.
+pub(crate) fn write_atomic_stream(path: &std::path::Path, fill: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>) -> Result<()> {
+    write_atomic_fill(path, true, Flush::Full, fill)
+}
+
+fn write_atomic_fill(path: &std::path::Path, sync_dir: bool, flush: Flush, fill: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>) -> Result<()> {
     if held(path) { return Err(not_written(path)) }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
@@ -807,7 +822,7 @@ pub(crate) fn write_atomic_with(path: &std::path::Path, bytes: &[u8], sync_dir: 
     SYNCED_WRITES.with(|n| n.set(n.get() + 1));
     let result = (|| -> Result<()> {
         let mut file = crate::vfs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(bytes)?;
+        fill(&mut file)?;
         sync_file(&file, flush)?;
         drop(file);
         #[cfg(test)]
@@ -979,7 +994,8 @@ fn in_assets(root: &Path, written: &str) -> Option<PathBuf> {
     (0..parts.len()).rev().filter(|&i| matches!(parts[i], "assets" | ".assets")).find_map(|i| {
         let rest = &parts[i + 1..];
         if rest.is_empty() || rest.contains(&"..") { return None; }
-        Some(rest.iter().fold(dir.clone(), |p, s| p.join(s))).filter(|q| q.fs_exists())
+        // On the web a picture not shown yet is still in OPFS (`vfs::lazy`): there all the same.
+        Some(rest.iter().fold(dir.clone(), |p, s| p.join(s))).filter(|q| q.fs_exists() || crate::vfs::lazy(q))
     })
 }
 
@@ -1025,13 +1041,23 @@ pub fn library_key(root: &Path) -> String {
 fn local_file_for(root: &Path, key: &str) -> PathBuf { local_base(root).join("libraries").join(format!("{key}.json")) }
 
 /// The application data folder `local_file_for` uses; `root` empty: this
-/// computer's (a scripted run with `QUIET_MD_HOME` gets a temporary one).
+/// computer's. A scripted run with `QUIET_MD_HOME` gets a temporary one of
+/// its own, by that home: its own device (`meta::device`), cloud session and
+/// sync state, so a scratch home (the app's or the CLI's) is never this
+/// computer, nor the same device as another scratch home.
 fn local_base(root: &Path) -> PathBuf {
     let tmp = crate::vfs::temp_dir();
-    let scripted = root.as_os_str().is_empty() && std::env::var_os("QUIET_MD_HOME").is_some();
-    if cfg!(test) || scripted || (!root.as_os_str().is_empty() && (root.starts_with(&tmp) || tmp.fs_canonicalize().is_ok_and(|t| root.starts_with(t)))) { tmp.join("quiet-md-local") }
+    if root.as_os_str().is_empty() && let Some(home) = std::env::var_os("QUIET_MD_HOME").filter(|h| !h.is_empty()) {
+        let home = PathBuf::from(home);
+        return tmp.join("quiet-md-local").join("homes").join(library_key(&home.fs_canonicalize().unwrap_or(home)));
+    }
+    if cfg!(test) || (!root.as_os_str().is_empty() && (root.starts_with(&tmp) || tmp.fs_canonicalize().is_ok_and(|t| root.starts_with(t)))) { tmp.join("quiet-md-local") }
     else { dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md") }
 }
+
+/// This computer's application data folder (`quiet-md/`), a temporary one
+/// for tests and each scripted run's home (`QUIET_MD_HOME`): cloud sync keeps its state there.
+pub fn local_data_dir() -> PathBuf { local_base(Path::new("")) }
 
 const BAD_ID: &str = "无效的文档编号";
 const FROM_OUTSIDE: &str = "恢复的文档原是文档库以外的文件，已放进文档库";
@@ -1108,7 +1134,7 @@ impl Store {
     /// own in the user's Documents, where they can see and back it up.
     pub fn legacy_dir() -> PathBuf {
         std::env::var_os("QUIET_MD_HOME").map(PathBuf::from)
-            .unwrap_or_else(|| Self::chosen(crate::vfs::read(Self::location_file()).ok().and_then(|b| serde_json::from_slice::<Location>(&b).ok()).map(|l| l.path), Self::default_dir))
+            .unwrap_or_else(|| Self::chosen(crate::vfs::read(Self::location_file()).ok().and_then(|b| serde_json::from_slice::<Location>(&b).ok()).map(|l| crate::paths::rehome(l.path)), Self::default_dir))
     }
 
     /// Whether `root` is where every build, earlier ones too, finds the library without
@@ -1236,7 +1262,7 @@ impl Store {
         shape::read(&shape::directory(root), &mut |_| {}).0
     }
 
-    /// 设置 › 文档库 › 未使用资源 (#237): the files at the top of the asset
+    /// A folder's ⋯ › 检查未使用资源 (#237): the files at the top of the asset
     /// folder, and the attachments in its `files/<id>/` (named `files/<id>/<name>`,
     /// matched by `<id>`, #466), that nothing mentions. Everything that can hold a reference is
     /// read: the documents (either layout, 画板 included) and their `.bak`
@@ -1383,6 +1409,64 @@ impl Store {
         sizes.retain(|(name, _)| !used.contains(&key(name)));
         sizes.sort();
         Ok(sizes)
+    }
+
+    /// A top-level folder inside another library (workspaces.md 2.6) shows pictures and
+    /// attachments its pages name from that library's asset folder (`library_tops`), but a copy
+    /// of it alone (in the cloud, on the web or a phone) has only its own. These are the ones it
+    /// borrows: named by its pages, in an outer library's asset folder (the innermost that has
+    /// it), not in its own. Each as its name in the asset folder (`x.png`, `files/<id>/<name>`)
+    /// and where it is. Found by name as `unused_assets_at` does; nothing is written.
+    /// None for a folder no library holds, or one in the old layout.
+    pub fn borrowed_assets_at(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+        let library = |d: &Path| d.join(INTERNAL).join("format.json").fs_is_file();
+        if Self::flat_at(root) { return Ok(vec![]) }
+        let outer: Vec<PathBuf> = root.ancestors().skip(1).filter(|d| library(d) && !Self::flat_at(d)).map(Path::to_path_buf).collect();
+        if outer.is_empty() { return Ok(vec![]) }
+        let mine = Self::assets_in(root);
+        // What the outer libraries hold that this one doesn't, innermost first: a name (or an
+        // attachment's `files/<id>/<name>`) and where it is.
+        let mut offered: Vec<(String, PathBuf)> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for lib in &outer {
+            let dir = Self::assets_in(lib);
+            let Ok(rd) = crate::vfs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+                if name.starts_with('.') { continue }
+                let Ok(t) = e.file_type() else { continue };
+                if name == "files" && t.fs_is_dir() {
+                    for d in crate::vfs::read_dir(e.path()).into_iter().flatten().flatten() {
+                        let Some(id) = d.file_name().to_str().map(str::to_string) else { continue };
+                        if id.starts_with('.') { continue }
+                        for f in crate::vfs::read_dir(d.path()).into_iter().flatten().flatten() {
+                            let Some(n) = f.file_name().to_str().map(str::to_string) else { continue };
+                            if !n.starts_with('.') && f.file_type().is_ok_and(|t| t.fs_is_file()) { offered.push((format!("files/{id}/{n}"), f.path())) }
+                        }
+                    }
+                } else if t.fs_is_file() && !["-journal", "-wal", "-shm"].iter().any(|s| name.ends_with(s)) {
+                    offered.push((name, e.path()))
+                }
+            }
+        }
+        offered.retain(|(n, _)| seen.insert(n.clone()) && !crate::paths::resolve(n, &mine).fs_exists());
+        if offered.is_empty() { return Ok(vec![]) }
+        // What a page must hold: the name, or an attachment's `<id>` (as `unused_assets_at`).
+        let key = |name: &str| -> String { name.strip_prefix("files/").and_then(|r| r.split('/').next()).unwrap_or(name).to_string() };
+        let found = layout::scan(root, &mut |_, _, _, _| true);
+        let mut used = std::collections::HashSet::new();
+        for rel in &found.docs {
+            if offered.iter().all(|(n, _)| used.contains(&key(n))) { break }
+            let Ok(bytes) = crate::vfs::read(root.join(rel)) else { continue };
+            let text = String::from_utf8_lossy(&bytes);
+            let mut loose: Option<String> = None;
+            for (n, _) in &offered {
+                let k = key(n);
+                if used.contains(&k) { continue }
+                if text.contains(k.as_str()) || loose.get_or_insert_with(|| decoded(&text)).contains(k.as_str()) { used.insert(k); }
+            }
+        }
+        Ok(offered.into_iter().filter(|(n, _)| used.contains(&key(n))).collect())
     }
 
     /// Take the sweep's files out of the asset folder into
@@ -1572,19 +1656,39 @@ impl Store {
     /// Every id this library hands out, for `TopFolders` to tell its folders apart.
     pub fn ids(&self) -> impl Iterator<Item = &String> { self.index.keys() }
 
+    /// `meta::path_id`, for the tests of top-level folders.
+    #[cfg(test)]
+    pub(crate) fn path_id(key: &str) -> String { meta::path_id(key) }
+
+    /// The ids of what is in the folder (本机文件 left out), with how many ids there are in all.
+    pub fn tree_ids(&self) -> (impl Iterator<Item = &String>, usize) { (self.index.iter().filter(|(_, m)| !m.local()).map(|(k, _)| k), self.index.len()) }
+
+    /// Whether `id` is a page or folder in the folder (not a 本机文件).
+    pub fn in_tree(&self, id: &str) -> bool { self.index.get(id).is_some_and(|m| !m.local()) }
+
     /// New ids for entries whose ids another top-level folder already uses: a folder
-    /// copied whole, `.quiet/` and all, would otherwise share them. Nothing in
-    /// a file names an id, so only the index changes.
-    pub fn rekey(&mut self, taken: &HashSet<String>) -> Result<()> {
+    /// copied whole, `.quiet/` and all, or a file at the same path in two of them
+    /// (found ones take the id their path gives, `meta::path_id`), or downloaded
+    /// so. Nothing in a file names an id, so only the index changes, and the new
+    /// id is written into it. It comes from the library's id and the old one,
+    /// so every device that meets the clash gives the same, and what they write agrees.
+    /// Whether any changed.
+    pub fn rekey(&mut self, taken: &HashSet<String>) -> Result<bool> {
         let clash: Vec<String> = self.index.keys().filter(|k| taken.contains(*k)).cloned().collect();
-        if clash.is_empty() { return Ok(()); }
+        if clash.is_empty() { return Ok(false); }
         let _lock = self.begin_write()?;
+        let lib = self.library_id();
         for old in clash {
             let m = self.index.remove(&old).unwrap();
-            self.index.insert(uuid::Uuid::new_v4().to_string(), m);
+            let mut id = if lib.is_empty() { String::new() } else { meta::path_id(&format!("{lib}\u{0}{old}")) };
+            if id.is_empty() || taken.contains(&id) || self.index.contains_key(&id) { id = uuid::Uuid::new_v4().to_string(); }
+            // Its 版本历史 and what is kept about it in memory go along (`reid.rs`).
+            self.carry_id(&old, &id);
+            self.index.insert(id, m);
         }
         derive_tree(&mut self.index);
-        self.save_index()
+        self.save_index()?;
+        Ok(true)
     }
 
     /// Open the library at `root` in the layout it has; never moves it.
@@ -2299,7 +2403,7 @@ impl Store {
                 // As `image_path_in` has read them: a folder in it, no scheme.
                 if !(src.contains(['/', '\\']) && !src.contains(':')) { return None }
                 let at: Vec<PathBuf> = tops().iter().map(|t| crate::paths::resolve(src, t)).collect();
-                return at.iter().find(|p| p.fs_exists()).or(at.first()).cloned();
+                return at.iter().find(|p| p.fs_exists() || crate::vfs::lazy(p)).or(at.first()).cloned();
             }
             if Path::new(src).fs_is_absolute() && Path::new(src).fs_exists() { return None }
             tops().iter().find_map(|t| in_assets(t, src))
@@ -3373,10 +3477,21 @@ impl Store {
     }
 
     /// A live Markdown editor writes its current body even after an external save.
-    pub fn save_editor(&mut self, id: &str, doc: &Document) -> Result<Meta> {
+    pub fn save_editor(&mut self, id: &str, doc: &Document) -> Result<Meta> { self.save_editor_since(id, doc, None) }
+
+    /// `save_editor` for edits made since `since` (the oldest unsaved one): the last editor wins only
+    /// over a change made while it was edited. One already on disk before (#497: written while a big
+    /// page was read, a window that missed the system's report) was never taken in: it is not
+    /// written over, as a DocxXML page's is not (保存失败: 重试, 另存副本, 重新载入).
+    pub fn save_editor_since(&mut self, id: &str, doc: &Document, since: Option<web_time::SystemTime>) -> Result<Meta> {
         let _lock = self.begin_write()?;
         if !self.is_markdown(id) { return self.save_now(id, doc) }
         let disk = self.read_doc_text(id)?;
+        if let Some(since) = since && self.loaded.borrow().get(id).is_some_and(|base| *base != disk)
+            && crate::vfs::metadata(self.path(id)).ok().and_then(|m| m.modified().ok()).is_none_or(|m| m < since) {
+            let local = self.index.get(id).is_some_and(Meta::local);
+            anyhow::bail!(if local { "文件已在别处被修改，未覆盖磁盘内容。请另存副本或重新打开文件" } else { "文档已被另一个实例修改，未覆盖磁盘内容。请另存副本或重新载入磁盘版本" });
+        }
         self.write_doc_against(id, doc, Some(disk), true)
     }
 
@@ -3385,9 +3500,12 @@ impl Store {
     /// Renaming the file rewrites every link to it, and under a 正文 moves
     /// the whole folder: seconds for a big one. Until it has followed, the
     /// document is where it was, under its old name.
-    pub fn save_editor_naming_later(&mut self, id: &str, doc: &Document) -> Result<(Meta, bool)> {
+    pub fn save_editor_naming_later(&mut self, id: &str, doc: &Document) -> Result<(Meta, bool)> { self.save_editor_naming_later_since(id, doc, None) }
+
+    /// `save_editor_naming_later` for edits made since `since` (`save_editor_since`).
+    pub fn save_editor_naming_later_since(&mut self, id: &str, doc: &Document, since: Option<web_time::SystemTime>) -> Result<(Meta, bool)> {
         self.name_later.set(Some(false));
-        let r = self.save_editor(id, doc);
+        let r = self.save_editor_since(id, doc, since);
         let due = self.name_later.take().unwrap_or(false);
         r.map(|m| (m, due))
     }
@@ -3679,13 +3797,14 @@ impl Store {
     /// it already has when it was opened before. A file inside the library
     /// is the library's document.
     pub fn open_local(&mut self, path: &std::path::Path) -> Result<String> {
-        let path = path.fs_canonicalize()?;
         // Windows canonical paths are `\\?\C:\…`: keep the ordinary form, which
         // the Explorer and the title show.
-        let path = match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")).filter(|p| !p.starts_with("UNC\\")) { Some(p) => PathBuf::from(p), None => path };
+        let path = crate::top_folders::plain(path.fs_canonicalize()?);
         anyhow::ensure!(path.fs_is_file(), "文件不存在");
         let _lock = self.begin_write()?;
-        if let Some(rel) = self.top_dir.fs_canonicalize().ok().and_then(|r| path.strip_prefix(r).ok().map(|p| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")))
+        // The folder in the same form: a page of its own opened from the Explorer is that page, not
+        // a file from outside in a window of its own beside the main one.
+        if let Some(rel) = self.top_dir.fs_canonicalize().ok().map(crate::top_folders::plain).and_then(|r| path.strip_prefix(r).ok().map(|p| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")))
             && let Some((id, _)) = self.index.iter().find(|(_, m)| !m.local() && m.rel == rel) {
             let id = id.clone();
             self.index.get_mut(&id).unwrap().opened = now();
@@ -5205,6 +5324,36 @@ mod tests {
         assert!(s.refresh_external(&id).unwrap().is_none());
     }
 
+    /// #497: a change on disk from before the editor's unsaved edits began was never taken in, and
+    /// is not written over; one made while it was edited is (the last editor wins).
+    #[test]
+    fn markdown_editor_keeps_a_change_it_never_took_in() {
+        let lib = Lib::new("markdown-missed-external");
+        let mut s = lib.open();
+        let file = lib.0.join("note.md");
+        crate::vfs::write(&file, "original\n").unwrap();
+        let id = s.open_local(&file).unwrap();
+        let mut editor = s.load_for_edit(&id, false).unwrap();
+        crate::vfs::write(&file, "original\nwritten outside\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let since = web_time::SystemTime::now();
+        editor.blocks.push(crate::model::Block::text("typed"));
+        assert!(s.save_editor_since(&id, &editor, Some(since)).is_err());
+        assert_eq!(crate::vfs::read_to_string(&file).unwrap(), "original\nwritten outside\n");
+        // Taken in, the edit is saved on top of it.
+        let mut editor = s.refresh_external(&id).unwrap().unwrap();
+        editor.blocks.push(crate::model::Block::text("typed"));
+        s.save_editor_since(&id, &editor, Some(web_time::SystemTime::now())).unwrap();
+        assert_eq!(crate::vfs::read_to_string(&file).unwrap(), "original\nwritten outside\ntyped\n");
+        // Written outside after the edits began: the editor's save wins, as before.
+        let mut editor = s.load_for_edit(&id, false).unwrap();
+        let since = web_time::SystemTime::now() - std::time::Duration::from_secs(5);
+        crate::vfs::write(&file, "from another app\n").unwrap();
+        editor.blocks = vec![crate::model::Block::text("from the editor")];
+        s.save_editor_since(&id, &editor, Some(since)).unwrap();
+        assert_eq!(crate::vfs::read_to_string(&file).unwrap(), "from the editor\n");
+    }
+
     /// Blank lines and spaces typed in a page come back as typed after a
     /// save, the check made when the window comes forward (nothing to take in:
     /// the file is what this editor wrote) and reading the file again.
@@ -5304,6 +5453,20 @@ mod tests {
         s.open_local(&old).unwrap();
         assert_eq!(s.list().into_iter().find(|e| e.id == id).unwrap().meta.created, 1_600_000_000);
         crate::vfs::remove_dir_all(away).unwrap();
+    }
+
+    /// A page of the library opened from the Explorer or the Finder (by its path, which Windows
+    /// canonicalizes as `\\?\C:\…`) is that page, never a 本机文件 beside it.
+    #[test]
+    fn a_page_opened_by_its_path_is_the_page() {
+        let lib = Lib::new("open-own-page");
+        let mut s = lib.open();
+        let page = s.create().unwrap().0;
+        let file = s.file_path(&page).unwrap();
+        assert_eq!(s.open_local(&file).unwrap(), page);
+        assert_eq!(s.open_local(&file.fs_canonicalize().unwrap()).unwrap(), page);
+        assert!(s.list().iter().all(|e| !e.meta.local()));
+        crate::vfs::remove_dir_all(&lib.0).unwrap();
     }
 
     /// A Markdown attachment (`.assets/files/<uuid>/<name>`) opened in its own
@@ -9204,7 +9367,7 @@ mod tests {
         eprintln!("导入文件夹 ({n} entries, list included): {:?}", t.elapsed());
     }
 
-    /// 设置 › 文档库 › 未使用资源 (#237): an asset file named `name`.
+    /// 检查未使用资源 (#237): an asset file named `name`.
     fn asset(lib: &Lib, name: &str) -> PathBuf {
         let dir = Store::assets_in(&lib.0);
         crate::vfs::create_dir_all(&dir).unwrap();

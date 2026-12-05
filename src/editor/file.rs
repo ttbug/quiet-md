@@ -171,6 +171,8 @@ pub(super) struct FileUi {
     thumbs: RefCell<HashMap<PathBuf, Thumb>>,
     queue: RefCell<Vec<PathBuf>>,
     sizes: RefCell<HashMap<PathBuf, Option<u64>>>,
+    /// The first lines of text attachments, for their preview where there is no Quick Look (the web build).
+    texts: RefCell<HashMap<PathBuf, Option<SharedString>>>,
     /// Box of every card / preview drawn this frame (window coordinates).
     pub(super) boxes: Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>,
     /// Audio players by file, made when the player first shows.
@@ -187,6 +189,7 @@ impl FileUi {
             thumbs: RefCell::default(),
             queue: RefCell::default(),
             sizes: RefCell::default(),
+            texts: RefCell::default(),
             boxes: Rc::default(),
             players: RefCell::default(),
             bars: Rc::default(),
@@ -202,6 +205,19 @@ impl FileUi {
         let s = fdl_core::vfs::metadata(p).ok().filter(|m| m.fs_is_file()).map(|m| m.len());
         self.sizes.borrow_mut().insert(p.to_path_buf(), s);
         s
+    }
+
+    /// The first lines of a text attachment (at most 16, from its first 4 KB), read once.
+    fn text(&self, p: &Path) -> Option<SharedString> {
+        if let Some(t) = self.texts.borrow().get(p) {
+            return t.clone();
+        }
+        let t = fdl_core::vfs::read(p).ok().map(|b| {
+            let head = String::from_utf8_lossy(&b[..b.len().min(4096)]).into_owned();
+            SharedString::from(head.lines().take(16).collect::<Vec<_>>().join("\n"))
+        });
+        self.texts.borrow_mut().insert(p.to_path_buf(), t.clone());
+        t
     }
 
     fn thumb(&self, p: &Path, k: Kind) -> Thumb {
@@ -270,6 +286,9 @@ fn make_thumb(p: &Path) -> Option<PathBuf> {
 
 /// Opens the file in Quick Look (scripted runs only log it).
 pub fn quick_look(p: &Path) {
+    // The web build: the browser shows it in a tab of its own (PDFs in its viewer).
+    #[cfg(target_family = "wasm")]
+    if !crate::devtools::scripted() { return crate::web::show_file(p, None) }
     if crate::devtools::scripted() || cfg!(target_family = "wasm") {
         eprintln!("quicklook {}", p.display());
         return;
@@ -474,8 +493,23 @@ impl R<'_> {
                 let video = k == Kind::Video;
                 let w = if video { container } else { container.min(PREVIEW_MAX_W) };
                 let iw = (w - 2.).max(0.);
-                let thumb = ed.file.thumb(p, k);
+                // The web build has no Quick Look: a text attachment shows its first lines.
+                let text = (cfg!(target_family = "wasm") && matches!(k, Kind::Text | Kind::Code)).then(|| ed.file.text(p)).flatten();
+                let thumb = if text.is_some() { Thumb::Failed } else { ed.file.thumb(p, k) };
                 let content: AnyElement = match &thumb {
+                    _ if let Some(t) = text => div()
+                        .w(px(iw))
+                        .h(px(220.))
+                        .overflow_hidden()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .bg(Theme::bg_body())
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(Theme::text())
+                        .when(k == Kind::Code, |d| d.font_family(crate::theme::MONO_FONT))
+                        .child(t)
+                        .into_any_element(),
                     Thumb::Ready(t) => {
                         let (tw, th) = ed.img.dims(t).unwrap_or((16., 9.));
                         let full = iw * th / tw.max(1.);
@@ -652,7 +686,8 @@ impl Editor {
 
     /// 预览 (the eye, 全屏, a video's play): Quick Look, whatever the file is.
     pub(super) fn preview_file(&mut self, p: Option<&Path>, cx: &mut Context<Self>) {
-        match p.filter(|p| p.fs_is_file()) {
+        // (a picture the web build hasn't read yet counts: it is read as it opens)
+        match p.filter(|p| p.fs_is_file() || fdl_core::vfs::lazy(p)) {
             // Quick Look is the Mac's (`qlmanage`); elsewhere the system's own app for the file, or
             // the file shown in its folder when opening it would run a program
             Some(p) if cfg!(target_os = "macos") || crate::devtools::scripted() || cfg!(target_family = "wasm") => quick_look(p),
@@ -666,6 +701,7 @@ impl Editor {
     /// window came forward): sizes and previews are read again.
     pub(crate) fn files_changed(&mut self, cx: &mut Context<Self>) {
         self.file.sizes.borrow_mut().clear();
+        self.file.texts.borrow_mut().clear();
         // One still being made stays queued; a preview is kept by the file's size and time (`thumb_dir`).
         self.file.thumbs.borrow_mut().retain(|_, t| *t == Thumb::Pending);
         self.img.generation += 1;
@@ -674,7 +710,10 @@ impl Editor {
 
     /// 下载: a copy where the save panel says (Downloads first).
     pub(super) fn download_file(&mut self, f: &FileBlock, cx: &mut Context<Self>) {
-        let Some(src) = local_path(f).filter(|p| p.fs_is_file()) else { return self.toast(crate::settings::tr("文件已移走或删除", "The file was moved or deleted"), cx) };
+        let Some(src) = local_path(f).filter(|p| p.fs_is_file() || fdl_core::vfs::lazy(p)) else { return self.toast(crate::settings::tr("文件已移走或删除", "The file was moved or deleted"), cx) };
+        // The web build: the browser saves it (to its downloads, or where it asks).
+        #[cfg(target_family = "wasm")]
+        if !crate::devtools::scripted() { return crate::web::show_file(&src, Some(&f.name)) }
         let picked = crate::devtools::take_pick().and_then(|p| p.into_iter().next());
         let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
         let rx = picked.is_none().then(|| cx.prompt_for_new_path(&dir, Some(&f.name)));

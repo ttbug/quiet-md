@@ -9,7 +9,7 @@ pub(crate) fn key_down(v: &mut TableView, ev: &KeyDownEvent, window: &mut Window
     if !v.focus.is_focused(window) { return; }
     let m = &ev.keystroke.modifiers;
     let key = ev.keystroke.key.as_str();
-    let cmd = if cfg!(target_os = "macos") { m.platform } else { m.control };
+    let cmd = crate::shortcuts::secondary(m);
     // typing in a note in 记录详情: the keys are the note's
     if notes::typing(v, window, cx) { return; }
     // A confirmation (删除记录 / 删除字段) or a popup is in front: the grid behind it takes no keys

@@ -30,7 +30,7 @@
 |---|---|---|
 | `mod.rs` | token：`color`、`chip`、`geo()`（`G`）、`shadow`、`R`、`text`、`radius` | 主题变量、Vega 尺寸 |
 | `base.rs` | `under()`（组件样式垫在调用方样式下面）、`element!` 宏、`icon()` | — |
-| `button.rs` | `Button` + `ButtonVariant`（Primary / Outline / Secondary / Ghost / Destructive / Link）+ `ButtonSize`（Lg 40 / Default 36 / Sm 32 / Tool 28 / Xs 24）；`icon`、`icon_end`、`label`、`selected`、`disabled`、`variant` | Button |
+| `button.rs` | `Button` + `ButtonVariant`（Primary / Outline / Secondary / Ghost / Destructive / Link）+ `ButtonSize`（Lg 40 / Default 36 / Sm 32 / Tool 28 / Xs 24）；`icon`、`icon_end`、`mark`（资源里的标志，如 Sign in with Apple 的苹果）、`label`、`selected`、`disabled`、`variant` | Button |
 | `card.rs` | `Card`、`Item`、`Separator` | Card、Item、Separator |
 | `toast.rs` | `Toast` + `ToastTone`，`toast::{show, toaster, dismiss_front, dismiss_where}` | Sonner（Radix Toast 的结构） |
 | `menu.rs` | `Popover`（`.menu()`、`.padded()`）、`MenuItem`、`MenuLabel`、`MenuSeparator`；常量 `menu::PAD`、`ROW_H`、`SEP_H`、`LABEL_H` 给算子菜单位置用 ；`MenuItem::switch(on)`（带开关的行：点了只切换，菜单留着，Esc 和点外面才关）；`hang`（按钮菜单挂在量到的按钮下 4、`Align::Start / End`、放不下翻上去）、`room` + `Popover::fit`（放不下时限高、滚动）；`Popover::keyboard(close)` + `MenuItem::opens(f)`（键盘菜单，见 [FOCUS.md](FOCUS.md)） | DropdownMenu、Popover |
@@ -41,6 +41,7 @@
 | `dialog.rs` | `Dialog`（`title`、`description`、`footer`、`closable`、`keys`；`Dialog::alert`）、`DialogFocus`（即 `focus::Scope`）、`scrim()` | Dialog、AlertDialog |
 | `focus.rs` | 键盘焦点：`root`（窗口根：Tab / ⇧Tab、焦点环何时显示）、`control`（控件进 Tab 顺序、焦点环、鼠标点击不抢焦点）、`ring`、`Scope`（打开时接焦点、关上还回去）、`trap`（Tab 不出框）、`autofocus`、`on_button`、`keyboard_click`、`restore`、`focusable`（给只负责画的开关、复选框、单选接焦点）、`Roving`（一组一个停靠点、方向键在组内走）、`member`、`eat_key_up`；`Field::select` 的触发框自带焦点；见 [FOCUS.md](FOCUS.md) | Radix 的 FocusScope、RovingFocusGroup、`:focus-visible` |
 | `toolbar.rs` | `Toggle`（`ToggleSize`）、`ButtonGroup`、`ButtonGroupSeparator`、`Toolbar`、`block_handle()`；常量 `TOOLBAR_H`、`TOOLBAR_PAD`、`TOOLBAR_GAP`、`toolbar::w::*` 和 `toolbar_layout()` 给算下拉位置用 | Toggle、ToggleGroup、ButtonGroup（Toolbar 是这几样拼的） |
+| `status.rs` | `Progress`、`Avatar`、`Spinner`、`StatusDot`、`Notice`；颜色 `color::warning()` / `warning_foreground()` / `warning_soft()`（Tailwind amber，「需要处理」用） | Progress、Avatar、Spinner、Alert |
 
 ### 公开 API
 
@@ -77,6 +78,11 @@
 | `ButtonGroupSeparator` | `ButtonGroupSeparator::new()` | — | 1px `input` 竖线，和这一行一样高，上下各缩 1 | `Styled` |
 | `Toolbar` | `Toolbar::new(id)` | — | `.child()` 是一排工具（Toggle、ghost `Button`、`ButtonGroup`、分隔线）；`.overlay(el)` / `.overlays(..)` 挂下拉（绝对定位，从工具条左上角算） | `Styled`、`InteractiveElement`、`StatefulInteractiveElement`、`ParentElement` |
 | `block_handle(key, glyph, w, open)` | 函数：编辑器的块手柄 | 42 宽（类型图标 + ⋮⋮），没有 glyph 时是 28 宽的 + | `open`：菜单开着 | 返回 `Stateful<Div>`，调用方挂按下 |
+| `Progress` | `Progress::new(0–1)` | — | `.then(v)`（后面再接一段浅色：云空间的历史版本）；8pt `primary/20` 轨道，`primary` 段 | `Styled` |
+| `Avatar` | `Avatar::new(名字)` | `.sized(f32)`（默认 32） | `.picture(Option<url>)`（有图盖在首字母上） | `Styled` |
+| `Spinner` | `Spinner::new(size)`，转着时要 `.id(id)` | — | `.color(c)`（默认 `muted_foreground`）；`sync-ring` 一秒转一圈 | — |
+| `StatusDot` | `StatusDot::new()` | `.size(px(..))`（Styled，默认 8） | `.color(c)`（默认 `warning`） | `Styled` |
+| `Notice` | `Notice::new(说明)` | `.plain()`（不带底和边：放在弹层里） | `.title(s)`、`.action(el)`（按钮一排）；左边一个 `StatusDot` | `Styled` |
 | `icon(name, size, color)` | 两套图标里任取一个：外壳图标集没有的名字自动去编辑器图标集找，`MenuItem::icon` 等组件里的图标同样适用 | — | — | — |
 
 菜单位置计算用的常量：`design::menu::{PAD, ROW_H, SEP_H, LABEL_H}`。

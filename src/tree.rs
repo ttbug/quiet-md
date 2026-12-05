@@ -114,6 +114,11 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// The pages under document `id`: those of the folder it is the 正文 of (#357), as the sidebar lists them.
+    pub fn doc_children(&self, id: &str) -> &[&'a Entry] {
+        self.notes.iter().find(|(_, n)| **n == id).map_or(&[], |(f, _)| self.children(Some(f)))
+    }
+
     /// Pre-order rows with their depth, descending into pages `open` says yes to.
     pub fn rows(&self, open: impl Fn(&str) -> bool) -> Vec<(&'a Entry, usize)> {
         let mut out = vec![];
@@ -170,6 +175,18 @@ pub(crate) fn face(e: &Entry) -> Entry {
 
 /// Of row `id` under the folders `above` (top level first), the row that shows it: the
 /// outermost of them `open` says is folded, else `id` itself.
+/// A page as its sidebar row shows it, for the reference list's 子文档 (`sidebar_drag::row_face`).
+pub(crate) fn child_ref(e: &Entry) -> crate::editor::links::Child {
+    use crate::editor::links::Glyph;
+    let glyph = match &e.icon {
+        _ if e.meta.folder.is_some() && e.note.is_none() => Glyph::Folder,
+        _ if e.meta.named_by_file() => Glyph::File(crate::search::file_glyph(&e.meta)),
+        Some(em) => Glyph::Emoji(em.clone()),
+        None => Glyph::Doc,
+    };
+    crate::editor::links::Child { id: e.id.clone(), title: e.title.clone(), glyph }
+}
+
 pub(crate) fn shown_row<'s>(above: &[&'s str], id: &'s str, open: impl Fn(&str) -> bool) -> &'s str {
     above.iter().copied().find(|f| !open(f)).unwrap_or(id)
 }
@@ -703,6 +720,28 @@ mod tests {
         assert_eq!(t.docs_inside(&ids(&["b"])), 1);
         assert_eq!(t.docs_inside(&ids(&["c", "z"])), 0);
         assert!(t.subtree("a").contains(&"c".to_string()) && !t.subtree("b").contains(&"a".to_string()));
+    }
+
+    /// 子文档: a document with child pages lists its folder's pages in the sidebar's order, not
+    /// grandchildren; a document without any lists none.
+    #[test]
+    fn doc_children_are_its_folders_pages() {
+        let e = |id: &str, folder: bool, parent: Option<&str>, place: u64| entry(id.into(), folder, parent.map(str::to_string), place);
+        // b (正文 n)/{y, c/{g}, x}
+        let mut entries = vec![e("b", true, None, 0), e("n", false, Some("b"), 0), e("y", false, Some("b"), 2), e("c", true, Some("b"), 1),
+            e("g", false, Some("c"), 0), e("x", false, Some("b"), 3)];
+        entries[0].note = Some("n".into());
+        entries[2].icon = Some("🍎".into());
+        let t = Tree::new(&entries);
+        let ids: Vec<&str> = t.doc_children("n").iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, t.children(Some("b")).iter().map(|e| e.id.as_str()).collect::<Vec<_>>());
+        assert_eq!({ let mut v = ids.clone(); v.sort(); v }, ["c", "x", "y"]);
+        assert!(t.doc_children("y").is_empty() && t.doc_children("g").is_empty());
+        use crate::editor::links::Glyph;
+        let glyphs: Vec<Glyph> = t.doc_children("n").iter().map(|e| super::child_ref(e).glyph).collect();
+        for (id, g) in ids.iter().zip(&glyphs) {
+            assert_eq!(*g, match *id { "c" => Glyph::Folder, "y" => Glyph::Emoji("🍎".into()), _ => Glyph::Doc });
+        }
     }
 
     /// #479: in every sort (each field, both directions, folders first or not, a visit held),

@@ -165,6 +165,8 @@ thread_local! { static WINDOWS: std::cell::RefCell<Vec<(AnyWindowHandle, usize)>
 /// own window): parked like it, and reachable with `window <n>`.
 pub fn opened(window: &mut Window, cx: &mut App) {
     if std::env::var_os("FDL_SCRIPT").is_none() { return }
+    // The first window shown (a file's own, the main one closed unseen, #523): the script plays here.
+    if !RUNNING.load(std::sync::atomic::Ordering::Relaxed) { return start(window, cx) }
     #[cfg(target_os = "macos")]
     let Some(ns_view) = ns_view_of(window) else { return };
     #[cfg(not(target_os = "macos"))]
@@ -423,9 +425,20 @@ pub fn start(window: &mut Window, cx: &mut App) {
                     // the step, then (its effects and observers through, as
                     // after a real event) the frame
                     let t0 = Instant::now();
-                    let _ = handle.update(cx, |_, window, cx| {
+                    let _ = handle.update(cx, |root, window, cx| {
                         BENCHING.store(true, std::sync::atomic::Ordering::Relaxed);
-                        run(scmd, srest, window, cx);
+                        // `switch`: the next document of the folder the one in front is in (a document switch).
+                        if scmd == "switch" && let Ok(ws) = root.downcast::<crate::app::Workspace>() {
+                            ws.update(cx, |w, cx| {
+                                let Some(cur) = w.current.clone() else { return };
+                                let parent = w.entries.iter().find(|e| e.id == cur).and_then(|e| e.meta.parent.clone());
+                                let docs: Vec<String> = w.entries.iter().filter(|e| e.meta.parent == parent && e.meta.folder.is_none() && e.meta.kind.is_doc()).map(|e| e.id.clone()).collect();
+                                let at = docs.iter().position(|d| *d == cur).map_or(0, |i| (i + 1) % docs.len());
+                                if let Some(next) = docs.get(at).cloned() { w.open(&next, window, cx); }
+                            });
+                        } else {
+                            run(scmd, srest, window, cx);
+                        }
                         BENCHING.store(false, std::sync::atomic::Ordering::Relaxed);
                     });
                     let t1 = Instant::now();
@@ -1201,6 +1214,15 @@ fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
                 window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: point(px(x), px(y)), pressed_button, modifiers: Modifiers::default() }), cx);
             }
         }
+        // A finger: `tdown x y`, `tmove x y`, `tup x y`, raw touches through
+        // GPUI's gesture recognizer as on iOS (a tap, a pan, a drag a handle claims).
+        "tdown" | "tmove" | "tup" => {
+            let n = nums(rest);
+            if n.len() >= 2 {
+                let phase = match cmd { "tdown" => TouchPhase::Started, "tmove" => TouchPhase::Moved, _ => TouchPhase::Ended };
+                window.dispatch_event(PlatformInput::Touch(TouchEvent { id: TouchId(1), phase, position: point(px(n[0]), px(n[1])), predicted_position: None, force: None }), cx);
+            }
+        }
         // Synthesized right-button NSEvents report buttonNumber 0, so GPUI would
         // read them as left clicks; feed the right click to GPUI directly.
         "forget-uploads" => eprintln!("devtools: forgot {} uploads", crate::editor::image::forget_uploads(window, cx)),
@@ -1294,6 +1316,9 @@ fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
                 Err(e) => eprintln!("devtools: capture failed: {e}"),
             }
         }
+        // iOS: what a tap on the status bar does (the simulator cannot be tapped there from a script).
+        "shake" => { crate::phone::SHAKEN.store(true, std::sync::atomic::Ordering::Relaxed); window.refresh(); }
+        "statustap" => { crate::phone::TO_TOP.store(true, std::sync::atomic::Ordering::Relaxed); window.refresh(); }
         "shot" => {
             let name = rest.trim().to_string();
             let dir = std::env::var("FDL_SHOTS").unwrap_or_else(|_| "/tmp".into());
@@ -1483,7 +1508,17 @@ fn start_recording(handle: AnyWindowHandle, path: &str, cx: &mut AsyncApp) -> st
     stop
 }
 
-#[cfg(not(target_os = "macos"))]
+// iOS: the simulator's host takes the picture (`xcrun simctl io <device> screenshot`)
+// when it reads this line in the console, status bar and keyboard included; the
+// pause gives it the time to.
+#[cfg(target_os = "ios")]
+fn capture(_: &mut Window, _: &mut App, path: &str) -> anyhow::Result<()> {
+    eprintln!("devtools: shot {path}");
+    std::thread::sleep(Duration::from_millis(1200));
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn capture(_: &mut Window, _: &mut App, _: &str) -> anyhow::Result<()> {
     anyhow::bail!("capture is only implemented on macOS")
 }

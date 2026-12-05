@@ -898,7 +898,8 @@ pub fn device() -> Device {
             if let Some(p) = path.parent() { let _ = crate::vfs::create_dir_all(p); }
             let _ = write_atomic(&path, &serde_json::to_vec_pretty(&d).unwrap_or_default());
         }
-        d.platform = std::env::consts::OS.to_string();
+        // In a browser (the web client, which writes this file for itself): `web`.
+        d.platform = if cfg!(target_family = "wasm") { "web".into() } else { std::env::consts::OS.to_string() };
         if d.name.is_empty() { d.name = whoami_host(); }
         d
     }).clone();
@@ -907,15 +908,24 @@ pub fn device() -> Device {
     d
 }
 
-/// The computer's name as the system shows it (macOS 电脑名称), handed in by
-/// the app at launch: the core does not ask the system. Set it before the
-/// first top-level folder opens; an empty name keeps the environment's.
+/// A name handed in by the app at launch (an iPhone's model, the browser's
+/// "Chrome on macOS"), over the system's (`whoami_host`). Set it before the
+/// first top-level folder opens; an empty name keeps the system's.
 pub fn set_device_name(name: &str) { *NAME.write().unwrap_or_else(|e| e.into_inner()) = name.trim().to_string(); }
 static NAME: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 
-/// A name for this computer, for 移除已停用的设备 later.
+/// A name for this computer, for 移除已停用的设备 later and the cloud's list of
+/// devices: the same for the app and `quiet` (one device). macOS's 电脑名称
+/// ("Sida's MacBook Pro"), Windows' computer name, else the host name.
 fn whoami_host() -> String {
-    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default()
+    let env = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
+    if !env.trim().is_empty() || cfg!(any(target_family = "wasm", target_os = "ios")) { return env.trim().to_string() }
+    #[cfg(target_os = "macos")]
+    for args in [["--get", "ComputerName"], ["--get", "LocalHostName"]] {
+        let out = std::process::Command::new("/usr/sbin/scutil").args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
+        if let Ok(o) = out && o.status.success() && let Ok(s) = String::from_utf8(o.stdout) && !s.trim().is_empty() { return s.trim().to_string() }
+    }
+    ["/proc/sys/kernel/hostname", "/etc/hostname"].iter().find_map(|f| std::fs::read_to_string(f).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())).unwrap_or_default()
 }
 
 impl Device {
@@ -924,7 +934,7 @@ impl Device {
     pub fn label(&self) -> String {
         if !self.name.trim().is_empty() { return self.name.trim().to_string() }
         let platform = match self.platform.as_str() {
-            "macos" => "macOS", "ios" => "iOS", "windows" => "Windows", "linux" => "Linux", "android" => "Android",
+            "macos" => "macOS", "ios" => "iOS", "web" => "Web", "windows" => "Windows", "linux" => "Linux", "android" => "Android",
             "" => "?", p => p,
         };
         format!("{platform} {}", self.id.chars().take(4).collect::<String>())

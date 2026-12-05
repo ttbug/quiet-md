@@ -71,8 +71,13 @@ KEYS = {
 # by its file name: key -> title. Its source is copied as it is.
 NAMED = ({"md-example": "Markdown 示例", "board-trip": "规划一次旅行", "reading-list": "阅读清单", "guide-index": "指南目录"} if zh else
          {"md-example": "Markdown example", "board-trip": "Plan a trip", "reading-list": "Reading list", "guide-index": "Guide index"})
-ids = {k: str(uuid.uuid5(NS, k)) for k, _, _ in KEYS.values()}
-ids.update({k: str(uuid.uuid5(NS, k)) for k in FOLDERS})
+# Each language's ids its own: the two sets open side by side as two top-level folders, and no
+# two top-level folders hand out one id (top_folders.rs, settle_ids). The English keep the ids
+# they always had; libraries seeded with the Chinese ones before 2026-12-03 have the English
+# ids, and the app gives one of two such folders new ids when both are open.
+def guide_id(k): return str(uuid.uuid5(NS, f"zh/{k}" if zh else k))
+ids = {k: guide_id(k) for k, _, _ in KEYS.values()}
+ids.update({k: guide_id(k) for k in FOLDERS})
 files = [p for p in sorted((here / "src" / ("zh" if zh else "")).iterdir()) if p.is_file() and not p.name.startswith(".")]
 ext = {KEYS[p.stem][0]: p.suffix for p in files}
 srcs = {KEYS[p.stem][0]: p.read_bytes() if p.suffix == ".sqlite" else p.read_text() for p in files}

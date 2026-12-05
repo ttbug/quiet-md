@@ -51,7 +51,7 @@ fn both_editing_one_paragraph_keeps_ours_and_says_where() {
     let theirs = paras(&["一", "今天天气好！", "三 改"]);
     let Merge::Conflicts { merged, regions } = merge3(&base, &ours, &theirs) else { panic!() };
     assert_eq!(xml(&merged), xml(&paras(&["一", "今天上海天气好", "三 改"])));
-    assert_eq!(regions, vec![Conflict::Blocks { parent: vec![], start: 1, len: 1 }]);
+    assert!(matches!(regions.as_slice(), [Conflict::Blocks { parent, start: 1, len: 1, .. }] if parent.is_empty()), "{regions:?}");
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn removing_what_the_other_side_edited_is_a_conflict() {
     let theirs = paras(&["一", "二 改过", "三"]);
     let Merge::Conflicts { merged, regions } = merge3(&base, &ours, &theirs) else { panic!() };
     assert_eq!(xml(&merged), xml(&ours));
-    assert_eq!(regions, vec![Conflict::Blocks { parent: vec![], start: 1, len: 0 }]);
+    assert!(matches!(regions.as_slice(), [Conflict::Blocks { parent, start: 1, len: 0, .. }] if parent.is_empty()), "{regions:?}");
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn a_nested_conflict_points_into_its_parent() {
     let ours = doc("<title>t</title>\n<p>前</p>\n<blockquote><p>甲 我</p></blockquote>\n");
     let theirs = doc("<title>t</title>\n<p>前</p>\n<blockquote><p>甲 你</p></blockquote>\n");
     let Merge::Conflicts { regions, .. } = merge3(&base, &ours, &theirs) else { panic!() };
-    assert_eq!(regions, vec![Conflict::Blocks { parent: vec![1], start: 0, len: 1 }]);
+    assert!(matches!(regions.as_slice(), [Conflict::Blocks { parent, start: 0, len: 1, .. }] if *parent == vec![1]), "{regions:?}");
 }
 
 #[test]

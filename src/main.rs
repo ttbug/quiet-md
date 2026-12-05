@@ -20,6 +20,7 @@ mod assets;
 mod changelog;
 mod guides;
 mod clipboard;
+mod cloud;
 #[cfg(feature = "devtools")]
 mod devtools;
 /// Without the `devtools` feature (release builds) nothing reads FDL_SCRIPT;
@@ -73,6 +74,8 @@ mod tree_keys;
 mod page_keys;
 mod printing;
 mod search;
+mod phone;
+mod phone_nav;
 mod siyuan;
 #[cfg(not(target_family = "wasm"))]
 mod selftest;
@@ -100,6 +103,12 @@ mod themes;
 mod fonts;
 mod font_classes;
 mod font_downloads;
+#[cfg(target_os = "ios")]
+mod url_session;
+#[cfg(target_os = "ios")]
+mod ios_auth;
+#[cfg(target_os = "ios")]
+mod ios_apple;
 mod gallery;
 mod shortcuts;
 #[allow(dead_code, unused_imports)]
@@ -119,6 +128,8 @@ mod update;
 mod usage;
 #[cfg(target_family = "wasm")]
 mod web;
+#[cfg(target_family = "wasm")]
+mod web_state;
 
 use fdl_core::{docxml, lang, markdown, model, palette, paste, store, time, whiteboard};
 
@@ -199,8 +210,8 @@ pub(crate) fn open_main_window(scripted: bool, at: Option<Bounds<Pixels>>, cx: &
 /// alone (#523).
 pub(crate) fn open_main_window_for_files(scripted: bool, cx: &mut App) {
     let options = devtools::parked(WindowOptions { show: false, focus: false, ..main_window_options(scripted, None, cx) }, cx);
+    // A script plays in the window that shows (`devtools::opened`, or this one once it does): this one may close unseen.
     cx.open_window(options, |window, cx| {
-        devtools::start(window, cx);
         cx.new(|cx| { let mut w = app::Workspace::new(window, cx); w.for_files = true; w })
     })
     .expect("open window");
@@ -223,6 +234,7 @@ fn start(existed: bool, scripted: bool, opening: impl FnOnce() -> fdl_core::top_
     if !cfg!(target_family = "wasm") { quick_note::install(cx, !scripted); }
     app::set_menus(cx);
     update::init(cx);
+    cloud::init(cx);
     usage::init(cx);
     devtools::before_windows();
     // Started to open Markdown files: they may all be outside the library, each in a window of its own (#523).
@@ -287,6 +299,9 @@ fn main() {
     // The store asks the system whether a library is in iCloud through this.
     #[cfg(target_os = "macos")]
     store::set_ubiquity_probe(import_sources::ubiquitous);
+    // Other devices' conflict notes name this one "iPhone" / "iPad", not "iOS 15df".
+    #[cfg(target_os = "ios")]
+    if let Some(m) = ios_auth::device_model() { store::set_device_name(&m) }
     let root = store::Store::legacy_dir();
     let fixed = std::env::var_os("QUIET_MD_HOME").is_some();
     logging::write(&format!("library {}", root.display()));
@@ -300,8 +315,10 @@ fn main() {
     // opening the top-level folders (the guides come in the current format,
     // so a new library has nothing to upgrade) run beside GPUI's own
     // start-up, which takes longer; `start` waits for them.
-    let seed = (fixed || !existed) && (!scripted || selftest::active());
-    let first = !existed && !scripted && !fixed;
+    // iOS holds only the account's cloud folders (`cloud::sync_first`): no library of its own, no guides.
+    let local = !cloud::sync_first() || fixed;
+    let seed = local && (fixed || !existed) && (!scripted || selftest::active());
+    let first = local && !existed && !scripted && !fixed;
     let chinese = seed && settings::prefs().lang() == settings::Lang::Zh;
     let opening = std::thread::spawn(move || {
         if seed && let Err(err) = guides::initialize(&root, chinese) {
