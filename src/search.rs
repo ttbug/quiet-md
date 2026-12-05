@@ -264,6 +264,8 @@ struct Folded {
     body: Arc<str>,
     title_l: Option<String>,
     body_l: Option<Box<str>>,
+    /// The title in 拼音, where it has Chinese (#563).
+    spelling: Option<fdl_core::spell::Spelling>,
 }
 
 impl Folded {
@@ -276,6 +278,7 @@ impl Folded {
             body: e.body.clone(),
             title_l: (title_l != e.title).then_some(title_l),
             body_l: (*body_l != *e.body).then(|| body_l.into()),
+            spelling: fdl_core::spell::spelling(&e.title),
         }
     }
     fn title_l(&self) -> &str { self.title_l.as_deref().unwrap_or(&self.title) }
@@ -349,7 +352,8 @@ impl SearchCache {
                 // A folder with a 正文 is found as that document (#357), not twice.
                 if entries[i].note.is_some() || twins[i] { continue; }
                 // Every term, each in the title or the body (#467).
-                for (k, t) in ts.iter().enumerate() { in_title[k] = hit(&d.title, d.title_l(), t) }
+                // A Chinese title by its 拼音 too, where case doesn't count, from two letters on (one would find most titles) (#563).
+                for (k, t) in ts.iter().enumerate() { in_title[k] = hit(&d.title, d.title_l(), t) || !o.case && t.len() > 1 && d.spelling.as_ref().is_some_and(|s| s.finds(t)) }
                 if in_title.iter().all(|&b| b) {
                     rows.push(i)
                 } else if !o.title_only && ts.iter().zip(&in_title).all(|(t, &b)| b || hit(&d.body, d.body_l(), t)) {
@@ -905,6 +909,18 @@ mod tests {
             .collect();
         hits.sort_by_key(|(rank, _)| *rank);
         hits.into_iter().map(|(_, i)| i).collect()
+    }
+
+    #[test]
+    fn chinese_titles_are_found_by_pinyin() {
+        let entries = vec![entry("a", "读书笔记", ""), entry("b", "Notes", "dsbj"), entry("c", "笔记 2026", "")];
+        let mut cache = SearchCache::default();
+        let rows = |cache: &mut SearchCache, q: &str| cache.rows(&entries, q, vec![false; 3]).rows.clone();
+        assert_eq!(rows(&mut cache, "dsbj"), [0, 1]);
+        assert_eq!(rows(&mut cache, "biji"), [0, 2]);
+        assert_eq!(rows(&mut cache, "bj 2026"), [2]);
+        // one letter: as written only
+        assert_eq!(rows(&mut cache, "d"), [1]);
     }
 
     #[test]

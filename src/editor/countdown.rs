@@ -133,7 +133,9 @@ pub(super) struct CdUi {
     bounds: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     /// The duration list, then the time panel's hour and minute columns.
     lists: [ScrollHandle; 3],
-    _tick: Task<()>,
+    /// Runs only while a countdown is on screen (#497): drawing one starts it (`R::countdown`).
+    ticking: Rc<std::cell::Cell<bool>>,
+    tick: RefCell<Option<Task<()>>>,
 }
 
 impl CdUi {
@@ -176,14 +178,6 @@ impl CdUi {
                 })
             })
             .collect();
-        let tick = cx.spawn(async |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(250)).await;
-                if this.update(cx, |e, cx| e.tick_countdowns(cx)).is_err() {
-                    break;
-                }
-            }
-        });
         let ui = CdUi {
             hover: None,
             palette: None,
@@ -196,7 +190,8 @@ impl CdUi {
             last: HashMap::new(),
             bounds: Rc::default(),
             lists: std::array::from_fn(|_| ScrollHandle::new()),
-            _tick: tick,
+            ticking: Rc::default(),
+            tick: RefCell::new(None),
         };
         (ui, subs)
     }
@@ -228,6 +223,19 @@ impl R<'_> {
         let now = crate::time::now_ms();
         if !self.ghost {
             ed.cd.drawn.borrow_mut().insert(id, Instant::now());
+            if !ed.cd.ticking.replace(true) {
+                let ticking = ed.cd.ticking.clone();
+                *ed.cd.tick.borrow_mut() = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_millis(250)).await;
+                        // stops once no countdown was drawn for a while (scrolled away, deleted)
+                        if !this.update(cx, |e, cx| e.tick_countdowns(cx)).unwrap_or(false) {
+                            break;
+                        }
+                    }
+                    ticking.set(false);
+                }));
+            }
         }
         let left = c.remaining(now);
         let parts = [left / 86_400, left / 3600 % 24, left / 60 % 60, left % 60];
@@ -237,6 +245,15 @@ impl R<'_> {
         let menu_on = matches!(&ed.menu, Some(Menu::Block { block, .. }) | Some(Menu::Add { block, .. }) if *block == id);
         let selected = !menu_on && self.selected.contains(&id);
 
+        // `.wave-wrapper`: a white 15% wash over the boxes, its top falling
+        // from above the boxes (all the time left) to their foot (none). Each box
+        // carries its own, so the gaps under the colons stay the page's colour
+        // (one across the row read as grey bars between the boxes in the dark).
+        let top = 49. - 60. * progress;
+        let wash = || {
+            div().absolute().left_0().right_0().top(px(top.max(0.))).bottom_0().rounded_b(px(RADIUS))
+                .when(top <= 0., |d| d.rounded_t(px(RADIUS))).bg(theme::rgbaf(255, 255, 255, 0.15))
+        };
         let mut content = div().relative().w(px(256.)).h(px(74.)).whitespace_nowrap();
         for (i, v) in parts.iter().enumerate() {
             content = content.child(
@@ -253,7 +270,9 @@ impl R<'_> {
                         .text_size(px(26.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(gpui::white())
-                        .child(format!("{v:02}")),
+                        .relative()
+                        .child(format!("{v:02}"))
+                        .child(wash()),
                 )
                 .child(div().mt(px(4.)).text_size(px(13.)).line_height(px(20.)).text_color(unit).child(crate::settings::text(UNITS[i]))),
             );
@@ -275,19 +294,6 @@ impl R<'_> {
                     .child(":"),
             );
         }
-        // `.wave-wrapper`: a white 15% wash over the boxes, its top falling
-        // from above the boxes (all the time left) to their foot (none).
-        let top = 49. - 60. * progress;
-        content = content.child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(52.))
-                .overflow_hidden()
-                .child(div().absolute().left_0().right_0().top(px(top)).bottom_0().bg(theme::rgbaf(255, 255, 255, 0.15))),
-        );
 
         let tools = !self.ghost && !ed.read_only && (ed.cd.hover == Some(id) || ed.cd.palette == Some(id));
         let tool = |key: &'static str, name: &'static str| Button::ghost((key, id.0)).sized(ButtonSize::Xs).icon(name);
@@ -431,11 +437,13 @@ impl Editor {
 
     /// Redraws on-screen countdowns when a digit changes, and shows
     /// 倒计时已结束 when one reaches zero.
-    fn tick_countdowns(&mut self, cx: &mut Context<Self>) {
+    /// False once no countdown was drawn for a while: the tick stops until one is drawn again.
+    fn tick_countdowns(&mut self, cx: &mut Context<Self>) -> bool {
         let now = crate::time::now_ms();
         let recent: Vec<BlockId> = {
             let mut drawn = self.cd.drawn.borrow_mut();
             drawn.retain(|_, t| t.elapsed() < Duration::from_secs(5));
+            if drawn.is_empty() { return false }
             drawn.iter().filter(|(_, t)| t.elapsed() < Duration::from_millis(1500)).map(|(id, _)| *id).collect()
         };
         let (mut dirty, mut ended) = (false, false);
@@ -454,6 +462,7 @@ impl Editor {
         if dirty {
             cx.notify();
         }
+        true
     }
 
     // ---- 倒计时设置

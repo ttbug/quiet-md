@@ -317,7 +317,7 @@ impl Editor {
             Some(Menu::Block { block, sub }) => self.block_menu(block, sub, cx),
             Some(Menu::Link { block, range, only_link }) => self.link_panel(block, range, only_link, window, cx),
             Some(Menu::Equation { block, offset }) => self.equation_editor(block, offset, window, cx),
-            Some(Menu::Lang { block, selected }) => self.lang_menu(block, selected, window, cx),
+            Some(Menu::Lang { block, selected }) => self.lang_menu(block, selected, cx),
             Some(Menu::Emoji { target, selected }) => self.emoji_picker(target, selected, window, cx),
             Some(Menu::CoverEdit) => self.cover_menu(cx),
             Some(Menu::CoverPick { upload }) => self.cover_panel(upload, window, cx),
@@ -678,6 +678,8 @@ impl Editor {
             return self.table_block_menu(block, (t.header_rows > 0, t.header_col), sub, r, cx);
         }
         let shape = menus::MenuShape::of(&kind);
+        // 两端对齐只出现在有正文的段落上：标题、表格单元格与引用容器不提供。
+        let offer_justify = menus::justify_offered(&self.core, block);
         let act = |a: BlockAct| {
             cx.listener(move |e: &mut Editor, _: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
@@ -776,6 +778,9 @@ impl Editor {
                             d.child(align_row("al-l", "align-left", crate::settings::text("左对齐"), crate::shortcuts::hint("editor::AlignLeft", "⌘ + Shift + L"), Align::Left))
                                 .child(align_row("al-c", "align-center", crate::settings::text("居中对齐"), crate::shortcuts::hint("editor::AlignCenter", "⌘ + Shift + E"), Align::Center))
                                 .child(align_row("al-r", "align-right", crate::settings::text("右对齐"), crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R"), Align::Right))
+                                .when(offer_justify, |d| {
+                                    d.child(align_row("al-j", "align-justify", crate::settings::text("两端对齐"), crate::shortcuts::hint("editor::AlignJustify", "⌘ + Shift + J"), Align::Justify))
+                                })
                                 .child(separator_h())
                         })
                         .child(indent_row("in-inc", "indent-increase", crate::settings::text("增加缩进"), None, can_in, BlockAct::Indent))
@@ -1097,13 +1102,13 @@ impl Editor {
 
     // ---- code language picker
 
-    fn lang_menu(&self, block: BlockId, selected: usize, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn lang_menu(&self, block: BlockId, selected: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         let b = self.block_rect(block)?;
         let current = match self.core.kind_of(block) {
             Some(BlockKind::Code { lang, .. }) => lang.clone(),
             _ => String::new(),
         };
-        let q = self.lang_field.read(cx).text.clone();
+        let q = self.lang_field.read(cx).query().into_owned();
         let langs = menus::filter_languages(&q);
         let lang_scroll = crate::design::scroll::handle("lang-list");
         let mut list = crate::design::scroll::make_room(div().id("lang-list").max_h(px(288.)).overflow_y_scroll().track_scroll(&lang_scroll).flex().flex_col(), "lang-list", PAD);
@@ -1140,16 +1145,11 @@ impl Editor {
                     .child(self.lang_field.clone()),
             )
             .child(list.child(crate::design::scroll::bar("lang-list", &lang_scroll, 0.)));
-        // Under the language button, which sits ~267px left of the block's right
-        // edge; above it when the list wouldn't fit below.
-        let h = px(2. * PAD + 38. + (langs.len().max(1) as f32 * ROW_H).min(288.));
-        let x = b.right() - px(267.);
-        let below = b.top() + px(34.);
-        let (pos, corner) = if below + h > window.viewport_size().height - px(8.) && b.top() + px(4.) - h >= px(8.) {
-            (point(x, b.top() + px(4.)), Anchor::BottomLeft)
-        } else {
-            (point(x, below), Anchor::TopLeft)
-        };
+        // Hung from the language button as drawn, above it when the list wouldn't fit below.
+        let btn = self.lang_btns.borrow().get(&block).copied();
+        let btn = btn.unwrap_or_else(|| Bounds::new(point(b.right() - px(267.), b.top() + px(6.)), size(px(80.), px(24.))));
+        let h = 2. * PAD + 38. + (langs.len().max(1) as f32 * ROW_H).min(288.);
+        let (pos, corner) = crate::design::hang(btn, crate::design::Align::Start, Some(h));
         Some(at(self.rel(pos), corner, el))
     }
 
@@ -1238,6 +1238,7 @@ impl Editor {
             Align::Left => "align-left",
             Align::Center => "align-center",
             Align::Right => "align-right",
+            Align::Justify => "align-justify",
         };
 
         // Where the dropdowns' buttons start; the colour panel is wider than the
@@ -1345,7 +1346,10 @@ impl Editor {
                     .w(px(crate::design::menu_w::SM))
                     .child(item("ta-l", "align-left", crate::settings::text("左对齐"), crate::shortcuts::hint("editor::AlignLeft", "⌘ + Shift + L"), Align::Left))
                     .child(item("ta-c", "align-center", crate::settings::text("居中对齐"), crate::shortcuts::hint("editor::AlignCenter", "⌘ + Shift + E"), Align::Center))
-                    .child(item("ta-r", "align-right", crate::settings::text("右对齐"), crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R"), Align::Right));
+                    .child(item("ta-r", "align-right", crate::settings::text("右对齐"), crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R"), Align::Right))
+                    .when(menus::justify_offered(&self.core, s.block), |d| {
+                        d.child(item("ta-j", "align-justify", crate::settings::text("两端对齐"), crate::shortcuts::hint("editor::AlignJustify", "⌘ + Shift + J"), Align::Justify))
+                    });
                 Some(drop(Menu::Align, x_align).child(list).into_any_element())
             }
             Some(Menu::Color) => Some(drop(Menu::Color, x_color).child(self.color_panel(None, cx)).into_any_element()),
@@ -1551,7 +1555,7 @@ impl Editor {
             Button::ghost("ttb-merge").sized(ButtonSize::Sm).editor_icon("merge-cells").disabled(true)
         };
         let align_icon = match align {
-            Align::Left => "align-left",
+            Align::Left | Align::Justify => "align-left",
             Align::Center => "align-center",
             Align::Right => "align-right",
         };

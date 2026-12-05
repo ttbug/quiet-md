@@ -31,6 +31,14 @@ impl<'a> Tree<'a> {
     /// 我的文档 ordered by the page list's setting (`order`), or — when it is
     /// not given — by the arrangement the user dragged into place.
     pub fn with_order(entries: &'a [Entry], order: Option<crate::folder_page::Order>) -> Self {
+        Self::with_overrides(entries, order, None)
+    }
+
+    /// `with_order`, with 文件夹级排序: what is under a folder that set its own sort —
+    /// or under a folder inside one that did — sorts by that nearest folder's field and
+    /// direction. The top level and folders following the global setting sort by
+    /// `order` (and `None`: the hand order, under which overrides are not used).
+    pub fn with_overrides(entries: &'a [Entry], order: Option<crate::folder_page::Order>, overrides: Option<&crate::folder_page::FolderSorts>) -> Self {
         // Only folders take children. Every step over all entries is one lookup in
         // this small table, not a set of every id: the tree is rebuilt each frame
         // the sidebar draws, and a vault of 15,000 notes made that 5 ms a frame.
@@ -70,9 +78,32 @@ impl<'a> Tree<'a> {
             Some(o) => o.cmp(a, b),
             None => place(a, b),
         };
+        // Each folder's order: its nearest folder that set one (the parent chain goes
+        // through documents too, so a folder deep inside a set folder still follows it).
+        let resolved: Option<Vec<Option<crate::folder_page::Order>>> = order
+            .filter(|o| o.field != crate::folder_page::PageSort::Manual && overrides.is_some_and(|ov| !ov.is_empty()))
+            .map(|base| {
+                let up: HashMap<&str, &str> = entries.iter().filter_map(|e| Some((e.id.as_str(), e.meta.parent.as_deref()?))).collect();
+                fids.iter().map(|id| {
+                    let mut cur = Some(*id);
+                    // A parent chain with a cycle ends at the cap; it is no folder's sort anyway.
+                    for _ in 0..4096 {
+                        let f = cur?;
+                        if let Some(s) = overrides.and_then(|ov| ov.get(f)) {
+                            return Some(crate::folder_page::Order { field: s.field, dir: s.dir, folders_first: base.folders_first });
+                        }
+                        cur = up.get(f).copied().filter(|p| *p != f);
+                    }
+                    None
+                }).collect()
+            });
         roots.sort_by(cmp);
         let kids = kids.into_iter().enumerate().filter(|(f, v)| seen[*f] && !v.is_empty())
-            .map(|(f, mut v)| { v.sort_by(cmp); (fids[f], v) }).collect();
+            .map(|(f, mut v)| {
+                let own = resolved.as_ref().and_then(|r| r[f]);
+                v.sort_by(|a, b| match own { Some(o) => o.cmp(a, b), None => cmp(a, b) });
+                (fids[f], v)
+            }).collect();
         Tree { roots, kids, notes }
     }
 
@@ -379,7 +410,7 @@ impl Workspace {
         let tree = Tree::new(&self.entries);
         let from = self.move_source(&dlg.ids).map(|k| self.folder_name(&k));
         let hidden: HashSet<String> = dlg.ids.iter().flat_map(|id| tree.subtree(id)).collect();
-        let q = dlg.search.read(cx).text.trim().to_lowercase();
+        let q = dlg.search.read(cx).query().trim().to_lowercase();
         let border = crate::design::color::border();
 
         let search = Field::new("move-search")
@@ -478,7 +509,7 @@ impl Workspace {
                 );
             }
         } else {
-            let hits: Vec<&Entry> = self.entries.iter().filter(|e| e.meta.folder.is_some() && !hidden.contains(&e.id) && display_title(&e.title).to_lowercase().contains(&q)).collect();
+            let hits: Vec<&Entry> = self.entries.iter().filter(|e| e.meta.folder.is_some() && !hidden.contains(&e.id) && { let t = display_title(&e.title); t.to_lowercase().contains(&q) || fdl_core::spell::matches(&t, &q) }).collect();
             if hits.is_empty() {
                 list = list.child(div().pt(px(80.)).flex().justify_center().text_size(px(theme::ui_font())).text_color(Theme::text_caption()).child(crate::settings::text("无搜索结果")));
             }

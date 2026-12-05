@@ -384,6 +384,9 @@ pub struct RichTextElement {
     /// Unwrapped text as wide as its longest line (at least the parent), for
     /// a scroller around it: a code block that doesn't wrap (#161).
     pub fit_content: bool,
+    /// Drawn only (the outline's copy of a heading): inline objects neither
+    /// hover nor press, nor light up with the block's own when it is pressed.
+    pub inert: bool,
 }
 
 pub struct Prepared {
@@ -1030,6 +1033,7 @@ impl Element for RichTextElement {
         };
         let wrap = self.spec.wrap;
         let spacing = px(self.spec.letter_spacing);
+        let justify = self.align == Align::Justify;
         let fs = self.spec.size;
         let color = self.spec.color;
         let eq_counter = self.eq_counter;
@@ -1053,7 +1057,7 @@ impl Element for RichTextElement {
             {
                 return size(known.width.unwrap_or(if fit { p.width } else { px(0.) }), p.height);
             }
-            let custom = spacing != px(0.) || !eq_src.is_empty() || breaks.is_some();
+            let custom = spacing != px(0.) || !eq_src.is_empty() || breaks.is_some() || justify;
             let mut lines = window
                 .text_system()
                 .shape_text(text.clone(), font_size, &runs, if custom { None } else { wrap_width }, None)
@@ -1087,7 +1091,7 @@ impl Element for RichTextElement {
                     let rows = b(&l.text);
                     break_line(&mut l, &rows);
                 } else if custom {
-                    adjust_line(&mut l, spacing, &line_eqs, start, wrap_width);
+                    adjust_line(&mut l, spacing, &line_eqs, start, wrap_width, justify);
                 }
                 let (ascent, descent) = metrics;
                 // A line in the text's font alone keeps its own (the same, to rounding).
@@ -1174,13 +1178,13 @@ impl Element for RichTextElement {
             bounds_ix.push((line.len(), layout.width));
             // A line that reads right to left keeps the default (left)
             // alignment against the right edge, as the platform text views do.
-            let align = if self.align == Align::Left && bidi::rtl_line(&line.text) { Align::Right } else { self.align };
+            let align = if matches!(self.align, Align::Left | Align::Justify) && bidi::rtl_line(&line.text) { Align::Right } else { self.align };
             for w in bounds_ix.windows(2) {
                 let (a, xa) = w[0];
                 let (b, xb) = w[1];
                 let width = xb - xa;
                 let align_dx = match align {
-                    Align::Left => px(0.),
+                    Align::Left | Align::Justify => px(0.),
                     Align::Center => ((bounds.size.width - width) / 2.).max(px(0.)),
                     Align::Right => (bounds.size.width - width).max(px(0.)),
                 };
@@ -1235,6 +1239,8 @@ impl Element for RichTextElement {
             Align::Left => TextAlign::Left,
             Align::Center => TextAlign::Center,
             Align::Right => TextAlign::Right,
+            Align::Justify if bidi::rtl_line(&line.text) => TextAlign::Right,
+            Align::Justify => TextAlign::Left,
         };
         // Inline code chips behind the text: a grey chip with a 1pt rim,
         // radius 3, 4.5pt beyond the glyphs.
@@ -1303,8 +1309,8 @@ impl Element for RichTextElement {
         for eq in prepaint.placed.iter().filter(|e| e.geom.ext.is_none()) {
             let ix = eq.geom.ix;
             let selected = self.selection.as_ref().is_some_and(|s| s.start <= ix && ix + 3 <= s.end);
-            let pressed = EQ_PRESSED.get() == Some((self.id, ix));
-            let hovered = eq.hitbox.is_hovered(window);
+            let pressed = self.pressed(ix);
+            let hovered = self.hovered(eq, window);
             let ph = eq.geom.placeholder;
             let bg = if selected {
                 Some(Theme::block_selected())
@@ -1376,7 +1382,7 @@ impl Element for RichTextElement {
         {
             let p = if self.text.is_empty() {
                 let dx = match self.align {
-                    Align::Left => px(0.),
+                    Align::Left | Align::Justify => px(0.),
                     Align::Center => bounds.size.width / 2.,
                     Align::Right => bounds.size.width - px(2.),
                 };
@@ -1395,6 +1401,10 @@ impl Element for RichTextElement {
 }
 
 impl RichTextElement {
+    fn pressed(&self, ix: usize) -> bool { !self.inert && EQ_PRESSED.get() == Some((self.id, ix)) }
+
+    fn hovered(&self, eq: &PlacedEq, window: &Window) -> bool { !self.inert && eq.hitbox.is_hovered(window) }
+
     fn paint_button(&self, eq: &PlacedEq, window: &mut Window, cx: &mut App) {
         let EqBody::Button { line, font, color, disabled, editing, bh, wrap_h, pad } = &eq.geom.body else { return };
         let ix = eq.geom.ix;
@@ -1404,8 +1414,8 @@ impl RichTextElement {
             window.paint_quad(fill(Bounds::new(v.origin, size(v.size.width, px(*wrap_h))), Theme::selection()));
         }
         let pal = crate::editor::button::palette(color);
-        let pressed = EQ_PRESSED.get() == Some((self.id, ix));
-        let hovered = eq.hitbox.is_hovered(window);
+        let pressed = self.pressed(ix);
+        let hovered = self.hovered(eq, window);
         let (bg, tc) = if *disabled {
             (if color.starts_with("deep") { pal.disabled_bg } else { pal.bg }, Theme::text_disabled())
         } else if pressed {
@@ -1446,7 +1456,7 @@ impl RichTextElement {
         let o = eq.origin;
         let ib = Bounds::new(point(o.x + px(icon[0]), o.y + px(icon[1])), size(px(icon[2]), px(icon[2])));
         crate::editor::file::paint_type_icon(*kind, ib, window, cx);
-        let color = if eq.hitbox.is_hovered(window) { Theme::link_hover() } else { Theme::link() };
+        let color = if self.hovered(eq, window) { Theme::link_hover() } else { Theme::link() };
         let run = TextRun { len: line.text.len(), font: font.clone(), color, background_color: None, underline: None, strikethrough: None };
         let line = window.text_system().shape_line(line.text.clone(), line.font_size, &[run], None);
         let clip = Bounds::new(point(o.x + px(*text_x), v.top()), size((v.size.width - px(text_x + 2.)).max(px(0.)), v.size.height));
@@ -1459,11 +1469,11 @@ impl RichTextElement {
         let EqBody::Doc { line, font, emoji, deleted, icon, text_x } = &eq.geom.body else { return };
         let ix = eq.geom.ix;
         let v = eq.view;
-        let hovered = !deleted && eq.hitbox.is_hovered(window);
+        let hovered = !deleted && self.hovered(eq, window);
         if self.selection.as_ref().is_some_and(|s| s.start <= ix && ix + 3 <= s.end) {
             window.paint_quad(fill(v, Theme::selection()));
         } else if hovered {
-            let a = if EQ_PRESSED.get() == Some((self.id, ix)) { 0.2 } else { 0.1 };
+            let a = if self.pressed(ix) { 0.2 } else { 0.1 };
             window.paint_quad(fill(v, Theme::primary_500().opacity(a)).corner_radii(px(4.)));
         }
         let o = eq.origin;
@@ -1493,7 +1503,7 @@ impl RichTextElement {
         if self.selection.as_ref().is_some_and(|s| s.start <= ix && ix + 3 <= s.end) {
             window.paint_quad(fill(eq.view, Theme::selection()));
         }
-        let color = if eq.hitbox.is_hovered(window) { Theme::link_hover() } else { Theme::link() };
+        let color = if self.hovered(eq, window) { Theme::link_hover() } else { Theme::link() };
         let run = TextRun { len: line.text.len(), font: font.clone(), color, background_color: None, underline: None, strikethrough: None };
         let line = window.text_system().shape_line(line.text.clone(), line.font_size, &[run], None);
         let o = eq.origin;
@@ -1517,7 +1527,7 @@ impl RichTextElement {
 
     /// Pointer cursor, hover and `:active` repaints for equation views.
     fn listen_equations(&self, placed: &[PlacedEq], window: &mut Window) {
-        if placed.is_empty() {
+        if placed.is_empty() || self.inert {
             return;
         }
         let id = self.id;
@@ -1575,8 +1585,9 @@ impl RichTextElement {
 /// GPUI has no letter-spacing: shift the glyphs of an unwrapped line the way
 /// CSS does (the spacing goes after every character), widen each equation's
 /// stand-in glyph to the equation's advance, and redo the wrapping on the
-/// adjusted positions.
-fn adjust_line(line: &mut WrappedLine, ls: Pixels, eqs: &[&EqGeom], start: usize, wrap_width: Option<Pixels>) {
+/// adjusted positions. Justified lines then widen the gaps of every row but
+/// the last one.
+fn adjust_line(line: &mut WrappedLine, ls: Pixels, eqs: &[&EqGeom], start: usize, wrap_width: Option<Pixels>, justify: bool) {
     let text = line.text.clone();
     let src = line.unwrapped_layout.clone();
     let x_at = |ix: usize| {
@@ -1622,12 +1633,104 @@ fn adjust_line(line: &mut WrappedLine, ls: Pixels, eqs: &[&EqGeom], start: usize
     };
     let marks: Vec<(usize, bool)> = eqs.iter().map(|e| (e.ix - start, e.display)).collect();
     let wraps = wrap_width.map(|w| wrap_spaced(&text, &layout, w, &marks)).unwrap_or_default();
+    let mut layout = layout;
+    if justify && let Some(w) = wrap_width {
+        justify_rows(&text, &mut layout, &wraps, w);
+    }
     let wrapped: &mut std::sync::Arc<WrappedLineLayout> = line;
     *wrapped = std::sync::Arc::new(WrappedLineLayout {
         unwrapped_layout: std::sync::Arc::new(layout),
         wrap_boundaries: wraps.into(),
         wrap_width,
     });
+}
+
+/// A row's justification gaps: (byte offset where the extra space begins,
+/// extra width). Only gaps after spaces and between CJK characters stretch;
+/// inline objects keep their advance, and a row with nothing to stretch (or
+/// no room left) stays as it is. Trailing spaces hang past the right edge
+/// instead of counting as row width, as they do in a browser.
+fn justify_gaps(text: &str, glyphs: &[(usize, Pixels)], start: usize, end: usize, row_end: Pixels, width: Pixels) -> Vec<(usize, Pixels)> {
+    if end <= start + 1 {
+        return vec![];
+    }
+    let mut visible_end = row_end;
+    let mut k = end;
+    while k > start + 1 && text[glyphs[k - 1].0..].starts_with(' ') {
+        let next = glyphs.get(k).map_or(row_end, |g| g.1);
+        visible_end -= next - glyphs[k - 1].1;
+        k -= 1;
+    }
+    let extra = width - (visible_end - glyphs[start].1);
+    if extra <= px(0.) {
+        return vec![];
+    }
+    // Gaps up to the last visible glyph: trailing spaces hang past the edge.
+    let mut offsets = vec![];
+    for g in &glyphs[start + 1..k] {
+        let ix = g.0;
+        let cur = text[ix..].chars().next().unwrap_or('\0');
+        let prev = text[..ix].chars().next_back().unwrap_or('\0');
+        if prev == ' ' || is_cjk(prev) && is_cjk(cur) {
+            offsets.push(ix);
+        }
+    }
+    if offsets.is_empty() {
+        return vec![];
+    }
+    let per = extra / offsets.len() as f32;
+    offsets.into_iter().map(|ix| (ix, per)).collect()
+}
+
+/// Justify every row but the last of a hard line: widen its gaps so the row
+/// reaches `width`, moving the glyphs after each gap. Positions stay
+/// absolute along the line, so the caret, selection and find marks reuse
+/// the geometry painting uses.
+fn justify_rows(text: &str, layout: &mut LineLayout, wraps: &[WrapBoundary], width: Pixels) {
+    let glyphs: Vec<(usize, Pixels)> = layout.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| (g.index, g.position.x))).collect();
+    let total = glyphs.len();
+    if wraps.is_empty() || total == 0 {
+        return;
+    }
+    let mut starts = vec![0usize];
+    let mut ordinal = 0;
+    for (ri, run) in layout.runs.iter().enumerate() {
+        for b in wraps.iter().filter(|b| b.run_ix == ri) {
+            starts.push(ordinal + b.glyph_ix);
+        }
+        ordinal += run.glyphs.len();
+    }
+    let mut shift = vec![px(0.); total];
+    let mut carry = px(0.);
+    for w in starts.windows(2) {
+        let (s, e) = (w[0], w[1]);
+        let gaps = justify_gaps(text, &glyphs, s, e, glyphs[e].1, width);
+        let per = gaps.first().map_or(px(0.), |g| g.1);
+        let (mut gi, mut local) = (0, px(0.));
+        for k in s..e {
+            while gi < gaps.len() && glyphs[k].0 >= gaps[gi].0 {
+                local += per;
+                gi += 1;
+            }
+            shift[k] = carry + local;
+        }
+        carry += local;
+    }
+    let last = starts.last().copied().unwrap_or(total);
+    for s in &mut shift[last..] {
+        *s = carry;
+    }
+    if carry <= px(0.) {
+        return;
+    }
+    let mut k = 0;
+    for run in &mut layout.runs {
+        for g in &mut run.glyphs {
+            g.position.x += shift[k];
+            k += 1;
+        }
+    }
+    layout.width += carry;
 }
 
 /// Cuts a line into `rows` (`break_rows`).
@@ -1790,6 +1893,106 @@ mod wrap_tests {
         assert_eq!(breaks("你好世界"), [1, 2, 3]);
         assert_eq!(breaks("中文。한국어"), [1, 3], "Chinese still breaks, but not before closing punctuation");
         assert_eq!(breaks("Hello world"), [6]);
+    }
+}
+
+#[cfg(test)]
+mod justify_tests {
+    use super::{justify_gaps, justify_rows};
+    use gpui::{point, px, FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun, WrapBoundary};
+
+    /// One glyph per char, each 10px wide.
+    fn glyphs_of(text: &str) -> Vec<(usize, gpui::Pixels)> {
+        text.char_indices().enumerate().map(|(n, (i, _))| (i, px(n as f32 * 10.))).collect()
+    }
+
+    fn line(text: &str, xs: &[f32]) -> LineLayout {
+        let glyphs = text.char_indices().enumerate().map(|(n, (i, _))| ShapedGlyph {
+            id: GlyphId(0),
+            position: point(px(xs[n]), px(0.)),
+            index: i,
+            is_emoji: false,
+        }).collect();
+        LineLayout {
+            font_size: px(15.),
+            width: px(xs.last().copied().unwrap_or(0.) + 10.),
+            ascent: px(12.),
+            descent: px(3.),
+            runs: vec![ShapedRun { font_id: FontId(0), glyphs }],
+            len: text.len(),
+        }
+    }
+
+    fn xs(layout: &LineLayout) -> Vec<f32> {
+        layout.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| f32::from(g.position.x))).collect()
+    }
+
+    /// 中英文混排：汉字间隙与空格平分剩余宽度；末行不参与。
+    #[test]
+    fn spaces_and_cjk_gaps_share_the_extra_width() {
+        let text = "中文 ab テスト";
+        let glyphs = glyphs_of(text);
+        // 9 个字形，行宽 90；目标 108 → 余量 18，5 个间隙各 3.6。
+        let gaps = justify_gaps(text, &glyphs, 0, glyphs.len(), px(90.), px(108.));
+        assert_eq!(gaps, vec![(3, px(3.6)), (7, px(3.6)), (10, px(3.6)), (13, px(3.6)), (16, px(3.6))]);
+        // 英文只在空格处伸展。
+        let text = "hello world";
+        let glyphs = glyphs_of(text);
+        let gaps = justify_gaps(text, &glyphs, 0, glyphs.len(), px(110.), px(130.));
+        assert_eq!(gaps, vec![(6, px(20.))]);
+        // 没有间隙（单个长词）时整行不动。
+        assert!(justify_gaps("abcdef", &glyphs_of("abcdef"), 0, 6, px(60.), px(90.)).is_empty());
+        // 宽度不足时不伸展。
+        assert!(justify_gaps(text, &glyphs, 0, glyphs.len(), px(110.), px(100.)).is_empty());
+        // 行末空格悬挂在右边缘外，不计入行宽：可见文字仍顶住右边。
+        let text = "ab cd ";
+        let glyphs = glyphs_of(text);
+        assert_eq!(justify_gaps(text, &glyphs, 0, 6, px(60.), px(80.)), vec![(3, px(30.))]);
+        // 空段。
+        assert!(justify_gaps("", &[], 0, 0, px(0.), px(80.)).is_empty());
+    }
+
+    /// 两行段落：第一行补齐到行宽，最后一行（含硬换行结束的行）保持原样，
+    /// 但其字形随上一行整体平移，绝对坐标保持单调。
+    #[test]
+    fn only_rows_before_the_last_stretch() {
+        let text = "ab cd ef";
+        let mut layout = line(text, &[0., 10., 20., 30., 40., 50., 60., 70.]);
+        let wraps = [WrapBoundary { run_ix: 0, glyph_ix: 6 }];
+        let original = xs(&layout);
+        justify_rows(text, &mut layout, &wraps, px(100.));
+        // 行末空格悬挂：可见行宽 50 → 余量 50，全部给 "c" 前的空格。
+        assert_eq!(xs(&layout), vec![0., 10., 20., 80., 90., 100., 110., 120.]);
+        assert_eq!(f32::from(layout.width), 130.);
+        // 末行内部间距不变。
+        assert_eq!(xs(&layout)[7] - xs(&layout)[6], original[7] - original[6]);
+        // 单行段落就是最后一行：没有换行边界时完全不拉伸。
+        let mut single = line("两端的 段落", &[0., 10., 20., 30., 40., 50.]);
+        let before = xs(&single);
+        justify_rows("两端的 段落", &mut single, &[], px(400.));
+        assert_eq!(xs(&single), before);
+        assert_eq!(f32::from(single.width), *before.last().unwrap() + 10.);
+        // 空布局不崩。
+        let mut empty = line("", &[]);
+        justify_rows("", &mut empty, &[WrapBoundary { run_ix: 0, glyph_ix: 0 }], px(80.));
+        assert!(empty.runs[0].glyphs.is_empty());
+    }
+
+    /// 行内公式是原子：只随间隙平移，自身宽度不变。
+    #[test]
+    fn inline_objects_are_never_stretched() {
+        let text = "中 \u{fffc} 文";
+        // 公式字形在 20，下一字形在 60：对象占 40px。
+        let mut layout = line(text, &[0., 10., 20., 60., 70.]);
+        let wraps = [WrapBoundary { run_ix: 0, glyph_ix: 4 }];
+        let glyphs: Vec<(usize, gpui::Pixels)> = layout.runs[0].glyphs.iter().map(|g| (g.index, g.position.x)).collect();
+        let gaps = justify_gaps(text, &glyphs, 0, 4, px(70.), px(90.));
+        assert_eq!(gaps, vec![(4, px(30.))], "one space gap, none inside the object");
+        justify_rows(text, &mut layout, &wraps, px(90.));
+        let x = xs(&layout);
+        assert_eq!(x[3] - x[2], 40., "object advance unchanged");
+        assert_eq!(x[2], 50., "the object moves with its gap");
+        assert_eq!(x[4], 100., "the last row follows the stretched row");
     }
 }
 

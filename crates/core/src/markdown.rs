@@ -137,7 +137,7 @@ pub fn to_markdown(doc: &Document) -> String {
 }
 
 pub fn export(doc: &Document, opts: &Options) -> Export {
-    let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0 };
+    let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
     let mut out = String::new();
     let title = doc.title.text.trim();
     if !title.is_empty() && !opts.in_place {
@@ -217,7 +217,7 @@ pub fn keepable(blocks: Vec<Block>) -> Vec<Block> {
 /// linked by their absolute paths, nothing is copied.
 pub fn clipboard(title: Option<&str>, blocks: &[Block], library_dir: &Path) -> String {
     let opts = Options { in_place: true, absolute: true, library_dir: Some(library_dir), ..Default::default() };
-    let mut w = Writer { opts: &opts, files: vec![], generated: vec![], missing: 0 };
+    let mut w = Writer { opts: &opts, files: vec![], generated: vec![], missing: 0, nest: None };
     let mut out = title.map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("# {}\n\n", escape(t))).unwrap_or_default();
     out.push_str(&w.blocks(blocks));
     let trimmed = out.trim_end().len();
@@ -234,6 +234,9 @@ struct Piece {
     para: bool,
     /// A list item.
     list: bool,
+    /// A block with children: its own line and its children's pieces, so a
+    /// file's edited item keeps the lines of the children that did not change.
+    nest: Option<Box<(String, Vec<Piece>)>>,
 }
 
 struct Writer<'a> {
@@ -241,12 +244,14 @@ struct Writer<'a> {
     opts: &'a Options<'a>,
     files: Vec<(PathBuf, String)>,
     generated: Vec<(String, String)>,
+    /// What `block` last wrote through `nested`: its line and its children's pieces.
+    nest: Option<(String, Vec<Piece>)>,
 }
 
 impl Writer<'_> {
     /// Blocks separated by blank lines; consecutive list items stay tight.
     fn blocks(&mut self, bs: &[Block]) -> String {
-        self.pieces(bs).into_iter().flat_map(|p| [p.sep.to_string(), p.text]).collect()
+        joined_raw(&self.pieces(bs))
     }
 
     /// A callout's body: `blocks`, but lines a callout reads as words that
@@ -289,7 +294,9 @@ impl Writer<'_> {
                 BlockKind::Ordered { seq: None } => if prev_list && seq > 0 { seq + 1 } else { 1 },
                 _ => 0,
             };
+            self.nest = None;
             let s = self.block(b, n);
+            let nest = self.nest.take();
             // A block written as nothing (a countdown) leaves the list around it as it was.
             if s.is_empty() && !list {
                 continue;
@@ -302,7 +309,9 @@ impl Writer<'_> {
             };
             (prev, seq) = (Some(&b.kind), n);
             let sep = if out.is_empty() { "" } else if list && prev_list && same { "\n" } else { "\n\n" };
-            out.push(Piece { sep, text: s, para: b.kind == BlockKind::Text && b.children.is_empty(), list });
+            // (only as it was written: not after a space first became `&#32;`)
+            let nest = nest.filter(|(head, kids)| s.strip_prefix(head.as_str()).and_then(|r| r.strip_prefix('\n')) == Some(indent(&joined_raw(kids), "    ").as_str())).map(Box::new);
+            out.push(Piece { sep, text: s, para: b.kind == BlockKind::Text && b.children.is_empty(), list, nest });
             prev_list = list;
         }
         out
@@ -321,11 +330,14 @@ impl Writer<'_> {
         let text = if !self.opts.file { text } else if b.kind == BlockKind::Text && b.text.is_empty() { BLANK.into() } else if text == BLANK { format!("\\{BLANK}") } else { hold_end(text) };
         let nested = |w: &mut Self, head: String| -> String {
             // (children written as nothing, a 电子表格 alone, add no line)
-            let kids = if b.children.is_empty() { String::new() } else { w.blocks(&b.children) };
+            let pieces = if b.children.is_empty() { vec![] } else { w.pieces(&b.children) };
+            let kids = joined_raw(&pieces);
             if kids.is_empty() {
                 return head;
             }
-            format!("{head}\n{}", indent(&kids, "    "))
+            let s = format!("{head}\n{}", indent(&kids, "    "));
+            w.nest = Some((head, pieces));
+            s
         };
         // A centred paragraph of one equation is a display equation (`$$` on lines of its own, as read), one line or several.
         let lone = (b.kind == BlockKind::Text && b.align == Align::Center && b.text.text.chars().count() == 1)
@@ -1194,7 +1206,7 @@ pub fn write_file(doc: &Document, front: &str, base: Option<&Path>) -> String {
 /// relative to the file's folder).
 pub fn write_file_with(doc: &Document, front: &str, opts: &Options) -> Export {
     let opts = Options { in_place: true, file: true, library_dir: opts.library_dir, base: opts.base, name: opts.name, copied: opts.copied, original: opts.original, wiki: opts.wiki, dir: opts.dir, mentions: opts.mentions, attach: opts.attach, ..Default::default() };
-    let mut w = Writer { opts: &opts, files: vec![], generated: vec![], missing: 0 };
+    let mut w = Writer { opts: &opts, files: vec![], generated: vec![], missing: 0, nest: None };
     let mut pieces = w.pieces(&doc.blocks);
     // Empty lines at the very end show nothing (the editor adds one for a click below the text),
     // nor does an empty one with only empty ones indented under it.
@@ -1230,7 +1242,14 @@ pub fn write_file_with(doc: &Document, front: &str, opts: &Options) -> Export {
 fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, least: bool) -> String {
     let (_, body) = front_matter(original.trim_start_matches('\u{feff}'));
     let crlf = body.contains("\r\n");
-    let norm = body.replace("\r\n", "\n");
+    let out = preserve_body(&body.replace("\r\n", "\n"), pieces, opts, strict, least);
+    if crlf { out.replace('\n', "\r\n") } else { out }
+}
+
+/// `preserve` of a body (no front matter, `\n` line breaks): the file's, or
+/// the lines an edited item's children were written in, dedented (`nested_kept`).
+fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, least: bool) -> String {
+    let norm = norm.to_string();
     let (mut blocks, spans) = crate::paste::markdown_to_blocks_with_lines(&norm, crate::paste::Off { file: true, alt: true, ..Default::default() });
     if blocks.len() != spans.len() { return joined(pieces); }
     // As written, before the sources resolve and `![[…]]` embeds are found (as absolute paths):
@@ -1242,7 +1261,7 @@ fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, leas
     // The file's blocks as written now, each with the lines it came from.
     let mut old: Vec<(String, (usize, usize), bool)> = vec![];
     {
-        let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0 };
+        let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
         let mut prev_list = false;
         let mut seq = 0u32;
         // `pieces` drops empty blocks; walk the same way to keep each span.
@@ -1311,11 +1330,14 @@ fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, leas
         }
         match m {
             Some(k) => out.push_str(&text_of(old[k].1)),
-            None if least => {
+            None => {
                 let was = at[j].map(|k| text_of(old[k].1)).unwrap_or_default();
-                out.push_str(&least_escaped(&as_written(&p.text, &was, opts), &p.text, &was, opts));
+                let edited = |text: &str, was: &str| if least { least_escaped(&as_written(text, was, opts), text, was, opts) } else { text.to_string() };
+                match p.nest.as_deref().and_then(|(head, kids)| nested_kept(head, kids, &was, at[j].map(|k| old[k].0.as_str()), opts, strict, least, &edited)) {
+                    Some(s) => out.push_str(&s),
+                    None => out.push_str(&edited(&p.text, &was)),
+                }
             }
-            None => out.push_str(&p.text),
         }
     }
     // The file's own ending when its last block is still last.
@@ -1335,8 +1357,28 @@ fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, leas
     }
     // A file that did not end in a line break still does not.
     if !norm.trim().is_empty() && !norm.ends_with('\n') && out.ends_with('\n') && !out.ends_with("\n\n") { out.pop(); }
-    if crlf { out = out.replace('\n', "\r\n"); }
     out
+}
+
+/// An edited block with children (`head`, its line, and `kids`, its children's
+/// pieces) over `was`, the lines of the block it replaces (`was_written`, that
+/// block as written now): the children kept as `preserve` keeps a file's blocks,
+/// in the file's own indent, and the blank lines between them and the line
+/// kept too (#562). None where `was` is not one line over children set in
+/// by one indent, or the line is several.
+#[allow(clippy::too_many_arguments)]
+fn nested_kept(head: &str, kids: &[Piece], was: &str, was_written: Option<&str>, opts: &Options, strict: bool, least: bool, edited: &dyn Fn(&str, &str) -> String) -> Option<String> {
+    let (was_head, rest) = was.split_once('\n')?;
+    if head.contains('\n') || rest.trim().is_empty() { return None; }
+    let first = rest.lines().find(|l| !l.trim().is_empty())?;
+    let prefix = &first[..first.len() - first.trim_start().len()];
+    if prefix.is_empty() || !rest.lines().all(|l| l.trim().is_empty() || l.starts_with(prefix)) { return None; }
+    let inner: String = rest.lines().map(|l| l.strip_prefix(prefix).unwrap_or("")).collect::<Vec<_>>().join("\n");
+    let kids = preserve_body(&inner, kids, opts, strict, least);
+    let kids = kids.trim_end_matches('\n').lines().map(|l| if l.is_empty() { String::new() } else { format!("{prefix}{l}") }).collect::<Vec<_>>().join("\n");
+    // The line as it was when only the children changed.
+    let head = if was_written.and_then(|w| w.lines().next()) == Some(head) { was_head.to_string() } else { edited(head, was_head) };
+    Some(format!("{head}\n{kids}"))
 }
 
 /// `text` (one block as written) in the ways `was` (the lines of the block it
@@ -1451,6 +1493,11 @@ fn least_escaped(text: &str, canonical: &str, was: &str, opts: &Options) -> Stri
     without(&drop)
 }
 
+/// Pieces joined as written.
+fn joined_raw(pieces: &[Piece]) -> String {
+    pieces.iter().flat_map(|p| [p.sep, p.text.as_str()]).collect()
+}
+
 /// Pieces joined as written, ending in one line break.
 fn joined(pieces: &[Piece]) -> String {
     pieces.iter().flat_map(|p| [p.sep, p.text.as_str()]).collect::<String>().trim_end().to_string() + "\n"
@@ -1462,7 +1509,7 @@ fn reads_as(body: &str, canonical: &str, opts: &Options) -> bool {
     if let Some(dir) = opts.base { resolve_images(&mut blocks, dir); }
     if let Some(dir) = opts.dir { resolve_present(&mut blocks, dir); }
     if let Some((dir, vault)) = opts.wiki { wiki_images(&mut blocks, dir, vault); }
-    let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0 };
+    let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
     joined(&w.pieces(&blocks)) == canonical
 }
 
@@ -1523,6 +1570,8 @@ fn table(t: &Table, file: bool, files: &mut impl FnMut(&InlineKind) -> Option<St
             Align::Left => " --- |",
             Align::Center => " :---: |",
             Align::Right => " ---: |",
+            // Markdown has no justified column; the cell loses it (Loss::Align).
+            Align::Justify => " --- |",
         }
     };
     let mut lines = vec![];
@@ -1867,9 +1916,11 @@ fn lost_in(bs: &[Block], cell: bool, out: &mut std::collections::BTreeSet<Loss>)
         if !cell && round_trips(b) { continue; }
         let mut add = |l| { out.insert(l); };
         if b.bg.is_some() { add(Loss::Colors); }
-        // An image reads back centred; table cells take their column's alignment.
+        // An image reads back centred; table cells take their column's alignment,
+        // which has no justified form.
         let plain_align = if matches!(b.kind, BlockKind::Image { .. }) { Align::Center } else { Align::Left };
         if !cell && b.align != plain_align { add(Loss::Align); }
+        if cell && b.align == Align::Justify { add(Loss::Align); }
         match &b.kind {
             BlockKind::Text if !b.children.is_empty() => add(Loss::Indent),
             BlockKind::Heading { level, seq_auto } => {
@@ -2266,6 +2317,29 @@ mod tests {
         text.push(" after", Marks::default());
         let doc = Document { blocks: vec![Block::new(BlockKind::Text, text)], ..Default::default() };
         assert_eq!(to_markdown(&doc), "before $$\nV = I R\nQ = I^2\n$$ after\n");
+    }
+
+    #[test]
+    fn an_edit_under_a_list_item_changes_its_own_line_only() {
+        // Items over paragraphs and fenced code (with blank lines in it), set in by 4, by 3 and by a tab (#562).
+        let file = "# 学习\n\n1. 第一步\n\n    先装好。\n\n    ```python\n    # 注释\n    print(1)\n\n    print(2)\n    ```\n\n2. 第二步\n\n    1. 整数\n\n        说明\n\n        ```python\n        x = 1\n\n        y = 2\n        ```\n\n    2. 字符串\n\n3. 三\n\n   三的说明\n\n- 点\n\n\t点的说明\n\n## 后面\n\n结尾。\n";
+        fn count(bs: &[Block]) -> usize { bs.iter().map(|b| 1 + count(&b.children)).sum() }
+        fn nth<'a>(bs: &'a mut [Block], n: &mut usize) -> Option<&'a mut Block> {
+            for b in bs { if *n == 0 { return Some(b) } *n -= 1; if let Some(x) = nth(&mut b.children, n) { return Some(x) } }
+            None
+        }
+        for crlf in [false, true] {
+            let file = if crlf { file.replace('\n', "\r\n") } else { file.to_string() };
+            for i in 0..count(&parse_file(&file, "t", Some(Path::new("/notes"))).blocks) {
+                let out = preserved(&file, |d| {
+                    let b = nth(&mut d.blocks, &mut i.clone()).unwrap();
+                    b.text = RichText::plain(format!("{}z", b.text.plain_text()));
+                });
+                let (was, now): (Vec<&str>, Vec<&str>) = (file.lines().collect(), out.lines().collect());
+                let changed: Vec<_> = was.iter().zip(&now).filter(|(a, b)| a != b).collect();
+                assert!(now.len() == was.len() && changed.len() == 1, "block {i}:\n{out}");
+            }
+        }
     }
 
     fn preserved(original: &str, edit: impl FnOnce(&mut Document)) -> String {
@@ -3069,6 +3143,21 @@ mod tests {
         let src = "| a | b | c |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |";
         let doc = parse_file(src, "t", None);
         assert_eq!(write_file(&doc, "", None).trim_end(), "| a | b | c |\n| --- | :---: | ---: |\n| 1 | 2 | 3 |");
+    }
+
+    /// 两端对齐的表格列在 Markdown 里没有写法：列回退为 `---`，
+    /// 转换为 Markdown 时记一条 Loss::Align。
+    #[test]
+    fn justified_table_cells_lose_their_alignment() {
+        let cell = |s: &str, align: Align| {
+            let mut b = Block::new(BlockKind::Text, RichText::plain(s));
+            b.align = align;
+            TableCell { blocks: vec![b], ..TableCell::empty() }
+        };
+        let t = Table { col_widths: vec![], header_rows: 1, header_col: false, caption: None, rows: vec![vec![cell("h", Align::Left)], vec![cell("1", Align::Justify)]] };
+        let doc = Document { title: RichText::plain("t"), blocks: vec![Block::new(BlockKind::Table(t), RichText::default())], ..Default::default() };
+        assert_eq!(write_file(&doc, "", None).trim_end(), "| h |\n| --- |\n| 1 |");
+        assert!(losses(&doc).contains(&Loss::Align), "{:?}", losses(&doc));
     }
 
     /// `![[a.png]]`, as Obsidian and its exports write it: beside the page,

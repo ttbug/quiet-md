@@ -444,7 +444,26 @@ pub fn doc_size_pt(pref: &str, body: f32) -> f32 { custom_size(pref).unwrap_or(b
 
 /// A type metric of the note (font size or line height) at the reader's
 /// 正文字号, for the active theme.
-pub fn doc_len(n: f32) -> f32 { doc_len_in(active(), n) }
+pub fn doc_len(n: f32) -> f32 {
+    // 放大 / 缩小 on its way: the size this frame draws at, still in whole pixels
+    let (live, body) = (f32::from_bits(DOC_LIVE.load(Ordering::Relaxed)), active().num("page.size"));
+    if live > 0. && body > 0. && live_ms() < DOC_LIVE_UNTIL.load(Ordering::Relaxed) { return (n * live / body).round() }
+    doc_len_in(active(), n)
+}
+/// The body size in pt 放大 / 缩小 is passing through (`Editor::zoom_anim`), 0 when none: the
+/// note glides there over a few frames, and `doc_size` already holds where it ends.
+/// A note that stops drawing mid-glide (another page opened) can't leave it behind: it lapses
+/// half a second after the frame that set it.
+static DOC_LIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static DOC_LIVE_UNTIL: AtomicU64 = AtomicU64::new(0);
+fn live_ms() -> u64 {
+    static T0: LazyLock<web_time::Instant> = LazyLock::new(web_time::Instant::now);
+    T0.elapsed().as_millis() as u64
+}
+pub fn set_doc_live(pt: f32) {
+    DOC_LIVE_UNTIL.store(live_ms() + 500, Ordering::Relaxed);
+    if DOC_LIVE.swap(pt.to_bits(), Ordering::Relaxed) != pt.to_bits() { touch(); }
+}
 
 /// `doc_len` for a theme that need not be the active one (外观's sample).
 pub fn doc_len_in(st: &Style, n: f32) -> f32 {

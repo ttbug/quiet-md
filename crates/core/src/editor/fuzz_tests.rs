@@ -149,7 +149,7 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(30) {
+    match rng.below(32) {
         0..=2 => {
             let s = *rng.pick(TEXTS);
             c.insert_text(s);
@@ -313,6 +313,21 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
             format!("replace_all({q:?}, {with:?}, {regex}) = {n}")
         }
         29 => group_step(c, rng),
+        30 => {
+            // A multi-level number typed at a heading's start turns numbering on.
+            let headings: Vec<_> = us.iter().filter(|u| matches!(c.kind_of(u.id), Some(BlockKind::Heading { .. }))).map(|u| u.id).collect();
+            if !headings.is_empty() {
+                let id = *rng.pick(&headings);
+                c.sel = Selection::caret(Pos::new(id, 0));
+                c.insert_text(rng.pick(&["1.1. ", "1.1.1. "]));
+                c.markdown_block_shortcut();
+            }
+            "heading_number_shortcut".into()
+        }
+        31 => {
+            let n = c.indent_all_paragraphs();
+            format!("indent_all_paragraphs = {n}")
+        }
         _ => {
             c.trailing_line();
             "trailing_line".into()

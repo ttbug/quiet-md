@@ -1,7 +1,9 @@
 //! Static menu data: slash items with their search keywords, turn-into
 //! targets, code languages and callout emoji (behavior-spec §3, §8, §9).
 
-use crate::model::BlockKind;
+use crate::model::{BlockId, BlockKind};
+
+use super::core::{Core, TITLE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlashKind {
@@ -339,6 +341,16 @@ pub fn heading(level: u8) -> BlockKind {
     BlockKind::Heading { level, seq_auto: false }
 }
 
+/// 两端对齐只提供给有自己正文的段落：文档标题、标题、表格单元格和引用容器
+/// （自己无文本、DocxXML 不记它的对齐）不提供。
+pub fn justify_offered(core: &Core, id: BlockId) -> bool {
+    id != TITLE
+        && !core.is_in_table(id)
+        && core.kind_of(id).is_some_and(|k| {
+            MenuShape::of(k) == MenuShape::Text && !matches!(k, BlockKind::Heading { .. } | BlockKind::Quote)
+        })
+}
+
 pub fn code_block(lang: &str) -> BlockKind {
     BlockKind::Code { lang: lang.to_string(), caption: None, wrap: false, show_code: false }
 }
@@ -420,5 +432,31 @@ mod tests {
         assert_eq!(SLASH_ITEMS[filter_slash("djs")[0]].label, "倒计时");
         let r = filter_slash("list");
         assert_eq!(SLASH_ITEMS[r[0]].label, "有序列表");
+    }
+
+    /// 两端对齐的入口只出现在有自己正文的段落上：标题与表格单元格跳过，
+    /// 引用容器自己不提供，引用里的段落和列表体仍可两端对齐。
+    #[test]
+    fn justify_only_on_plain_body_paragraphs() {
+        let c = Core::new(crate::docxml::parse(
+            "<title>T</title><h1>h</h1><ul><li>列表体<p>列表里的段落</p></li></ul>\
+             <blockquote><p>引用里的段落</p></blockquote>\
+             <callout emoji=\"💡\"><p>高亮块里的段落</p></callout>\
+             <table><tr><td><p>格</p></td></tr></table><p>正文</p>",
+        ).unwrap());
+        let find = |text: &str| {
+            c.block_order(false).into_iter().find(|id| c.text_of(*id).is_some_and(|t| t.text == text)).unwrap()
+        };
+        assert!(!justify_offered(&c, TITLE), "文档标题不提供");
+        let heading = c.block_order(false).into_iter().find(|id| matches!(c.kind_of(*id), Some(BlockKind::Heading { .. }))).unwrap();
+        assert!(!justify_offered(&c, heading));
+        let quote = c.block_order(false).into_iter().find(|id| matches!(c.kind_of(*id), Some(BlockKind::Quote))).unwrap();
+        assert!(!justify_offered(&c, quote), "引用容器自己没有正文");
+        assert!(!justify_offered(&c, find("格")), "表格单元格跳过");
+        let item = c.block_order(false).into_iter().find(|id| c.kind_of(*id).is_some_and(|k| k.is_list())).unwrap();
+        assert!(justify_offered(&c, item), "列表体有自己的正文");
+        assert!(justify_offered(&c, find("引用里的段落")));
+        assert!(justify_offered(&c, find("高亮块里的段落")));
+        assert!(justify_offered(&c, find("正文")));
     }
 }

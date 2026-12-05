@@ -57,6 +57,7 @@ fn align(b: &Block) -> &'static str {
         Align::Left => "",
         Align::Center => " style=\"text-align:center\"",
         Align::Right => " style=\"text-align:right\"",
+        Align::Justify => " style=\"text-align:justify\"",
     }
 }
 

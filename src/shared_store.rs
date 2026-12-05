@@ -47,6 +47,25 @@ pub fn top_row(key: &str) -> String { format!("{TOP_ROW}{key}") }
 /// The top-level folder whose row `id` is.
 pub fn top_of_row(id: &str) -> Option<&str> { id.strip_prefix(TOP_ROW) }
 
+/// `SharedStore::top_hint` for the folder at `path` among `tops` (each one's name and path).
+fn top_hint(tops: &[(String, PathBuf)], path: &Path) -> Option<String> {
+    let name = &tops.iter().find(|t| t.1 == path)?.0;
+    let same: Vec<&Path> = tops.iter().filter(|t| t.0.to_lowercase() == name.to_lowercase()).map(|t| t.1.as_path()).collect();
+    if same.len() < 2 { return None; }
+    // The last `n` folders of a parent's path, written as the system writes paths.
+    let tail = |p: &Path, n: usize| -> String {
+        let parts: Vec<_> = p.parent().map(|d| d.components().collect()).unwrap_or_default();
+        parts[parts.len().saturating_sub(n)..].iter().collect::<PathBuf>().display().to_string()
+    };
+    let mut n = 1;
+    loop {
+        let mine = tail(path, n);
+        let longest = same.iter().map(|p| p.components().count()).max().unwrap_or(0);
+        if same.iter().filter(|p| **p != path).all(|p| tail(p, n) != mine) || n >= longest { return Some(mine); }
+        n += 1;
+    }
+}
+
 /// Said when something needs a top-level folder and none is open (or can be).
 pub fn no_folder() -> anyhow::Error { anyhow::anyhow!("{}", crate::settings::tr("还没有打开任何文件夹", "No folder is open yet")) }
 
@@ -60,7 +79,7 @@ impl SharedStore {
         s
     }
     /// After top-level folders came or went: whether there is a top-level folder's look to use.
-    fn folders_changed(&self) { crate::settings::set_has_folders(self.0.borrow().tops.first().is_some()); }
+    fn folders_changed(&self) { crate::settings::set_has_folders(self.0.borrow().tops.first().is_some()); crate::disk_watch::look_again(); }
     pub fn file_task_busy(&self) -> bool { self.1.load(Ordering::Acquire) }
     pub fn begin_file_task(&self) -> Option<FileTaskGuard> {
         self.1.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok().then(|| FileTaskGuard(self.1.clone()))
@@ -90,7 +109,7 @@ impl SharedStore {
         self.folders_changed();
         Ok(())
     }
-    pub fn retry_folder(&self, key: &str) { self.0.borrow_mut().tops.retry(key) }
+    pub fn retry_folder(&self, key: &str) { self.0.borrow_mut().tops.retry(key); crate::disk_watch::look_again(); }
     /// `folders.json` as it is now against the list here: top-level folders another program
     /// (the `quiet` CLI) added there, and the keys of those it removed (`TopFolders::changed_elsewhere`).
     pub fn changed_elsewhere(&self, now: &[fdl_core::top_folders::TopFolderEntry]) -> (Vec<fdl_core::top_folders::TopFolderEntry>, Vec<String>) { self.0.borrow().tops.changed_elsewhere(now) }
@@ -103,6 +122,14 @@ impl SharedStore {
     }
     /// The top-level folders the window shows: those open (one gone from the disk is not shown).
     pub fn shown_tops(&self) -> Vec<(String, String, PathBuf, Option<String>)> { self.top_folders().into_iter().filter(|r| r.3.is_none()).collect() }
+    /// What tells top-level folder `key` from others of the same name (several `Notes`): the
+    /// end of its parent's path, as few folders of it as tell them apart, as VS Code's tabs do
+    /// (#561). None when no other has its name.
+    pub fn top_hint(&self, key: &str) -> Option<String> {
+        let tops: Vec<(String, PathBuf)> = self.shown_tops().into_iter().map(|t| (t.1, t.2)).collect();
+        let key_path = self.shown_tops().into_iter().find(|t| t.0 == key)?.2;
+        top_hint(&tops, &key_path)
+    }
     /// Each top-level folder against the disk: one whose folder is gone (no `.quiet/format.json`
     /// any more) closes and leaves the window; one gone before that is back opens again.
     /// The keys lost and found.
@@ -113,7 +140,8 @@ impl SharedStore {
         let back: Vec<String> = sh.tops.folders.iter().filter(|r| r.store.is_none() && here(&r.path)).map(|r| r.key.clone()).collect();
         for k in &lost { sh.tops.lose(k, crate::settings::tr("文件夹不在原来的位置了", "The folder is no longer where it was").to_string()); sh.entries.retain(|(e, _)| e != k); }
         for k in &back { sh.tops.retry(k); }
-        let back = back.into_iter().filter(|k| sh.tops.store(k).is_some()).collect();
+        let back: Vec<String> = back.into_iter().filter(|k| sh.tops.store(k).is_some()).collect();
+        if !lost.is_empty() || !back.is_empty() { crate::disk_watch::look_again(); }
         (lost, back)
     }
     /// The window's rows from what was last listed, without reading the disk.
@@ -128,6 +156,7 @@ impl SharedStore {
         // Writing `folders.json` points `active_dir` at the first top-level folder; the one in front stays in front.
         let front = sh.active.clone().and_then(|k| sh.tops.folder(&k).filter(|r| r.store.is_some()).map(|r| r.path.clone())).or_else(|| sh.tops.first().map(|r| r.path.clone()));
         if let Some(p) = front { Store::set_active_dir(&p); }
+        crate::disk_watch::look_again();
         r
     }
     /// The top-level folders in the order of `keys` (`TopFolders::arrange`); the one in front stays in front.
@@ -187,6 +216,7 @@ impl SharedStore {
         let mut sh = self.0.borrow_mut();
         let moved = sh.tops.follow_moves();
         if moved.is_empty() { return }
+        crate::disk_watch::look_again();
         if let Some(p) = sh.active.clone().filter(|k| moved.contains(k)).and_then(|k| sh.tops.folder(&k).map(|r| r.path.clone())) { Store::set_active_dir(&p); }
         for k in moved { if !sh.moved.contains(&k) { sh.moved.push(k); } }
     }
@@ -649,6 +679,18 @@ mod tests {
     /// #520: with no top-level folder open a Markdown file still opens where it is, kept by the
     /// app's own library (nothing made beside it), edited in place, and opens as the same page again;
     /// a top-level folder added later leaves it there and takes new ones.
+    #[test]
+    fn same_named_top_folders_show_where_they_are() {
+        let p = |s: &str| PathBuf::from(if cfg!(windows) { format!("C:{s}") } else { s.to_string() });
+        let tops = vec![("Notes".to_string(), p("/work/a/Notes")), ("notes".into(), p("/home/b/Notes")), ("Docs".into(), p("/work/Docs")), ("Notes".into(), p("/home/a/Notes"))];
+        let hint = |path: &str| super::top_hint(&tops, &p(path));
+        // one parent folder each where it tells them apart, two where the parents share a name
+        assert_eq!(hint("/home/b/Notes").as_deref(), Some("b"));
+        assert_eq!(hint("/work/a/Notes"), Some(["work", "a"].iter().collect::<PathBuf>().display().to_string()));
+        assert_eq!(hint("/home/a/Notes"), Some(["home", "a"].iter().collect::<PathBuf>().display().to_string()));
+        assert_eq!(hint("/work/Docs"), None);
+    }
+
     #[test]
     fn a_file_opens_on_its_own_without_any_folder() {
         let dir = std::env::temp_dir().join(format!("quiet-loose-{}", uuid::Uuid::new_v4()));

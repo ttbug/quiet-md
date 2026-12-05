@@ -13,7 +13,7 @@ use gpui::{prelude::FluentBuilder, *};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 // ---- preferences
 
@@ -327,6 +327,7 @@ pub(crate) fn top_switched(cx: &mut App) {
     let now = prefs();
     if (now.theme_id(), &now.doc_family) == (before.theme_id(), &before.doc_family) && themes::dir() == *THEMES_DIR.lock().unwrap() { return }
     *THEMES_DIR.lock().unwrap() = themes::dir();
+    crate::disk_watch::look_again();
     themes::load(&now.theme_id(), themes::all_loaded(), || cx.text_system().all_font_names());
     check_fonts(cx);
     for w in cx.windows() {
@@ -524,16 +525,25 @@ fn open_in_editor(p: &std::path::Path, cx: &mut App) {
     cx.open_url(&format!("file://{}", p.display()));
 }
 
-/// Theme files are watched: saving one in an editor redraws at once.
+/// Theme files are watched: saving one in an editor redraws at once. One watch for the app, every
+/// window redrawn (#497: through `disk_watch`; where the system can't report changes, a look every
+/// 0.8 s as before).
 pub(crate) fn watch_themes(cx: &mut Context<Workspace>) {
-    static LAST: Mutex<Option<Vec<(std::path::PathBuf, web_time::SystemTime, u64)>>> = Mutex::new(None);
-    *LAST.lock().unwrap() = Some(themes::stamp());
-    cx.spawn(async |this, cx| loop {
-        cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) { return }
+    let mut last = themes::stamp();
+    let mut watch = crate::disk_watch::Watch::default();
+    cx.spawn(async move |_, cx| loop {
+        // The folder may not be there yet (no theme of the user's): its parent says when it is.
+        // It moves with the top-level folder in front, which wakes the loop (`disk_watch::look_again`).
+        let dir = themes::dir();
+        let target = if dir.exists() { Some(dir) } else { dir.parent().map(|p| p.to_path_buf()) };
+        watch.follow(target.map(|path| crate::disk_watch::Target { path, deep: false }).into_iter().collect());
+        watch.wait((!watch.covers()).then_some(std::time::Duration::from_millis(800)), cx.background_executor()).await;
         let now = cx.background_executor().spawn(async { themes::stamp() }).await;
-        let changed = { let mut l = LAST.lock().unwrap(); let c = l.as_ref() != Some(&now); *l = Some(now); c };
-        if changed && this.update(cx, |w, cx| w.reload_themes(cx)).is_err() { break }
-        if this.upgrade().is_none() { break }
+        if now == last { continue }
+        last = now;
+        cx.update(|cx| for w in cx.windows().into_iter().filter_map(|w| w.downcast::<Workspace>()) { let _ = w.update(cx, |w, _, cx| w.reload_themes(cx)); });
     }).detach();
 }
 
@@ -762,7 +772,7 @@ fn arrange(term: &str, others: bool, families: &[String], downloads: &[&'static 
     let sort_key = |(f, d): &(String, Option<&'static fd::Entry>)| { let i = font_info(f, *d); (order.iter().position(|c| *c == i.class), rank(&i, lang), d.is_some(), crate::font_classes::known_rank(f), name(f, *d).to_lowercase()) };
     let term = term.trim().to_lowercase();
     if !term.is_empty() {
-        let mut hits: Vec<_> = all.into_iter().filter(|(f, d)| f.to_lowercase().contains(&term) || d.is_some_and(|d| d.zh.to_lowercase().contains(&term) || d.en.to_lowercase().contains(&term))).collect();
+        let mut hits: Vec<_> = all.into_iter().filter(|(f, d)| f.to_lowercase().contains(&term) || fdl_core::spell::matches(f, &term) || d.is_some_and(|d| d.zh.to_lowercase().contains(&term) || fdl_core::spell::matches(&d.zh, &term) || d.en.to_lowercase().contains(&term))).collect();
         hits.sort_by_cached_key(sort_key);
         return hits.iter().map(|(f, d)| font(f, *d, true)).collect();
     }
@@ -1204,7 +1214,7 @@ impl Workspace {
         let b = *self.font_anchors.borrow().get(menu.target.key())?;
         let target = menu.target;
         let current = target.current();
-        let choices = std::rc::Rc::new(font_choices(&menu.field.read(cx).text, target, menu.others, cx));
+        let choices = std::rc::Rc::new(font_choices(&menu.field.read(cx).query(), target, menu.others, cx));
         let n = choices.len();
         let focused = menu.focused;
         let list = if n == 0 {
@@ -1296,7 +1306,7 @@ impl Workspace {
     /// family in use) to the next row that is a choice; the page previews it.
     fn move_font_focus(&mut self, down: bool, cx: &mut Context<Self>) {
         let Some(menu) = &self.font_menu else { return };
-        let choices = font_choices(&menu.field.read(cx).text, menu.target, menu.others, cx);
+        let choices = font_choices(&menu.field.read(cx).query(), menu.target, menu.others, cx);
         let rows: Vec<(usize, String)> = choices.iter().enumerate().filter_map(|(i, c)| c.key().map(|k| (i, k))).collect();
         if rows.is_empty() { return }
         let current = menu.target.current();
@@ -1318,7 +1328,7 @@ impl Workspace {
     /// ↩ in the font list: the row in focus, else the first choice.
     fn pick_focused_font(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = self.font_menu.as_ref().and_then(|m| {
-            let choices = font_choices(&m.field.read(cx).text, m.target, m.others, cx);
+            let choices = font_choices(&m.field.read(cx).query(), m.target, m.others, cx);
             let key = match m.focused { Some(r) => choices.get(r).and_then(Choice::key), None => choices.iter().find_map(Choice::key) };
             key.map(|k| (k, m.target))
         });
@@ -2050,6 +2060,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "左对齐" => "Align left",
         "居中对齐" => "Align center",
         "右对齐" => "Align right",
+        "两端对齐" => "Justify",
         "正文" => "Text",
         "一级标题" => "Heading 1",
         "二级标题" => "Heading 2",
@@ -2129,6 +2140,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "[] 空格" => "[] Space",
         "增加缩进" => "Increase indent",
         "减少缩进" => "Decrease indent",
+        "全文首行缩进" => "Indent all paragraphs",
         "> 空格" => "> Space",
         "代码" => "Code",
         "`代码`" => "`code`",

@@ -76,7 +76,15 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 # No CFBundleURLTypes: quietmd:// links (`quiet open`) go to the installed Quiet.md only, never to
 # this preview. To try them against a build, see docs/design/CLI.md (测试 URL scheme).
-codesign --force --sign - "$app" >/dev/null 2>&1 || true
+# Signed with one fixed certificate (the first Apple Development identity, or PREVIEW_SIGN_IDENTITY) and
+# one identifier, the binary that runs as well as the bundle: the keychain grants access by that
+# signature, so one 始终允许 holds for every later build in every checkout. Ad hoc (a fresh hash each
+# build) asked for the login keychain's password on every rebuild. No such identity: ad hoc as before.
+sign_id="${PREVIEW_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development[^"]*\)".*/\1/p' | head -1)}"
+if [ -n "$sign_id" ]; then
+  codesign --force --sign "$sign_id" --identifier local.quietmd.preview "$bin.bin" >/dev/null 2>&1 || sign_id=
+fi
+codesign --force --sign "${sign_id:--}" "$app" >/dev/null 2>&1 || true
 # The Dock and Finder cache a bundle's icon by path: tell them it changed.
 touch "$app"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" 2>/dev/null || true

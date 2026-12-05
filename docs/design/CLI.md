@@ -219,7 +219,7 @@
 
 `quiet` 随应用一起发版，不单独发包。各平台怎么拿到（`help.rs` 总帮助末尾、skill 开头「`quiet` 在不在」一节和这里保持一致）：
 
-- **macOS：** `.app` 里的 `Contents/MacOS/quiet`（`release.sh` 一起签名、公证）。应用「设置 › Agent › 安装命令行工具」软链到 `~/.local/bin/quiet`（另行实现），也可以自己 `ln -s`。Homebrew cask 有 `binary "#{appdir}/Quiet.app/Contents/MacOS/quiet"`，用 cask 安装时直接进 PATH；仓库里的 cask 已经加上，tap 里那份要等第一个带 `quiet` 的版本（0.1.14 之后）发布时再加，否则旧版本安装会失败。
+- **macOS：** `.app` 里的 `Contents/MacOS/quiet`（`release.sh` 一起签名、公证）。应用「设置 › Agent › 安装命令行工具」软链到 `~/.local/bin/quiet`（另行实现），也可以自己 `ln -s`。官方 Homebrew cask `quiet-md`（homebrew-cask 仓库，2026-12-04 收录）有 `binary "#{appdir}/Quiet.app/Contents/MacOS/quiet"`，`brew install --cask quiet-md` 时直接进 PATH。cask 的版本由 Homebrew 的自动更新机器人跟进，仓库里不再放 cask。
 - **Windows：** `package-windows.ps1` 把 `quiet.exe` 和 `quiet_md.exe` 一起放进安装包（签名时一起签）。安装包有一个默认勾选的任务「Add the quiet command to PATH」：只改当前用户的 PATH（`HKCU\Environment`），已有就不重复加，取消勾选重装或卸载时去掉，`ChangesEnvironment=yes` 通知正在运行的程序。`self-test-windows.ps1` 检查装好后 `quiet.exe version` 能跑、PATH 里有安装目录，卸载后没有。
 - **Linux：** tar 包里是 `bin/quiet`。AppImage 也带 `usr/bin/quiet`：以名为 `quiet` 的软链接调用（`ln -s …/quiet-md-*.AppImage ~/.local/bin/quiet`；AppImage 运行时把调用名放进 `ARGV0`），或 `quiet-md-*.AppImage --cli ARGS`，由 `AppRun` 转给 `quiet`；`package-appimage.sh` 打包后两种都验证。
 

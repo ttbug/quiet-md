@@ -69,8 +69,8 @@ JSON. Exit codes: 0 done; 2 usage, bad_args; 3 not_found, ambiguous, stale_ref;
 
 quiet ships inside Quiet (https://quiet.md). On macOS, Settings › 连接
 Agent › 安装命令行工具 links it into ~/.local/bin (or link
-/Applications/Quiet.app/Contents/MacOS/quiet there yourself); Homebrew's
-cask and the Windows installer put it on the PATH; on Linux it is bin/quiet
+/Applications/Quiet.app/Contents/MacOS/quiet there yourself); brew install
+--cask quiet-md and the Windows installer put it on the PATH; on Linux it is bin/quiet
 in the .tar.gz, and the AppImage runs it when called as quiet. The agent
 skill: npx skills add s1dashu/quiet-md.";
 

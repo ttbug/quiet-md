@@ -131,6 +131,14 @@ pub enum Status {
     Later,
 }
 
+/// The next moment after `now` when a chip of `rs` reads or looks different: a day starts
+/// (今天 becomes 昨天), one falls due (red), or comes within a week (orange).
+pub fn next_change(rs: &[InlineReminder], now: i64) -> Option<i64> {
+    if rs.is_empty() { return None }
+    let midnight = day_start(now) + DAY;
+    rs.iter().flat_map(|r| [r.expire + 1, r.expire - 7 * DAY]).filter(|t| *t > now).chain([midnight]).min()
+}
+
 pub fn status(expire: i64, now: i64) -> Status {
     if now > expire {
         Status::Expired
@@ -301,10 +309,16 @@ impl RmUi {
             f
         });
         let subs = vec![cx.subscribe_in(&time, window, |e: &mut Editor, _, ev: &TextFieldEvent, window, cx| e.on_reminder_time(ev, window, cx))];
+        // #497: asleep until a chip would change (`next_change`), looked at once a minute for chips
+        // added meanwhile; a page without reminders never redraws for them.
         let tick = cx.spawn(async |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(30)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let now = crate::time::now_ms() as i64;
+                let Ok(next) = this.update(cx, |e, _| next_change(&e.core.doc.reminders(), now)) else { break };
+                let wait = next.map_or(MINUTE, |t| (t - now).clamp(1000, MINUTE));
+                cx.background_executor().timer(Duration::from_millis(wait as u64)).await;
+                let due = next.is_some_and(|t| crate::time::now_ms() as i64 >= t);
+                if this.update(cx, |_, cx| if due { cx.notify() }).is_err() {
                     break;
                 }
             }

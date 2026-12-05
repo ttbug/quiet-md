@@ -44,6 +44,7 @@ mod devtools {
     pub fn before_windows() {}
 }
 mod design;
+mod disk_watch;
 mod docinfo;
 mod copy_path;
 mod docmenu;

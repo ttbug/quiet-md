@@ -248,11 +248,15 @@ impl Incoming {
     }
 
     pub fn push_urls(&self, urls: Vec<String>) {
+        // `deliver` hands over what a copy sent (often nothing) on each pass: only news wakes it.
+        if urls.is_empty() { return }
         let (links, files): (Vec<String>, Vec<String>) = urls.into_iter().partition(|u| is_link(u));
         let paths = files.iter().filter_map(|u| u.strip_prefix("file://")).map(|p| PathBuf::from(crate::markdown::percent_decode(p.trim_end_matches('/'))));
         let mut q = self.0.borrow_mut();
         q.0.extend(paths.filter(|p| is_markdown_path(p) || p.fs_is_dir()));
         q.1.extend(links);
+        drop(q);
+        arrived();
     }
 
     /// Only Markdown files wait (no folder, link or other file): they may need no main window (#523).
@@ -288,10 +292,30 @@ impl Incoming {
                     });
                 });
             }
-            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            // Still waiting (no window yet, or its folders still being listed): look again
+            // shortly. Otherwise sleep until something arrives (#497: no timer at rest).
+            let waiting = { let q = self.0.borrow(); !q.0.is_empty() || !q.1.is_empty() };
+            if waiting { cx.background_executor().timer(std::time::Duration::from_millis(250)).await; } else { next_arrival().await; }
         })
         .detach();
     }
+}
+
+/// Wakes `Incoming::deliver` when files or links arrive (from any thread).
+static ARRIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAITER: std::sync::Mutex<Option<std::task::Waker>> = std::sync::Mutex::new(None);
+pub(crate) fn arrived() {
+    ARRIVED.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(w) = WAITER.lock().ok().and_then(|mut w| w.take()) { w.wake(); }
+}
+fn next_arrival() -> impl std::future::Future<Output = ()> {
+    use std::sync::atomic::Ordering;
+    std::future::poll_fn(|cx| {
+        if ARRIVED.swap(false, Ordering::AcqRel) { return std::task::Poll::Ready(()) }
+        if let Ok(mut w) = WAITER.lock() { *w = Some(cx.waker().clone()); }
+        // one that arrived while the waker was being stored
+        if ARRIVED.swap(false, Ordering::AcqRel) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+    })
 }
 
 #[cfg(test)]

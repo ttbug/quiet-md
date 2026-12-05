@@ -121,7 +121,7 @@ impl Element for PreviewText {
                     let row_eqs: Vec<_> = eqs.iter().filter(|e| e.ix >= start + row[0].0 && e.ix < start + row[1].0).collect();
                     let mut top = px(0.); let mut bottom = lh;
                     for eq in &row_eqs { top = top.min(base - px(eq.ascent)); bottom = bottom.max(base + px(eq.depth)); }
-                    let dx = match align { Align::Left => px(0.), Align::Center => ((width - row[1].1 + row[0].1) / 2.).max(px(0.)), Align::Right => (width - row[1].1 + row[0].1).max(px(0.)) };
+                    let dx = match align { Align::Left | Align::Justify => px(0.), Align::Center => ((width - row[1].1 + row[0].1) / 2.).max(px(0.)), Align::Right => (width - row[1].1 + row[0].1).max(px(0.)) };
                     for eq in row_eqs { placed.push(Placed { equation: (*eq).clone(), x: layout.x_for_index(eq.ix - start) - row[0].1 + dx, baseline: y - top + base }); }
                     tops.push(y - top); y += bottom - top;
                 }
@@ -137,7 +137,7 @@ impl Element for PreviewText {
     fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut Self::RequestLayoutState, _: &mut Window, _: &mut App) {}
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, state: &mut Self::RequestLayoutState, _: &mut (), window: &mut Window, cx: &mut App) {
         let ready = state.borrow(); let Some(ready) = ready.as_ref() else { return };
-        let align = match self.align { Align::Left => TextAlign::Left, Align::Center => TextAlign::Center, Align::Right => TextAlign::Right };
+        let align = match self.align { Align::Left | Align::Justify => TextAlign::Left, Align::Center => TextAlign::Center, Align::Right => TextAlign::Right };
         let area = Bounds::new(bounds.origin, size(ready.width, ready.height));
         window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
             for (line, tops) in &ready.lines {

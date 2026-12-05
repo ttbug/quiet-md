@@ -42,6 +42,8 @@ use gpui::*;
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    /// quiet.md: the window wants a frame (see `want_frame`).
+    frame_wanted: Arc<AtomicBool>,
 }
 
 impl TrackedWindow {
@@ -422,6 +424,7 @@ impl WindowsPlatform {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            wake_vsync();
         }
         self.inner.state.directx_devices.borrow_mut().take();
     }
@@ -442,45 +445,60 @@ impl WindowsPlatform {
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
-                loop {
-                    let signal_source = vsync_provider.wait_for_vsync();
-                    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
-                    if stop.load(Ordering::Acquire) {
+                // quiet.md: asleep until a window wants a frame, then one vsync at a time while
+                // any shown window still wants one.
+                'parked: loop {
+                    if park_vsync(&stop) {
                         break;
                     }
-                    if check_device_lost(&directx_device.device)
-                        || invalidate_devices.fetch_and(false, Ordering::Acquire)
-                    {
-                        // quiet.md: the device is still lost (a driver restart can take
-                        // longer than the retries): the next vsync tries again.
-                        if let Err(err) = handle_gpu_device_lost(
-                            &mut directx_device,
-                            platform_window.as_raw(),
-                            validation_number,
-                            &all_windows,
-                        ) {
-                            log::error!("Device lost: {err:#}");
-                            invalidate_devices.store(true, Ordering::Release);
+                    loop {
+                        let signal_source = vsync_provider.wait_for_vsync();
+                        let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+                        if stop.load(Ordering::Acquire) {
+                            break 'parked;
                         }
-                    }
-                    let Some(all_windows) = all_windows.upgrade() else {
-                        break;
-                    };
-                    for hwnd in all_windows.read().iter() {
-                        unsafe {
-                            if let Some(signal_at) = signal_at {
-                                if IsWindowVisible(hwnd.as_raw()).as_bool()
-                                    && !IsIconic(hwnd.as_raw()).as_bool()
+                        if check_device_lost(&directx_device.device)
+                            || invalidate_devices.fetch_and(false, Ordering::Acquire)
+                        {
+                            // quiet.md: the device is still lost (a driver restart can take
+                            // longer than the retries): the next vsync tries again.
+                            if let Err(err) = handle_gpu_device_lost(
+                                &mut directx_device,
+                                platform_window.as_raw(),
+                                validation_number,
+                                &all_windows,
+                            ) {
+                                log::error!("Device lost: {err:#}");
+                                invalidate_devices.store(true, Ordering::Release);
+                            }
+                        }
+                        let Some(all_windows) = all_windows.upgrade() else {
+                            break 'parked;
+                        };
+                        let mut wanted = invalidate_devices.load(Ordering::Acquire);
+                        for hwnd in all_windows.read().iter() {
+                            unsafe {
+                                if !IsWindowVisible(hwnd.as_raw()).as_bool()
+                                    || IsIconic(hwnd.as_raw()).as_bool()
                                 {
-                                    hwnd.frame_signal.record(signal_at, signal_source);
-                                } else {
                                     // Hidden windows may not consume WM_PAINT until shown again.
                                     hwnd.frame_signal.take();
+                                    continue;
                                 }
+                                if !hwnd.frame_wanted.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                wanted = true;
+                                if let Some(signal_at) = signal_at {
+                                    hwnd.frame_signal.record(signal_at, signal_source);
+                                }
+                                RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
+                                    .ok()
+                                    .log_err();
                             }
-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
-                                .ok()
-                                .log_err();
+                        }
+                        if !wanted {
+                            break;
                         }
                     }
                 }
@@ -755,6 +773,7 @@ impl Platform for WindowsPlatform {
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
+            frame_wanted: window.state.frame_wanted.clone(),
         });
 
         Ok(Box::new(window))

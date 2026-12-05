@@ -187,7 +187,27 @@ struct Slot { path: Option<Arc<Path>>, image: Option<Decoded>, used: Instant, wi
 /// exceeds 64 MiB, freeing their pixels and atlas textures. Pictures are
 /// decoded at the size they are shown (`picture`), not at the file's, and
 /// once on screen keep only their atlas texture (`RenderImage::hollow`).
-pub struct DocImages(Rc<RefCell<HashMap<Resource, Slot>>>, u8);
+/// The decodes, sweeps left to release freed memory, and whether the sweep runs: every 2 s while
+/// anything is decoded, not at all while nothing is (#497).
+pub struct DocImages(Rc<RefCell<HashMap<Resource, Slot>>>, u8, bool);
+
+impl DocImages {
+    /// Starts the sweep (from inside an update of the cache: `self.2` is set here).
+    fn keep_sweeping(&mut self, cx: &mut App) {
+        if std::mem::replace(&mut self.2, true) { return }
+        let Some(e) = PICTURES.with(|p| p.get().cloned()) else { return };
+        cx.spawn(async move |cx| loop {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let go_on = e.update(cx, |c, cx| {
+                let _s = crate::devtools::span("image-sweep");
+                c.sweep(cx);
+                c.2 = !c.0.borrow().is_empty() || c.1 > 0 || DECODED.load(std::sync::atomic::Ordering::Relaxed);
+                c.2
+            });
+            if !go_on { break }
+        }).detach();
+    }
+}
 
 thread_local! {
     static PICTURES: std::cell::OnceCell<Entity<DocImages>> = const { std::cell::OnceCell::new() };
@@ -235,13 +255,7 @@ static DECODED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 const UNUSED: Duration = Duration::from_secs(30);
 
 pub fn init_pictures(cx: &mut App) {
-    let e = cx.new(|cx: &mut Context<DocImages>| {
-        cx.spawn(async |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
-            if this.update(cx, |c, cx| { let _s = crate::devtools::span("image-sweep"); c.sweep(cx) }).is_err() { break }
-        }).detach();
-        DocImages(Rc::default(), 0)
-    });
+    let e = cx.new(|_| DocImages(Rc::default(), 0, false));
     PICTURES.with(|p| { let _ = p.set(e); });
 }
 
@@ -582,6 +596,7 @@ impl ImageCache for DocImages {
             let key = key_of(r);
             let generation = Arc::new(());
             let wanted = Arc::new(AtomicU64::new(if untracked { u64::MAX } else { ms() }));
+            self.keep_sweeping(cx);
             self.0.borrow_mut().insert(r.clone(), Slot { path: key.as_ref().map(|k| k.0.clone()), image: None, used: now, windows: HashMap::from([(id, now)]), generation: generation.clone(), waiters: vec![window.current_view()], ready: None, whole: untracked, wanted: wanted.clone() });
             let generation = Arc::downgrade(&generation);
             // Animated GIFs keep all their frames at full size (gpui's loader).
@@ -1027,7 +1042,7 @@ impl R<'_> {
             .w_full()
             .flex()
             .map(|d| match b.align {
-                Align::Left => d.justify_start(),
+                Align::Left | Align::Justify => d.justify_start(),
                 Align::Center => d.justify_center(),
                 Align::Right => d.justify_end(),
             })

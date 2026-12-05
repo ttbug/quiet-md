@@ -364,6 +364,81 @@ static void start_probes(void) {
     });
 }
 
+/// QPERF_CMD=<fifo>: window states for idle measurements (idle_compare.py), one word per line:
+///   mini / unmini   miniaturize or restore every pinned window (no genie animation outside the edge)
+///   hide / unhide   hide the app (Cmd-H) or show it again, without activating it
+///   key             make the app believe it is frontmost and its window key (a caret blinks)
+///                   without taking focus from the user: isActive / isKeyWindow answer YES and
+///                   the became-active / became-key notifications are posted
+///   unkey           undo `key`
+/// The fifo is read through a dispatch source: it adds no timer or wakeup to the measured app.
+static BOOL fake_key;
+static void hook_key(void) {
+    static BOOL done; if (done) return; done = YES;
+    { SEL sel = @selector(isActive); Method m = class_getInstanceMethod([NSApplication class], sel);
+      typedef BOOL (*Fn)(id, SEL); Fn orig = (Fn)method_getImplementation(m);
+      method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self) { return fake_key || orig(self, sel); })); }
+    { SEL sel = @selector(isKeyWindow); Method m = class_getInstanceMethod([NSWindow class], sel);
+      typedef BOOL (*Fn)(id, SEL); Fn orig = (Fn)method_getImplementation(m);
+      method_setImplementation(m, imp_implementationWithBlock(^BOOL(NSWindow *self) { return (fake_key && self == main_window()) || orig(self, sel); })); }
+    { SEL sel = @selector(keyWindow); Method m = class_getInstanceMethod([NSApplication class], sel);
+      typedef id (*Fn)(id, SEL); Fn orig = (Fn)method_getImplementation(m);
+      method_setImplementation(m, imp_implementationWithBlock(^id(id self) { return fake_key ? main_window() : orig(self, sel); })); }
+}
+/// With QPERF_FRONT the app never activates itself (an app launched while the user is idle may be
+/// allowed to): it takes no focus from the user, and the `front` scene is the same every run.
+static void hook_activation(void) {
+    Class A = [NSApplication class];
+    { SEL sel = @selector(activateIgnoringOtherApps:); Method m = class_getInstanceMethod(A, sel);
+      if (m) method_setImplementation(m, imp_implementationWithBlock(^(id self, BOOL flag) { emit(@"qperf blocked activate"); })); }
+    { SEL sel = NSSelectorFromString(@"activate"); Method m = class_getInstanceMethod(A, sel);
+      if (m) method_setImplementation(m, imp_implementationWithBlock(^(id self) { emit(@"qperf blocked activate"); })); }
+    Class R = [NSRunningApplication class];
+    { SEL sel = @selector(activateWithOptions:); Method m = class_getInstanceMethod(R, sel);
+      typedef BOOL (*Fn)(id, SEL, NSApplicationActivationOptions); Fn orig = (Fn)method_getImplementation(m);
+      if (m) method_setImplementation(m, imp_implementationWithBlock(^BOOL(NSRunningApplication *self, NSApplicationActivationOptions o) {
+          if (self.processIdentifier == getpid()) { emit(@"qperf blocked activate"); return NO; }
+          return orig(self, sel, o); })); }
+}
+
+static void run_command(NSString *c) {
+    emit([NSString stringWithFormat:@"qperf cmd %@ t=%.2f", c, now_rel()]);
+    NSArray *ws = [NSApp.windows filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSWindow *w, id _) { return pinned_kind(w); }]];
+    if ([c isEqual:@"mini"]) for (NSWindow *w in ws) [w miniaturize:nil];
+    else if ([c isEqual:@"unmini"]) for (NSWindow *w in ws) [w deminiaturize:nil];
+    else if ([c isEqual:@"hide"]) [NSApp hide:nil];
+    else if ([c isEqual:@"unhide"]) [NSApp unhideWithoutActivation];
+    else if ([c isEqual:@"key"] || [c isEqual:@"unkey"]) {
+        hook_key();
+        fake_key = [c isEqual:@"key"];
+        NSWindow *w = main_window();
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc postNotificationName:fake_key ? NSApplicationDidBecomeActiveNotification : NSApplicationDidResignActiveNotification object:NSApp];
+        if (w) [nc postNotificationName:fake_key ? NSWindowDidBecomeKeyNotification : NSWindowDidResignKeyNotification object:w];
+        if (w && fake_key) [w makeFirstResponder:w.firstResponder];
+    }
+}
+static void start_commands(void) {
+    const char *path = getenv("QPERF_CMD");
+    if (!path) return;
+    int fd = open(path, O_RDWR | O_NONBLOCK);  // RDWR: the fifo never reports EOF between writers
+    if (fd < 0) return;
+    static dispatch_source_t src;
+    src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, dispatch_get_main_queue());
+    static NSMutableString *pending; pending = [NSMutableString string];
+    dispatch_source_set_event_handler(src, ^{
+        char buf[256]; ssize_t n;
+        while ((n = read(fd, buf, sizeof buf)) > 0) [pending appendString:[[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding]];
+        NSRange r;
+        while ((r = [pending rangeOfString:@"\n"]).location != NSNotFound) {
+            NSString *line = [[pending substringToIndex:r.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            [pending deleteCharactersInRange:NSMakeRange(0, r.location + 1)];
+            if (line.length) run_command(line);
+        }
+    });
+    dispatch_resume(src);
+}
+
 __attribute__((constructor)) static void qperf_init(void) {
     const char *path = getenv("QPERF_LOG");
     if (!path) return;
@@ -383,10 +458,15 @@ __attribute__((constructor)) static void qperf_init(void) {
     writer = dispatch_queue_create("qperf.writer", DISPATCH_QUEUE_SERIAL);
     hooked = [NSMutableSet set];
     emit([NSString stringWithFormat:@"qperf start epoch=%.6f pid=%d load=%.2f", start_epoch, getpid(), now_rel()]);
-    hook_layer();
+    // QPERF_FRAMES=0: no frame hooks (idle_compare.py's CPU numbers: other apps draw in processes
+    // nothing is injected into, so the measured app carries none of qperf's per-frame work either).
+    BOOL frame_hooks = env_num("QPERF_FRAMES", 1) != 0;
+    if (frame_hooks) hook_layer();
     pinning = getenv("QPERF_FRONT") != NULL;
-    if (pinning) hook_frames();
+    if (pinning) { hook_frames(); hook_activation(); }
     hook_order();
-    hook_display_link();
+    if (frame_hooks) hook_display_link();
     start_probes();
+    // NSApp exists only once the app has started; commands arrive long after that.
+    dispatch_async(dispatch_get_main_queue(), ^{ start_commands(); });
 }

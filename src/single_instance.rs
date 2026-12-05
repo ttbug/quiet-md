@@ -56,6 +56,7 @@ fn receive(mut from: impl std::io::Read) {
     use std::io::Read;
     let mut bytes = Vec::new();
     if from.by_ref().take(1 << 20).read_to_end(&mut bytes).is_ok() && let Ok(mut r) = RECEIVED.lock() { r.extend(decode(&bytes)); }
+    crate::local_files::arrived();
 }
 
 #[cfg(target_os = "linux")]

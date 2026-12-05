@@ -239,8 +239,10 @@ impl Workspace {
         let (doc, folder, rename, k1, k2, k3, top_row, win) = (m.id.clone(), m.id.clone(), m.id.clone(), key.to_string(), key.to_string(), key.to_string(), m.id.clone(), m.id.clone());
         // from its page's header "…": 批量管理 over that page, as its header's own button did
         let page = m.from.as_deref() == Some(crate::folder_page::header::TB_MORE);
+        let sub = crate::folder_page::row_sort_sub();
         let mut menu = crate::design::Popover::new("top-row-menu").menu().w(px(crate::design::menu_w::SM))
-            .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.row_menu = None; cx.notify(); }))
+            .on_mouse_down_out(cx.listener(|w, ev: &MouseDownEvent, _, cx| { if crate::folder_page::in_sort_sub(ev.position) { return } w.row_menu = None; cx.notify(); }))
+            .on_mouse_move(self.sort_sub_shut(sub.clone(), cx))
             .keyboard(crate::docmenu::on_ws(cx, |w, cx| { w.row_menu = None; cx.notify(); }));
         if missing {
             menu = menu.child(row("rr-retry", "folder", tr("重新查找", "Look again")).on_click(cx.listener(move |w, _, _, cx| {
@@ -268,9 +270,12 @@ impl Workspace {
                 })))
                 // as a folder's: its page in a window of its own
                 .child(row("rr-window", "copy", crate::settings::text("在新窗口中打开")).on_click(cx.listener(move |w, _, window, cx| w.open_in_new_window(win.clone(), window, cx))))
-                .when(self.store.can_rename_folder_top(key), |m| m.child(row("rr-rename", "pen-line", tr("重命名", "Rename")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.start_rename(&rename.clone(), window, cx); }))))
+                // A top-level folder is the folder on disk, not a name for it (#561).
+                .when(self.store.can_rename_folder_top(key), |m| m.child(row("rr-rename", "pen-line", tr("重命名", "Rename")).description(tr("改的是磁盘上的文件夹", "Renames the folder on disk")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.start_rename(&rename.clone(), window, cx); }))))
                 // A folder the system names, or a preview's own: in sight, greyed, saying why.
                 .when(self.store.folder_top_keeps_name(key), |m| m.child(row("rr-rename", "pen-line", tr("重命名", "Rename")).disabled(true).description(tr("这个文件夹保持原名", "This folder keeps its name"))))
+                // 文件夹级排序: how its top level sorts, as a folder's row has it
+                .child(self.folder_sort_row("rr-sort", crate::settings::text("排序"), m.sub && !missing, sub.clone(), cx))
                 .child(row("rr-reveal", "folder", show_in_files()).on_click(cx.listener(move |w, _, _, cx| { w.row_menu = None; cx.reveal_path(&path); cx.notify(); })))
                 // the top-level folder itself: no path from it to copy
                 .children(crate::copy_path::items(&m.id, false, cx))
@@ -281,7 +286,9 @@ impl Workspace {
             w.confirm = Some(crate::app::Confirm::RemoveFolder(k2.clone(), name.clone()));
             cx.notify();
         })));
-        vec![deferred(anchored().anchor(m.corner).position(pos).snap_to_window_with_margin(px(8.)).child(menu.fit(crate::design::room(pos, m.corner)))).with_priority(2).into_any_element()]
+        let mut out = vec![deferred(anchored().anchor(m.corner).position(pos).snap_to_window_with_margin(px(8.)).child(menu.fit(crate::design::room(pos, m.corner)))).with_priority(2).into_any_element()];
+        out.extend(self.folder_sort_sub(&m.id, m.sub && !missing, sub, cx));
+        out
     }
 
     /// The sidebar with no top-level folder open: a way to open one (a new one is made in the open panel).
@@ -323,13 +330,19 @@ impl Workspace {
 /// thread; a test run's fixed list (`QUIET_MD_HOME`) follows nothing.
 pub(crate) fn follow_folder_list(cx: &mut App) {
     if cfg!(target_family = "wasm") { return }
+    // #497: read when the system says its folder changed (`disk_watch`); where it can't say, every
+    // couple of seconds as before. A look put off (a write on its way) is retried as soon.
+    let mut watch = crate::disk_watch::Watch::default();
+    let mut retry = false;
     cx.spawn(async move |cx| loop {
-        cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+        if let Some(dir) = fdl_core::top_folders::TopFolders::list_file().parent() { watch.follow(vec![crate::disk_watch::Target { path: dir.to_path_buf(), deep: false }]); }
+        watch.wait((retry || !watch.covers()).then_some(std::time::Duration::from_secs(2)), cx.background_executor()).await;
+        retry = false;
         let Some(now) = cx.background_executor().spawn(async { fdl_core::top_folders::TopFolders::listed_now() }).await else { continue };
         cx.update(|cx| {
             let _s = crate::devtools::span("folders-json");
             let mut store = cx.global::<crate::shared_store::SharedStore>().clone();
-            if store.file_task_busy() || store.loading() { return }
+            if store.file_task_busy() || store.loading() { retry = true; return }
             let (added, removed) = store.changed_elsewhere(&now);
             if added.is_empty() && removed.is_empty() { return }
             let windows: Vec<WindowHandle<Workspace>> = cx.windows().into_iter().filter_map(|w| w.downcast::<Workspace>()).collect();
@@ -340,7 +353,7 @@ pub(crate) fn follow_folder_list(cx: &mut App) {
             for k in &removed {
                 // Every window lets go of what it shows from there (saved first; the next look retries meanwhile).
                 let left: Vec<bool> = windows.iter().map(|h| h.update(cx, |w, _, cx| w.leave_folder(k, cx, |_, _, _| {})).unwrap_or(true)).collect();
-                if !left.iter().all(|l| *l) { crate::logging::write(&format!("folders.json: {k} waits for a window ({left:?})")); continue }
+                if !left.iter().all(|l| *l) { crate::logging::write(&format!("folders.json: {k} waits for a window ({left:?})")); retry = true; continue }
                 if let Err(e) = store.remove_folder(k) { crate::logging::write(&format!("folders.json: could not remove {k}: {e:#}")); }
                 gone = true;
             }

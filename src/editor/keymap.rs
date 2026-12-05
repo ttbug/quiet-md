@@ -74,6 +74,7 @@ actions!(
         AlignLeft,
         AlignCenter,
         AlignRight,
+        AlignJustify,
         MoveBlockUp,
         MoveBlockDown,
         VimCtrlR,

@@ -18,6 +18,9 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
+/// How long a caret blinks after the last thing done at it (`Editor::restart_blink`).
+const BLINK_FOR: Duration = Duration::from_secs(10);
+
 pub enum EditorEvent {
     Changed,
     /// ⌘S: write to disk now instead of waiting for the autosave debounce.
@@ -247,7 +250,7 @@ pub struct Editor {
     pub(super) below_h: f32,
     /// 放大 / 缩小's percentage and when it was shown (`zoom_badge_el`).
     pub(super) zoom_badge: Option<(u32, web_time::Instant)>,
-    /// ⌘-wheel and pinch towards the next 放大 / 缩小 step (`zoom_gesture`): a part of one step.
+    /// A pinch towards the next 放大 / 缩小 step (`zoom_gesture`): a part of one step.
     pub(super) zoom_acc: f32,
     /// 段落聚焦: the rows kept clear this frame, and the ones before with when
     /// that changed while the fade runs (`sync_lit`).
@@ -290,6 +293,8 @@ pub struct Editor {
     pub(super) cat_generation: Option<u64>,
     /// The outline's measured width, and the generation and UI font it was measured for.
     pub(super) cat_width: (Option<(u64, &'static str)>, f32),
+    /// The outline row with a formula under the pointer: its rich label takes the hover colour.
+    pub(super) cat_hover: Option<BlockId>,
     /// Headings folded in the catalogue only.
     pub(super) cat_collapsed: std::collections::HashSet<BlockId>,
     pub(super) cat_active: Option<BlockId>,
@@ -316,6 +321,8 @@ pub struct Editor {
     pub(super) drop_flash: Option<(Vec<BlockId>, web_time::Instant)>,
     /// The fold arrow turning after a click: block → start.
     pub(super) fold_anim: Option<(BlockId, web_time::Instant)>,
+    /// 放大 / 缩小 gliding to its size (`tick_zoom`).
+    pub(super) zoom_anim: Option<super::render::ZoomAnim>,
     /// Column widths easing to the document's after a column was added:
     /// grid → (widths before, start).
     pub(super) col_anim: HashMap<BlockId, (Vec<f32>, web_time::Instant)>,
@@ -326,6 +333,8 @@ pub struct Editor {
     /// The caption field holding focus this frame: it shows its source while
     /// the other captions render their inline formulas.
     pub(super) caption_editing: Option<BlockId>,
+    /// Code blocks' language buttons, window bounds as last drawn: the language menu hangs from them.
+    pub(super) lang_btns: Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>,
     pub(super) img: super::image::ImageUi,
     pub(super) cd: super::countdown::CdUi,
     pub(super) boards: super::board::BoardUi,
@@ -415,7 +424,11 @@ impl Editor {
             f.placeholder_color = theme::ta(0xbb, 0xbf, 0xc4, 1.);
             f
         });
+        let focus = cx.focus_handle().tab_stop(true);
         let mut subs = vec![
+            // the caret blinks only while it is focused in the front window (`restart_blink`)
+            cx.on_focus(&focus, window, |e, window, cx| e.restart_blink(window, cx)),
+            cx.observe_window_activation(window, |e, window, cx| { e.restart_blink(window, cx); cx.notify(); }),
             cx.subscribe_in(&number_field, window, |this, _, ev: &TextFieldEvent, window, cx| {
                 if !matches!(this.menu, Some(Menu::OrderedNumber { edit: true, .. })) { return }
                 match ev {
@@ -449,7 +462,7 @@ impl Editor {
             cx.subscribe_in(&emoji_field, window, |this, _, ev: &TextFieldEvent, window, cx| this.on_emoji_field(ev, window, cx)),
             cx.subscribe_in(&lang_field, window, |this, _, ev: &TextFieldEvent, window, cx| {
                 let Some(Menu::Lang { block, selected }) = this.menu.clone() else { return };
-                let n = menus::filter_languages(&this.lang_field.read(cx).text).len();
+                let n = menus::filter_languages(&this.lang_field.read(cx).query()).len();
                 match ev {
                     TextFieldEvent::Changed => this.menu = Some(Menu::Lang { block, selected: 0 }),
                     TextFieldEvent::Up if n > 0 => {
@@ -457,7 +470,7 @@ impl Editor {
                     }
                     TextFieldEvent::Down if n > 0 => this.menu = Some(Menu::Lang { block, selected: (selected + 1) % n }),
                     TextFieldEvent::Submit => {
-                        if let Some(l) = menus::filter_languages(&this.lang_field.read(cx).text).get(selected) {
+                        if let Some(l) = menus::filter_languages(&this.lang_field.read(cx).query()).get(selected) {
                             this.set_lang(block, l, window, cx);
                         }
                         return;
@@ -476,7 +489,7 @@ impl Editor {
         subs.extend(rm_subs);
         let mut e = Editor {
             core: Core::new(doc),
-            focus: cx.focus_handle().tab_stop(true),
+            focus: focus.clone(),
             cache: Default::default(),
             block_bounds: Default::default(),
             list: ListState::new(0, ListAlignment::Top, px(super::scrollbar::OVERDRAW)),
@@ -550,6 +563,7 @@ impl Editor {
             cat_entries: Rc::default(),
             cat_generation: None,
             cat_width: (None, 0.),
+            cat_hover: None,
             cat_collapsed: Default::default(),
             cat_active: None,
             cat_shown_active: None,
@@ -567,10 +581,12 @@ impl Editor {
             rendered_top: Cell::new(None),
             drop_flash: None,
             fold_anim: None,
+            zoom_anim: None,
             col_anim: HashMap::default(),
             tables: Default::default(),
             captions: HashMap::new(),
             caption_editing: None,
+            lang_btns: Rc::default(),
             img: super::image::ImageUi::new(window.window_handle(), cx),
             file: super::file::FileUi::new(),
             heading_orders: Default::default(),
@@ -617,21 +633,33 @@ impl Editor {
             self.blink = None;
             return;
         }
+        // #497: only a caret the user is typing at blinks, in the focused editor of the front
+        // window, and only for BLINK_FOR after the last keystroke, click or caret move (GTK's
+        // cursor-blink-timeout; Windows stops a caret after 5 s). Then, and anywhere else, it
+        // stays still and no timer runs: each blink draws the window and wakes the app twice a
+        // second. Typing, a click, focus or the window coming back starts it again.
+        if !self.blinks(window) {
+            self.blink = None;
+            return;
+        }
+        let since = web_time::Instant::now();
         self.blink = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
-                let ok = this.update_in(cx, |e, window, cx| {
-                    if e.focus.is_focused(window) {
-                        e.caret_visible = !e.caret_visible;
-                        cx.notify();
-                    }
+                let go_on = this.update_in(cx, |e, window, cx| {
+                    let on = e.blinks(window) && since.elapsed() < BLINK_FOR;
+                    e.caret_visible = !e.caret_visible || !on;
+                    cx.notify();
+                    on
                 });
-                if ok.is_err() {
+                if !go_on.unwrap_or(false) {
                     break;
                 }
             }
         }));
     }
+
+    fn blinks(&self, window: &Window) -> bool { window.is_window_active() && self.focus.is_focused(window) }
 
     /// Markdown parsing allocates fresh block ids. Prefer the same paragraph
     /// near its old position, then fall back to that position in the new file.
@@ -1460,17 +1488,30 @@ impl Editor {
     }
 
     pub fn align(&mut self, a: Align, window: &mut Window, cx: &mut Context<Self>) {
-        // A Markdown file keeps alignment only as a table column's.
+        // A Markdown file keeps alignment only as a table column's, which
+        // has no justified form.
         if self.markdown {
-            if self.core.cell_sel.is_some() || self.core.cell_of(self.core.sel.head.block).is_some() {
+            if a != Align::Justify && (self.core.cell_sel.is_some() || self.core.cell_of(self.core.sel.head.block).is_some()) {
                 self.core.table_align_columns(a);
                 self.changed(window, cx);
             }
             return;
         }
-        let ids = self.core.selected_blocks();
+        let mut ids = self.core.selected_blocks();
+        if a == Align::Justify {
+            ids.retain(|id| self.justify_allowed(*id));
+            if ids.is_empty() {
+                return;
+            }
+        }
         self.core.set_align(&ids, a);
         self.changed(window, cx);
+    }
+
+    /// 两端对齐只作用于正文段落：与菜单里出现该入口的块型一致（标题、
+    /// 文档标题、表格单元格与引用容器跳过）。
+    fn justify_allowed(&self, id: BlockId) -> bool {
+        menus::justify_offered(&self.core, id)
     }
 
     pub fn current_align(&self) -> Align {
@@ -2022,6 +2063,23 @@ impl Editor {
         self.changed(window, cx);
     }
 
+    /// 全文首行缩进 (文档 menu): every plain paragraph in one undo step.
+    pub fn indent_all_paragraphs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return self.read_only_toast(cx);
+        }
+        let n = self.core.indent_all_paragraphs();
+        if n > 0 {
+            self.changed_preserving_viewport(window, cx);
+            let msg = crate::localized_count!(n, "已为 {} 段正文添加首行缩进", "Indented {} paragraph", "Indented {} paragraphs", n);
+            self.toast_kind(crate::editor_ui::ToastKind::Success, &msg, cx);
+        } else if self.core.para_indent_count() > 0 {
+            self.toast_kind(crate::editor_ui::ToastKind::Info, crate::settings::tr("所有正文段落已有首行缩进", "All paragraphs are already indented"), cx);
+        } else {
+            self.toast_kind(crate::editor_ui::ToastKind::Info, crate::settings::tr("文档中没有可缩进的正文段落", "No paragraphs to indent in this document"), cx);
+        }
+    }
+
     fn on_tab(&mut self, _: &k::Tab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard(window, cx) {
             return;
@@ -2488,6 +2546,12 @@ impl Editor {
         }
     }
 
+    fn on_align_justify(&mut self, _: &k::AlignJustify, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard(window, cx) {
+            self.align(Align::Justify, window, cx);
+        }
+    }
+
     fn move_block_by(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.core.selected_blocks();
         let (Some(first), Some(last)) = (ids.first().copied(), ids.last().copied()) else { return };
@@ -2599,6 +2663,7 @@ impl Editor {
             .on_action(guard(cx, Self::on_align_left))
             .on_action(guard(cx, Self::on_align_center))
             .on_action(guard(cx, Self::on_align_right))
+            .on_action(guard(cx, Self::on_align_justify))
             .on_action(guard(cx, Self::on_move_block_up))
             .on_action(guard(cx, Self::on_move_block_down))
     }
@@ -3049,7 +3114,11 @@ impl Editor {
                 self.core.select_block(block);
                 self.core.outdent();
             }
-            BlockAct::Align(a) => self.core.set_align(&[block], a),
+            BlockAct::Align(a) => {
+                if a != Align::Justify || self.justify_allowed(block) {
+                    self.core.set_align(&[block], a);
+                }
+            }
             BlockAct::Turn(kind) => {
                 let kind = match kind {
                     BlockKind::Code { .. } => menus::code_block(&self.last_lang),

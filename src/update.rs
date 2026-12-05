@@ -94,6 +94,7 @@ fn set(state: State, cx: &mut App) {
 
 /// How often the automatic check runs.
 const EVERY: Duration = Duration::from_secs(12 * 3600);
+const LOOK_EVERY: Duration = Duration::from_secs(300);
 
 /// The wait before trying again after `failures` failed checks or downloads
 /// in a row: 10 minutes, then longer, at most the usual 12h.
@@ -110,11 +111,13 @@ pub fn init(cx: &mut App) {
         let Some((m, path)) = staged.await else { return };
         cx.update(|cx| if matches!(state(cx), State::Idle | State::Current) && !cx.global::<Updater>().busy { set(State::Ready(m, path), cx) });
     }).detach();
+    // #497: both are due every ten minutes at the soonest (`backoff`, POLICY_RETRY), so a look every
+    // five is enough; coming forward also looks (`check_if_stale`).
     cx.spawn(async |cx| {
         cx.background_executor().timer(Duration::from_secs(10)).await;
         loop {
             cx.update(|cx| if crate::settings::prefs().auto_update && due(cx) { check(false, cx) });
-            cx.background_executor().timer(Duration::from_secs(60)).await;
+            cx.background_executor().timer(LOOK_EVERY).await;
         }
     }).detach();
     #[cfg(target_os = "macos")]
@@ -124,7 +127,7 @@ pub fn init(cx: &mut App) {
         cx.background_executor().timer(Duration::from_secs(3)).await;
         loop {
             cx.update(|cx| if policy_due(cx) { check_policy(cx) });
-            cx.background_executor().timer(Duration::from_secs(60)).await;
+            cx.background_executor().timer(LOOK_EVERY).await;
         }
     }).detach();
 }

@@ -132,6 +132,7 @@ fn parse_align(e: &Element) -> Align {
     match e.attr("align") {
         Some("center") => Align::Center,
         Some("right") => Align::Right,
+        Some("justify") => Align::Justify,
         _ => Align::Left,
     }
 }
@@ -773,6 +774,7 @@ fn align_attr(a: Align) -> &'static str {
         Align::Left => "",
         Align::Center => " align=\"center\"",
         Align::Right => " align=\"right\"",
+        Align::Justify => " align=\"justify\"",
     }
 }
 
@@ -955,6 +957,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 Align::Left => " align=\"left\"",
                 Align::Center => " align=\"center\"",
                 Align::Right => " align=\"right\"",
+                Align::Justify => " align=\"justify\"",
             });
             s.push_str("/>\n");
         }
@@ -1487,6 +1490,17 @@ mod tests {
         };
         for v in ["top", "center", "middle", "bottom"] { assert_eq!(cell(v).as_deref(), Some(v)); }
         for v in ["x;background:url(//e.x)", "middle&quot; onclick=&quot;x", "Middle", ""] { assert_eq!(cell(v), None, "{v}"); }
+    }
+
+    #[test]
+    fn justify_alignment_round_trips_and_unknown_values_read_as_left() {
+        let doc = parse("<title>T</title><p align=\"justify\">两端对齐</p>").unwrap();
+        assert_eq!(doc.blocks[0].align, Align::Justify);
+        let out = serialize(&doc);
+        assert!(out.contains("<p align=\"justify\">"), "{out}");
+        let unknown = parse("<title>T</title><p align=\"middle\">两端对齐</p>").unwrap();
+        assert_eq!(unknown.blocks[0].align, Align::Left);
+        assert!(!serialize(&unknown).contains("middle"));
     }
 
     /// Every block kind, in the canonical saved form: loading and saving it changes nothing.

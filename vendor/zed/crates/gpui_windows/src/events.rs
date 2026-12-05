@@ -267,6 +267,7 @@ impl WindowsWindowInner {
             self.state
                 .invalidate_devices
                 .store(true, std::sync::atomic::Ordering::Release);
+            wake_vsync();
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
@@ -1322,6 +1323,8 @@ impl WindowsWindowInner {
     // update completes, as activation does. The state is read at delivery so
     // a burst of messages collapses to the final value.
     fn report_visibility(self: &Rc<Self>) {
+        // quiet.md: a window shown again may want frames the vsync thread slept through.
+        wake_vsync();
         if self.state.last_visibility.get().is_none() {
             return;
         }
@@ -1393,6 +1396,8 @@ impl WindowsWindowInner {
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
         self.state.direct_manipulation.on_pointer_hit_test(wparam);
+        // quiet.md: frames read the gesture that may start here (see `draw_window`).
+        want_frame(&self.state.frame_wanted);
         None
     }
 
@@ -1406,15 +1411,23 @@ impl WindowsWindowInner {
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
             // loop until the in-progress draw unwinds. The vsync thread
-            // re-invalidates every window on each vsync (see
-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
+            // re-invalidates the window on the next vsync (quiet.md: it
+            // still wants a frame), so the deferred frame still gets drawn,
             // at most one vsync late.
+            want_frame(&self.state.frame_wanted);
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
+        // quiet.md: served; GPUI wakes the frame source again if it needs another frame.
+        self.state.frame_wanted.store(false, std::sync::atomic::Ordering::Release);
 
         self.state.direct_manipulation.update();
+        // quiet.md: a touchpad gesture is read once a frame (`update` above), for as long as
+        // it runs, its inertia included.
+        if self.state.direct_manipulation.is_active() {
+            want_frame(&self.state.frame_wanted);
+        }
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {

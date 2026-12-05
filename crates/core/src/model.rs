@@ -403,6 +403,7 @@ pub enum Align {
     Left,
     Center,
     Right,
+    Justify,
 }
 
 #[derive(Clone, Debug, PartialEq)]

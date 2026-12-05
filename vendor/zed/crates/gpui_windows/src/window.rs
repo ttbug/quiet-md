@@ -55,6 +55,8 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub frame_signal: Arc<PlatformFrameSignal>,
+    /// quiet.md: the vsync thread invalidates the window only while this is set (`want_frame`).
+    pub frame_wanted: Arc<AtomicBool>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -174,6 +176,7 @@ impl WindowsWindowState {
             min_size: Cell::new(min_size),
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            frame_wanted: Arc::new(AtomicBool::new(true)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -1032,6 +1035,16 @@ impl PlatformWindow for WindowsWindow {
             .callbacks
             .appearance_changed
             .set(Some(callback));
+    }
+
+    // quiet.md: the vsync thread sleeps until a window wants a frame (see `want_frame`).
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let wanted = self.state.frame_wanted.clone();
+        Some(Rc::new(move || want_frame(&wanted)))
+    }
+
+    fn schedule_frame(&self) {
+        want_frame(&self.state.frame_wanted);
     }
 
     fn draw(&self, scene: &Scene) {

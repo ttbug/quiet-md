@@ -360,6 +360,10 @@ impl Snapshot {
 /// The object replacement character standing for an equation.
 pub const EQUATION: &str = "\u{fffc}";
 
+/// A plain paragraph's first-line indent: two full-width spaces kept as body
+/// text, so Markdown, reading mode and export all show the same thing.
+pub const PARA_INDENT: &str = "\u{3000}\u{3000}";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditKind {
     Typing,
@@ -440,6 +444,9 @@ pub struct Core {
     /// Backspace at the start of the body merges the first paragraph into the
     /// title and moves the caret there (设置 › 退格键回到标题).
     pub backspace_to_title: bool,
+    /// A Markdown file: shortcuts for what only DocxXML keeps (heading
+    /// auto-numbering) leave the typed text as it is.
+    pub markdown: bool,
     /// Where the caret last typed between a `$` / `$$` pair (#69): the pair
     /// becomes an equation once the caret leaves it (`equation_on_leave`).
     typed_in_equation: Option<Pos>,
@@ -480,6 +487,7 @@ impl Core {
             path_misses: Cell::new((0, 1)),
             notice: None,
             backspace_to_title: false,
+            markdown: false,
             typed_in_equation: None,
             group: EditGroup(None),
         }
@@ -1880,6 +1888,67 @@ impl Core {
         true
     }
 
+    /// Whether 全文首行缩进 indents a paragraph (two full-width spaces): a
+    /// plain paragraph outside table cells, quotes, callouts and list items.
+    pub fn para_indent_scope(&self, id: BlockId) -> bool {
+        if id == TITLE || !matches!(self.kind_of(id), Some(BlockKind::Text)) || self.is_in_table(id) {
+            return false;
+        }
+        let Some(p) = self.path(id) else { return false };
+        (1..p.len()).all(|n| {
+            block_at(&self.doc.blocks, &p[..n]).is_some_and(|b| {
+                !matches!(b.kind, BlockKind::Quote | BlockKind::Callout { .. }) && !b.kind.is_list()
+            })
+        })
+    }
+
+    /// How many plain paragraphs the 全文首行缩进 action applies to.
+    pub fn para_indent_count(&self) -> usize {
+        let mut n = 0;
+        self.doc.for_each_block(|b| {
+            if matches!(b.kind, BlockKind::Text) && !b.text.text.is_empty() && self.para_indent_scope(b.id) {
+                n += 1;
+            }
+        });
+        n
+    }
+
+    /// 全文首行缩进: every plain paragraph outside table cells, quotes,
+    /// callouts and lists gets the first-line indent once, as one undo step;
+    /// returns how many changed. An empty paragraph has no first line to
+    /// indent and keeps its place.
+    pub fn indent_all_paragraphs(&mut self) -> usize {
+        let mut ids = vec![];
+        self.doc.for_each_block(|b| {
+            if matches!(b.kind, BlockKind::Text) && !b.text.text.is_empty() && self.para_indent_scope(b.id) {
+                ids.push(b.id);
+            }
+        });
+        let todo: Vec<BlockId> = ids
+            .into_iter()
+            .filter(|id| self.text_of(*id).is_some_and(|t| !t.text.starts_with(PARA_INDENT)))
+            .collect();
+        if todo.is_empty() {
+            return 0;
+        }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        for id in &todo {
+            let Some(marks) = self.text_of(*id).map(|t| t.marks_at(0)) else { continue };
+            if let Some(text) = self.text_mut(*id) {
+                text.insert_plain(0, PARA_INDENT, marks);
+            }
+        }
+        // The indent moves the characters after it right; keep the selection on
+        // its own characters (the fuzz test caught it going off the text).
+        for p in [&mut self.sel.anchor, &mut self.sel.head] {
+            if todo.contains(&p.block) && p.offset > 0 {
+                p.offset += PARA_INDENT.len();
+            }
+        }
+        todo.len()
+    }
+
     /// Numbering is scoped to siblings, including lists inside cells and containers.
     pub fn ordered_number_options(&self, id: BlockId) -> Option<(u32, Option<u32>)> {
         let path = self.path(id)?;
@@ -3093,11 +3162,23 @@ impl Core {
             && num.bytes().all(|c| c.is_ascii_digit())
         {
             let n: u32 = num.parse().ok()?;
-            // On a heading, "1. " switches on heading auto-numbering instead.
+            // On a heading, "1. " switches on heading auto-numbering instead
+            // (not in Markdown, which can't keep it).
             if let BlockKind::Heading { level, .. } = cur {
-                return Some(BlockKind::Heading { level: *level, seq_auto: true });
+                return (!self.markdown).then_some(BlockKind::Heading { level: *level, seq_auto: true });
             }
             return Some(BlockKind::Ordered { seq: (n != 1).then_some(n) });
+        }
+        // "1.1. ", "1.1.1. " … on a heading switch auto-numbering on too and
+        // keep the heading's level; the depth comes from the levels the page
+        // uses, so missing outer headings fall back to its highest level.
+        if let BlockKind::Heading { level, .. } = cur
+            && !self.markdown
+            && let Some(num) = body.strip_suffix('.').or_else(|| body.strip_suffix('。'))
+            && num.contains('.')
+            && num.split('.').all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+        {
+            return Some(BlockKind::Heading { level: *level, seq_auto: true });
         }
         if let Some(lang) = body.strip_prefix("```") {
             return code(lang);
@@ -3179,7 +3260,8 @@ impl Core {
         }
         let Some(t) = self.text_of(p.block) else { return false };
         let Some(before) = t.text[..p.offset].strip_suffix(' ') else { return false };
-        let start = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        // after the last space, which may be wider than a byte (U+3000)
+        let start = before.char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
         let word = before[start..].trim_end_matches(|c: char| ".,;:!?)]}'\"。，；：！？）】、".contains(c));
         let lower = word.to_ascii_lowercase();
         let rest = ["https://", "http://", "www."].iter().find_map(|s| lower.strip_prefix(s));
@@ -3816,6 +3898,83 @@ mod tests {
 
     fn id(c: &Core, n: usize) -> BlockId {
         c.units()[n].id
+    }
+
+    #[test]
+    fn paragraph_indent_skips_non_body_and_container_paragraphs() {
+        let mut c = doc(
+            "<title>T</title><h1>h</h1><ul><li>l<p>list child</p></li></ul>\
+             <blockquote><p>q</p></blockquote>\
+             <callout><p>c</p></callout><pre lang=\"plaintext\"><code>x</code></pre>\
+             <table><tr><td><p>cell</p></td></tr></table><p>正文</p>",
+        );
+        let list_child = c.block_order(false).into_iter().find(|id| c.text_of(*id).is_some_and(|t| t.text == "list child")).unwrap();
+        assert!(matches!(c.kind_of(list_child), Some(BlockKind::Text)));
+        assert!(!c.para_indent_scope(list_child));
+        let body = c.block_order(false).into_iter().last().unwrap();
+        for id in c.block_order(false) {
+            assert_eq!(c.para_indent_scope(id), id == body);
+        }
+        // Only the plain paragraph at the end takes the indent.
+        assert_eq!(c.indent_all_paragraphs(), 1);
+        assert_eq!(xml(&c).matches(PARA_INDENT).count(), 1, "{}", xml(&c));
+        assert!(xml(&c).ends_with(&format!("<p>{PARA_INDENT}正文</p>\n")), "{}", xml(&c));
+        // Typing right after the indent keeps the paragraph's styling.
+        let mut c = doc("<title>T</title><p><b>粗</b>正文</p>");
+        let p = id(&c, 1);
+        assert_eq!(c.indent_all_paragraphs(), 1);
+        c.sel = Selection::caret(Pos::new(p, PARA_INDENT.len()));
+        c.insert_text("新");
+        let t = c.text_of(p).unwrap();
+        assert_eq!(t.text, format!("{PARA_INDENT}新粗正文"));
+        let bold_at = |off: usize| t.spans().find(|(r, _)| r.contains(&off)).is_some_and(|(_, m)| m.bold);
+        assert!(bold_at(PARA_INDENT.len()));
+        assert!(bold_at(PARA_INDENT.len() + "新".len()));
+    }
+
+    #[test]
+    fn paragraph_indent_survives_markdown_round_trip() {
+        let mut c = doc("<title>T</title><p>第一行</p>");
+        assert_eq!(c.indent_all_paragraphs(), 1);
+        let saved = crate::markdown::write_file(&c.doc, "", None);
+        assert!(saved.contains(&format!("{PARA_INDENT}第一行")), "{saved}");
+        let again = crate::markdown::parse_file(&saved, "T", None);
+        assert_eq!(again.blocks[0].text.text, format!("{PARA_INDENT}第一行"));
+    }
+
+    #[test]
+    fn indent_all_paragraphs_is_one_undo_step() {
+        let mut c = doc(
+            "<title>T</title>\
+             <p>一</p>\
+             <p>\u{3000}\u{3000}二</p>\
+             <h1>标题</h1>\
+             <ul><li>列表项<p>列表里的段落</p></li></ul>\
+             <blockquote><p>引用</p></blockquote>\
+             <callout><p>高亮块</p></callout>\
+             <table><tr><td><p>格</p></td></tr></table>\
+             <pre lang=\"plaintext\"><code>f()</code></pre>",
+        );
+        let before = xml(&c);
+        assert_eq!(c.para_indent_count(), 2, "只有两句普通正文在范围内");
+        // A selection inside an indented paragraph moves with its characters.
+        c.sel = Selection { anchor: Pos::new(id(&c, 1), 0), head: Pos::new(id(&c, 1), 3) };
+        assert_eq!(c.indent_all_paragraphs(), 1, "已缩进的那句不重复补");
+        assert_eq!(c.sel, Selection { anchor: Pos::new(id(&c, 1), 0), head: Pos::new(id(&c, 1), 3 + PARA_INDENT.len()) });
+        assert_eq!(c.indent_all_paragraphs(), 0);
+        let mut texts = vec![];
+        c.doc.for_each_block(|b| {
+            if !b.text.text.is_empty() {
+                texts.push(b.text.text.clone());
+            }
+        });
+        let has = |s: &str| texts.iter().any(|t| t.as_str() == s);
+        assert!(has("\u{3000}\u{3000}一"), "{texts:?}");
+        assert!(has("\u{3000}\u{3000}二"), "{texts:?}");
+        assert!(has("列表项") && has("列表里的段落") && has("引用") && has("高亮块") && has("格"), "{texts:?}");
+        assert!(c.undo());
+        assert_eq!(xml(&c), before, "一次撤销退回全文缩进");
+        assert!(!c.undo());
     }
 
     /// 右键: a click inside the selection keeps it, one outside replaces it.
@@ -4882,6 +5041,73 @@ mod tests {
         assert!(matches!(c.kind_of(b), Some(BlockKind::Heading { level: 2, seq_auto: false })));
         typed(&mut c, "1. ");
         assert!(matches!(c.kind_of(b), Some(BlockKind::Heading { level: 2, seq_auto: true })));
+    }
+
+    /// "1.1. ", "1.1.1. " … at a heading's start switch auto-numbering on at
+    /// any depth, keep the level and the text; elsewhere the prefix stays.
+    #[test]
+    fn multilevel_heading_shortcuts() {
+        for (level, prefix) in [(2u8, "1.1. "), (3, "1.1.1. "), (4, "1.1.1.1. "), (2, "1.1。 "), (2, "1．1． ")] {
+            let mut c = doc(&format!("<title>T</title><h{level}>内容</h{level}>"));
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, 0));
+            typed(&mut c, prefix);
+            assert!(matches!(c.kind_of(b), Some(BlockKind::Heading { level: l, seq_auto: true }) if *l == level), "{prefix:?}");
+            assert_eq!(c.text_of(b).unwrap().text, "内容");
+            assert!(c.undo());
+            assert!(matches!(c.kind_of(b), Some(BlockKind::Heading { seq_auto: false, .. })));
+            assert_eq!(c.text_of(b).unwrap().text, format!("{prefix}内容"), "{prefix:?}");
+            assert!(c.undo());
+            assert_eq!(c.text_of(b).unwrap().text, "内容");
+        }
+        // Only headings trigger; a body paragraph keeps the prefix as typed.
+        for prefix in ["1.1. ", "1.1.1. ", "1..1. ", "1.1 ", "1.1.2 "] {
+            let mut c = doc("<title>T</title><p></p>");
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, 0));
+            typed(&mut c, prefix);
+            assert!(matches!(c.kind_of(b), Some(BlockKind::Text)), "{prefix:?}");
+            assert_eq!(c.text_of(b).unwrap().text, prefix);
+        }
+        // The single-level "1. " still turns a heading's numbering on.
+        let mut c = doc("<title>T</title><h2></h2>");
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        typed(&mut c, "1. ");
+        assert!(matches!(c.kind_of(b), Some(BlockKind::Heading { level: 2, seq_auto: true })));
+    }
+
+    /// Markdown can't keep heading auto-numbering, so there "1. " and "1.1. "
+    /// stay as typed.
+    #[test]
+    fn markdown_headings_keep_typed_numbers() {
+        for prefix in ["1. ", "1.1. "] {
+            let mut c = doc("<title>T</title><h2></h2>");
+            c.markdown = true;
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, 0));
+            typed(&mut c, prefix);
+            assert!(matches!(c.kind_of(b), Some(BlockKind::Heading { level: 2, seq_auto: false })), "{prefix:?}");
+            assert_eq!(c.text_of(b).unwrap().text, prefix);
+        }
+    }
+
+    /// The numbers fall back to the highest heading level the page uses: one
+    /// auto-numbered h3 is "1.", while h2 + h4 are "1." and "1.1".
+    #[test]
+    fn multilevel_numbering_falls_back_to_the_used_levels() {
+        let mut c = doc("<title>T</title><h3></h3>");
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        typed(&mut c, "1.1. ");
+        assert_eq!(heading_orders(&c.doc.blocks).get(&b).map(String::as_str), Some("1."));
+        let mut c = doc("<title>T</title><h2 seq=\"auto\"></h2><h4></h4>");
+        let ids: Vec<BlockId> = c.block_order(false).into_iter().filter(|id| matches!(c.kind_of(*id), Some(BlockKind::Heading { .. }))).collect();
+        c.sel = Selection::caret(Pos::new(ids[1], 0));
+        typed(&mut c, "1.1.1. ");
+        let orders = heading_orders(&c.doc.blocks);
+        assert_eq!(orders.get(&ids[0]).map(String::as_str), Some("1."));
+        assert_eq!(orders.get(&ids[1]).map(String::as_str), Some("1.1"), "{orders:?}");
     }
 
     #[test]
