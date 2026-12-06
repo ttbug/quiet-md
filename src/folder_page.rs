@@ -17,6 +17,7 @@ use crate::editor::image::picture;
 use crate::theme::Theme;
 use crate::trash::{empty_state, list_header_text, row_hover, row_line};
 use crate::design::{MenuItem, MenuSeparator, Popover};
+use crate::design::Pointer;
 use crate::ui::{ROW_RADIUS, icon, ui_text};
 use gpui::{prelude::FluentBuilder, *};
 use std::cell::RefCell;
@@ -589,6 +590,8 @@ pub struct FolderPage {
     /// The list row under the pointer (its element id), so the hairlines on
     /// both sides of it hide (`ui::row_line`); the trash list shares it.
     pub(crate) list_hover: Option<SharedString>,
+    /// 瀑布流 (`masonry`): its scroll, springs, pictures and viewer.
+    pub(crate) masonry: crate::masonry::Masonry,
 }
 
 struct Level { key: (u64, u64), parent: Option<String>, order: Order, entries: Rc<Vec<Entry>> }
@@ -621,6 +624,7 @@ impl Default for FolderPage {
             folders: Default::default(),
             level: Default::default(),
             list_hover: None,
+            masonry: Default::default(),
         }
     }
 }
@@ -788,6 +792,22 @@ thread_local! {
     static HELD: RefCell<(u64, HashMap<String, (Option<String>, u64)>)> = Default::default();
 }
 
+/// `level_of`, made once for the windows that show the same rows (entries.rs): a folder of
+/// 15,000 pages is a dozen MB of cards a window. Held while some window holds it.
+fn shared_level(rows: &std::sync::Arc<Vec<Entry>>, parent: Option<&str>, order: Order) -> Rc<Vec<Entry>> {
+    type Made = (std::sync::Weak<Vec<Entry>>, u64, Option<String>, Order, std::rc::Weak<Vec<Entry>>);
+    thread_local! { static LEVELS: std::cell::RefCell<Vec<Made>> = const { std::cell::RefCell::new(vec![]) }; }
+    let held = held_generation();
+    LEVELS.with_borrow_mut(|made| {
+        made.retain(|m| m.0.strong_count() > 0 && m.4.strong_count() > 0);
+        let same = |m: &&Made| m.1 == held && m.3 == order && m.2.as_deref() == parent && std::ptr::eq(m.0.as_ptr(), std::sync::Arc::as_ptr(rows));
+        if let Some(level) = made.iter().find(same).and_then(|m| m.4.upgrade()) { return level }
+        let level = Rc::new(level_of(rows, parent, order));
+        made.push((std::sync::Arc::downgrade(rows), held, parent.map(str::to_string), order, Rc::downgrade(&level)));
+        level
+    })
+}
+
 /// Bumps whenever `HELD` changes, so the cached orders (`Level`, the sidebar's rows) are redone.
 pub(crate) fn held_generation() -> u64 { HELD.with_borrow(|h| h.0) }
 
@@ -855,7 +875,7 @@ impl Workspace {
         let (key, order) = (self.list_key(), self.level_order(parent));
         let mut level = self.folder_page.level.borrow_mut();
         if let Some(l) = level.as_ref().filter(|l| l.key == key && l.order == order && l.parent.as_deref() == parent) { return l.entries.clone(); }
-        let entries = Rc::new(level_of(&self.entries, parent, order));
+        let entries = shared_level(&self.entries.shared(), parent, order);
         *level = Some(Level { key, parent: parent.map(str::to_string), order, entries: entries.clone() });
         entries
     }
@@ -913,7 +933,7 @@ impl Workspace {
             .line_height(px(24.))
             .text_color(if sorted { Theme::text() } else { list_header_text() })
             .when(sorted, |d| d.font_weight(FontWeight::SEMIBOLD))
-            .when(on.is_some(), |d| d.cursor_default().hover(|s| s.bg(Theme::fill_hover())))
+            .when(on.is_some(), |d| d.cursor_control().hover(|s| s.bg(Theme::fill_hover())))
             .child(crate::settings::label(label))
             .when(sorted, |d| d.child(sort_glyph(dir, 12.)))
             .when_some(on, |d, field| d.on_click(cx.listener(move |w, _, _, cx| w.sort_open_folder(field, cx))))
@@ -1193,6 +1213,7 @@ impl Workspace {
     pub(crate) fn reset_folder_scroll(&self) {
         self.folder_page.folder_grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.folder_page.folder_list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.folder_page.masonry.scroll.set_offset(point(px(0.), px(0.)));
     }
 
     /// The folder pages' view and sort order are remembered (`settings.json`).
@@ -1308,7 +1329,7 @@ impl Workspace {
                     .hover(row_hover)
                     .on_hover(cx.listener(move |w, on: &bool, _, cx| if w.folder_page.hover_row(&key, *on) { cx.notify() }))
                     .when(menu_on, |d| d.bg(Theme::fill_hover()).rounded(px(ROW_RADIUS)))
-                    .on_click(cx.listener(move |w, _, window, cx| w.card_click(&id, window, cx)))
+                    .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| if ev.modifiers().secondary(cx) && w.batch.is_none() { w.open_in_new_tab(&id, false, window, cx) } else { w.card_click(&id, window, cx) }))
                     .when(check.is_none(), |d| d.on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
@@ -1342,7 +1363,7 @@ impl Workspace {
 
     pub(crate) fn render_page_grid(&self, entries: &Rc<Vec<Entry>>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let grid_scroll = &self.folder_page.folder_grid_scroll;
-        let main_w = f32::from(window.viewport_size().width) - if self.sidebar_open { self.sidebar_w(window) } else { 0. };
+        let main_w = self.pane_w(window);
         let avail = (main_w - 48.).max(1.);
         let entries = entries.clone();
         let mixed = entries.iter().any(|e| e.meta.folder.is_some() && e.note.is_none());
@@ -1433,7 +1454,10 @@ impl Workspace {
             }
     }
 
-    pub(crate) fn render_doc_card(&self, e: &Entry, card_h: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_doc_card(&self, e: &Entry, card_h: f32, cx: &mut Context<Self>) -> AnyElement { self.render_doc_card_with(e, card_h, true, cx) }
+
+    /// `drag`: pressed, it starts a drag (not in a 瀑布流, whose order is the sort's).
+    pub(crate) fn render_doc_card_with(&self, e: &Entry, card_h: f32, drag: bool, cx: &mut Context<Self>) -> AnyElement {
             const RING: f32 = 3.;
             let id = e.id.clone();
             let id2 = e.id.clone();
@@ -1454,17 +1478,17 @@ impl Workspace {
             }
                 div()
                     .id(SharedString::from(format!("page-card-{}", e.id)))
-                    .when(check.is_none(), |d| d.on_mouse_down(MouseButton::Left, cx.listener(move |w, ev: &MouseDownEvent, _, cx| w.arm_card_drag(&arm, ev.position, cx))))
+                    .when(check.is_none() && drag, |d| d.on_mouse_down(MouseButton::Left, cx.listener(move |w, ev: &MouseDownEvent, _, cx| w.arm_card_drag(&arm, ev.position, cx))))
                     .child(self.record_card(&e.id)).children(crate::devtools::anchor_probe(format!("card:{}", display_title(&e.title))))
                     .when(check.is_none(), |d| d.child(self.doc_card_hold(&e.id, cx)))
                     .w_full().min_w_0().h(px(card_h)).relative().group("page-card")
                     .flex_none()
                     // A loose sheet on a folder page: squircle corners, a 0.5pt
                     // hairline and the faintest lift; hover darkens the hairline.
-                    .cursor_default()
+                    .cursor_control()
                     // Inset as the folder card's shadow box is (6 a side, 10 from the top).
                     .child(div().absolute().left(px(6.)).right(px(6.)).top(px(10.)).bottom_0().rounded(px(radius * 0.6)).shadow(crate::design::shadow::sheet()))
-                    .on_click(cx.listener(move |w, _, window, cx| w.card_click(&id, window, cx)))
+                    .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| if ev.modifiers().secondary(cx) && w.batch.is_none() { w.open_in_new_tab(&id, false, window, cx) } else { w.card_click(&id, window, cx) }))
                     .when(check.is_none(), |d| d.on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |w, ev: &MouseDownEvent, _, cx| {

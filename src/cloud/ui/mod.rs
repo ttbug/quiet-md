@@ -10,7 +10,9 @@
 //! computer, the cloud.
 
 pub mod conflict;
+pub mod email;
 pub mod mobile;
+pub mod own;
 pub mod page;
 pub mod sidebar;
 
@@ -27,7 +29,11 @@ use std::rc::Rc;
 pub enum Act {
     SignIn,
     SignInApple,
-    /// Add a way to sign in to the account (`google`, `apple`): its page or sheet, then the service.
+    /// A code sent to the email (the app's dialog; app.quiet.md's page on the web).
+    SignInEmail,
+    /// Sign in again after the session ran out, the way the account signed in (Google when unknown).
+    SignInAgain,
+    /// Add a way to sign in to the account (`google`, `apple`, `email`): its page, sheet or dialog, then the service.
     AddSignIn(String),
     /// Stop waiting for the one being added.
     CancelAdd,
@@ -41,6 +47,16 @@ pub enum Act {
     SignOutDevice(String),
     /// Settings › Sync, where the account's space is (from a folder's full-space message).
     ManageAccount,
+    /// 管理空间: where the account's space goes, by folder.
+    ManageSpace,
+    /// Ask, then clear a cloud folder's version history (library id, name, the bytes it holds).
+    ClearHistory(String, String, u64),
+    /// Ask, then delete a folder removed from the cloud for good (library id, name).
+    PurgeLibrary(String, String),
+    /// Ask, then empty a top-level folder's 回收站 (key, name); its unused assets are checked after.
+    EmptyTrashOf(String, String),
+    /// A top-level folder's 检查未使用资源 (key).
+    CheckUnused(String),
     /// Bring back a folder removed from the cloud (library id).
     Restore(String),
     /// Pack every folder in the cloud into a zip (true: with version history).
@@ -69,6 +85,25 @@ pub enum Act {
     Reveal(String, String),
     /// Get the new version of Quiet.
     Update,
+    /// Sync with Quiet's service (its account).
+    UseOfficial,
+    /// Sync with a server of one's own: the one connected before, or connecting to or deploying one.
+    UseOwn,
+    /// Connect with the link in the box.
+    Connect,
+    /// Connect with this link (one offered from outside, the person said yes).
+    ConnectTo(String),
+    /// Cloudflare's page that makes a token with the permissions deploying needs.
+    OpenTokenPage,
+    /// Deploy with the token (and domain) in the boxes.
+    Deploy,
+    /// A one-time link and QR code for another device.
+    PairDevice,
+    /// Ask, then make a new server key.
+    RotateKey,
+    UpgradeServer,
+    /// Close a link shown or a failure.
+    DismissSetup,
 }
 
 /// Where a piece sends its acts.
@@ -164,7 +199,7 @@ pub fn reason(f: &FolderSync, r: &Reason, quota: Option<u64>) -> (String, Vec<Fi
                 [(p, _)] => crate::localized_format!("「{}」超过 1 GB，没有上传；其他文件照常同步。", "“{}” is larger than 1 GB and isn’t uploaded; everything else syncs.", file_name(p)),
                 _ => crate::localized_count!(files.len(), "{} 个文件超过 1 GB，没有上传；其他文件照常同步。", "{} file is larger than 1 GB and isn’t uploaded; everything else syncs.", "{} files are larger than 1 GB and aren’t uploaded; everything else syncs.", files.len()),
             },
-            files.first().map(|(p, _)| fix(crate::local_folders::show_in_files(), Act::Reveal(key.clone(), p.clone()), false)).into_iter().collect(),
+            files.first().filter(|_| crate::local_folders::can_reveal()).map(|(p, _)| fix(crate::local_folders::show_in_files(), Act::Reveal(key.clone(), p.clone()), false)).into_iter().collect(),
         ),
         Reason::BadNames { files } => (
             match files.as_slice() {
@@ -235,6 +270,13 @@ impl Workspace {
         match act {
             Act::SignIn => Cloud::sign_in(cx),
             Act::SignInApple => Cloud::sign_in_apple(cx),
+            Act::SignInEmail => if crate::cloud::web_client() { Cloud::sign_in_with(crate::cloud::Provider::Email, cx) } else { self.open_email_login(false, window, cx) },
+            Act::SignInAgain => match Cloud::status(cx).sign_ins.first().map(|m| m.provider.clone()).as_deref() {
+                Some("apple") => Cloud::sign_in_apple(cx),
+                Some("email") => return self.cloud_act(Act::SignInEmail, window, cx),
+                _ => Cloud::sign_in(cx),
+            },
+            Act::AddSignIn(p) if p == "email" && !crate::cloud::web_client() => self.open_email_login(true, window, cx),
             Act::AddSignIn(p) => if let Some(p) = crate::cloud::Provider::parse(&p) { Cloud::add_sign_in(p, cx) },
             Act::CancelAdd => Cloud::cancel_add(cx),
             Act::RemoveSignIn(p) => Cloud::remove_sign_in(&p, cx),
@@ -242,7 +284,15 @@ impl Workspace {
             Act::SignOut => Cloud::sign_out(cx),
             Act::SignOutEverywhere => Cloud::sign_out_everywhere(cx),
             Act::SignOutDevice(id) => Cloud::revoke_session(&id, cx),
-            Act::ManageAccount => self.open_settings(crate::settings::Page::Sync, cx),
+            Act::ManageAccount => { self.open_settings(crate::settings::Page::Sync, cx); Cloud::load_space(cx) }
+            Act::ManageSpace => Cloud::load_space(cx),
+            Act::ClearHistory(lib, name, bytes) => self.confirm = Some(crate::app::Confirm::ClearHistory(lib, name, bytes)),
+            Act::PurgeLibrary(lib, name) => self.confirm = Some(crate::app::Confirm::PurgeLibrary(lib, name)),
+            Act::EmptyTrashOf(key, name) => {
+                let n = self.trash.iter().filter(|t| self.store.trash_top(&t.id).as_deref() == Some(key.as_str())).count();
+                self.confirm = Some(crate::app::Confirm::EmptyTrashOf(key, name, n))
+            }
+            Act::CheckUnused(key) => if let Some((_, dir)) = self.store.top_keys_dirs().into_iter().find(|(k, _)| *k == key) { self.check_unused(dir, cx) },
             // signed out, the menu's 同步到云端 leads to signing in first
             Act::Toggle(key, on) => if on && !matches!(Cloud::status(cx).account, AccountState::SignedIn { .. }) { self.open_settings(crate::settings::Page::Sync, cx) } else { Cloud::set_folder(&key, on, cx) },
             Act::SyncHere(lib, name) => {
@@ -267,6 +317,19 @@ impl Workspace {
             Act::RemoveFromCloud(key, name) => self.confirm = Some(crate::app::Confirm::RemoveFromCloud(key, name)),
             Act::RemoveHere(key, name) => self.confirm = Some(crate::app::Confirm::RemoveFolder(key, name)),
             Act::Pause(key, paused) => Cloud::pause(&key, paused, cx),
+            Act::UseOfficial => Cloud::use_official(cx),
+            Act::UseOwn => Cloud::use_own(cx),
+            Act::Connect => { let t = own::text(own::Input::Connect, cx); if !t.trim().is_empty() { Cloud::connect(&t, cx) } }
+            Act::ConnectTo(link) => Cloud::connect(&link, cx),
+            #[cfg(not(target_family = "wasm"))]
+            Act::OpenTokenPage => { let url = fdl_core::remote::cloud::deploy::token_page(); if crate::devtools::scripted() { eprintln!("devtools: open {url}") } else { cx.open_url(&url) } }
+            #[cfg(target_family = "wasm")]
+            Act::OpenTokenPage => {}
+            Act::Deploy => { let (t, d) = (own::text(own::Input::Token, cx), own::text(own::Input::Domain, cx)); if !t.trim().is_empty() { Cloud::deploy(&t, Some(d.trim().to_string()).filter(|d| !d.is_empty()), cx); own::clear(own::Input::Token, cx) } }
+            Act::PairDevice => Cloud::pair_device(cx),
+            Act::RotateKey => self.confirm = Some(crate::app::Confirm::RotateKey),
+            Act::UpgradeServer => Cloud::upgrade_server(cx),
+            Act::DismissSetup => Cloud::dismiss_setup(cx),
             Act::SyncNow(key) => Cloud::sync_now(Some(&key), cx),
             Act::Merge(key) => Cloud::merge_first(&key, cx),
             Act::Reveal(key, path) => {

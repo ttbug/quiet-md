@@ -7,9 +7,10 @@ use std::path::Path;
 
 use fdl_core::remote::Error;
 use fdl_core::remote::cloud::api::{FileVersion, Library};
-use fdl_core::remote::cloud::local::{self, Api, Home, Link, Run};
+use fdl_core::remote::cloud::deploy::{self, Options, Step, Storage};
+use fdl_core::remote::cloud::local::{self, Api, Connection, Home, Link, Run};
 use fdl_core::remote::cloud::{api, signin};
-use fdl_core::remote::cloud::status::{AccountState, CloudStatus, FolderSync, Phase, Reason, SyncState};
+use fdl_core::remote::cloud::status::{AccountState, CloudStatus, FolderSync, OwnServer, Phase, Reason, SyncState};
 use fdl_core::top_folders::{TopFolderEntry, TopFolders};
 use serde_json::{Value, json};
 
@@ -22,12 +23,54 @@ fn err(e: Error) -> Fail {
     match e {
         Error::Auth(m) if m == api::CLOSED_BETA => fail("closed_beta", m).hint("sign in with another Google account, or ask to join the beta"),
         Error::Auth(m) => fail("signed_out", format!("not signed in: {m}")).hint("`quiet sync login` signs in"),
-        Error::Offline(m) => fail("offline", format!("can't reach Quiet's cloud: {m}")).hint("check the network; edits stay here and go up on the next sync"),
+        Error::Offline(m) => fail("offline", format!("can't connect: {m}")).hint("check the network; edits stay here and go up on the next sync"),
         Error::Quota(m) => fail("quota", format!("the cloud space is full: {m}")).hint("free some space at the account page (app.quiet.md/account)"),
         Error::Upgrade => fail("upgrade", "this version of Quiet is too old for the cloud").hint("update Quiet"),
         Error::NotFound(m) => fail("not_found", m),
         Error::RateLimited { .. } => fail("rate_limited", "too many requests just now").hint("try again in a minute"),
         e => fail("sync", e.to_string()),
+    }
+}
+
+fn http_for(base: &str) -> std::sync::Arc<dyn fdl_core::remote::Http + Send + Sync> { local::http_for(base, None) }
+
+/// A Cloudflare API token: piped in (`--token-stdin`), else `CLOUDFLARE_API_TOKEN`.
+fn cf_token(a: &Args) -> R<String> {
+    let t = if a.has("token-stdin") { read_stdin("a Cloudflare API token")? } else { std::env::var("CLOUDFLARE_API_TOKEN").unwrap_or_default() };
+    let t = t.trim().to_string();
+    if t.is_empty() { return Err(fail("usage", "this needs a Cloudflare API token").hint(format!("make one at {} and pipe it in with --token-stdin, or set CLOUDFLARE_API_TOKEN", deploy::token_page()))) }
+    Ok(t)
+}
+
+fn read_stdin(what: &str) -> R<String> {
+    use std::io::{IsTerminal, Read};
+    if std::io::stdin().is_terminal() { eprintln!("Paste {what}, then press Return:"); let mut l = String::new(); std::io::stdin().read_line(&mut l)?; return Ok(l) }
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// This computer syncs with a server of the person's own, or "this is for those".
+fn own(home: &Home) -> R<()> {
+    if home.self_hosted() { Ok(()) } else { Err(fail("not_own_server", "this computer syncs with Quiet's service, not a server of your own").hint("`quiet sync deploy` sets one up; `quiet sync connect LINK` connects to one")) }
+}
+
+fn step_text(s: Step) -> &'static str {
+    match s {
+        Step::Account => "Checking the Cloudflare account…",
+        Step::Database => "Making the database…",
+        Step::Storage => "Setting up storage…",
+        Step::Upload => "Uploading the server…",
+        Step::Address => "Giving it an address…",
+        Step::Waiting => "Waiting for it to come up…",
+    }
+}
+
+fn deploy_err(e: Error) -> Fail {
+    match e {
+        Error::Auth(m) => fail("cloudflare_token", format!("Cloudflare refused the token: {m}")).hint(format!("make one with the permissions this needs at {}", deploy::token_page())),
+        Error::Offline(m) => fail("offline", format!("can't reach Cloudflare: {m}")),
+        e => fail("deploy", e.to_string()),
     }
 }
 
@@ -40,7 +83,7 @@ fn run(home: &Home) -> R<Run<'_>> {
     let c = home.load();
     let (Some(token), Some(user)) = (home.token(), c.user) else { return Err(fail("signed_out", "not signed in to Quiet's cloud").hint("`quiet sync login` signs in")) };
     if c.expired { return Err(fail("signed_out", format!("the sign-in of {} ran out", user.email)).hint("`quiet sync login` signs in again")) }
-    Ok(Run { home, http: http(home), token, user: user.id, device: home.device().map_err(err)?, app: local::app_header(PLATFORM) })
+    Ok(Run { home, http: http(home), token, user: user.id, device: home.device().map_err(err)?, stop: None, app: local::app_header(PLATFORM) })
 }
 
 /// A failed call that says the session is gone marks it, as the app does.
@@ -132,6 +175,49 @@ fn sync_one(run: &Run, link: &Link, out: &mut String) -> R<SyncState> {
     }
 }
 
+/// A line typed at the terminal after `prompt` (on stderr); None at the end of input.
+fn ask(prompt: &str) -> Option<String> {
+    use std::io::Write;
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut s = String::new();
+    (std::io::stdin().read_line(&mut s).ok()? > 0).then(|| s.trim().to_string())
+}
+
+/// `quiet sync login --email [ADDRESS] [--code CODE]`: a code sent to the address, then typed here (five tries).
+/// Without a terminal (a script, `quiet mcp`) it only sends the code, and `--code` signs in with it afterwards.
+fn email_login(home: &Home, a: &Args) -> R<api::User> {
+    use std::io::IsTerminal;
+    let tty = std::io::stdin().is_terminal();
+    let email = match a.get("email") {
+        Some(e) => e.trim().to_string(),
+        None if tty => ask("Email: ").unwrap_or_default(),
+        None => return Err(fail("usage", "--email needs an address here").hint("quiet sync login --email you@example.com")),
+    };
+    if email.is_empty() { return Err(fail("usage", "no email address")) }
+    let signed_in = |code: &str| local::sign_in_email(home, http(home), &email, &local::clean_code(code), PLATFORM);
+    if let Some(code) = a.get("code") { return signed_in(code).map_err(code_err) }
+    let sent = api(home).email_start(&email).map_err(err)?;
+    if !tty { return Err(fail("code_sent", format!("a code was sent to {email}; it works for {} minutes", sent.expires_in / 60)).hint(format!("quiet sync login --email {email} --code CODE"))) }
+    eprintln!("A 6-digit code was sent to {email}. It works for {} minutes; look in spam if it doesn't arrive.", sent.expires_in / 60);
+    loop {
+        let Some(code) = ask("Code: ") else { return Err(fail("cancelled", "no code entered")) };
+        if code.is_empty() { continue }
+        match signed_in(&code) {
+            Err(Error::Auth(m)) if m == api::EMAIL_CODE_WRONG => eprintln!("That code isn't right; try again."),
+            r => return r.map_err(code_err),
+        }
+    }
+}
+
+fn code_err(e: Error) -> Fail {
+    match e {
+        Error::Auth(m) if m == api::EMAIL_CODE_EXPIRED => fail("code_expired", "that code has expired or was used").hint("`quiet sync login --email ADDRESS` sends a new one"),
+        Error::Auth(m) if m == api::EMAIL_CODE_WRONG => fail("code_wrong", "that code isn't right"),
+        e => err(e),
+    }
+}
+
 /// `quiet sync SUBCOMMAND …`.
 pub fn sync(a: &Args, out: &mut String) -> R<()> {
     let home = Home::new();
@@ -139,17 +225,104 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
     let sub = a.pos.first().map(String::as_str).unwrap_or("status");
     let arg = |i: usize, what: &str| a.pos.get(i).map(String::as_str).ok_or_else(|| fail("usage", format!("missing {what}")).hint("`quiet help sync` shows how to call it"));
     match sub {
+        "login" if home.self_hosted() => Err(fail("own_server", format!("this computer syncs with your own server, {}", local::host(&home.base)))
+            .hint("`quiet sync server official` goes back to Quiet's service")),
+        "deploy" => {
+            let token = cf_token(a)?;
+            let mut o = Options::new(env!("CARGO_PKG_VERSION"));
+            if let Some(n) = a.get("name") { o.name = n.into() }
+            o.account = a.get("account").map(String::from);
+            o.region = a.get("region").map(String::from);
+            o.domain = a.get("domain").map(String::from);
+            o.storage = match a.get("storage").unwrap_or("auto") { "auto" => Storage::Auto, "do" => Storage::DurableObjects, "r2" => Storage::R2, x => return Err(fail("bad_args", format!("--storage {x:?}: auto, do or r2"))) };
+            if let Some(q) = a.get("quota-gb") { o.quota = Some(q.parse::<u64>().map_err(|_| fail("bad_args", "--quota-gb takes a whole number"))? << 30) }
+            let cf = local::http_for(deploy::API, None);
+            let d = deploy::deploy(&*cf, &token, &o, &|st| eprintln!("{}", step_text(st))).map_err(deploy_err)?;
+            let (home, _) = local::connect(http_for(&d.connection.base), &d.connection, PLATFORM).map_err(err)?;
+            home.update(|c| c.worker = Some(d.name.clone())).map_err(err)?;
+            *out += &if json_out { format!("{}\n", json!({ "server": home.base, "workers_dev": d.workers_dev, "account": d.account, "name": d.name, "storage": d.storage, "region": d.region, "link": d.connection.link() })) } else {
+                format!("Your server is up at {} and this computer syncs with it.\nThe link below connects any device (keep it to yourself; `quiet sync rotate-key` makes a new one):\n{}\n\nNext: `quiet sync on FOLDER`; on a phone, `quiet sync pair` shows a code to scan.\n", home.base, d.connection.link())
+            };
+            Ok(())
+        }
+        "connect" => {
+            let text = match (a.pos.get(1).map(String::as_str), a.pos.get(2)) {
+                (Some("-") | None, _) => read_stdin("a connection link")?,
+                (Some(addr), Some(k)) => format!("{addr} {k}"),
+                (Some(l), None) => l.to_string(),
+            };
+            let c = Connection::parse(&text).ok_or_else(|| fail("bad_args", "that isn't a connection link").hint("paste the whole link, https://…/pair#…, or the address and the key"))?;
+            let (home, _) = local::connect(http_for(&c.base), &c, PLATFORM).map_err(|e| match e {
+                Error::Auth(m) => fail("bad_key", m).hint("the key may have been replaced, or the code used or run out: `quiet sync pair` on a connected device gives a new one"),
+                e => err(e),
+            })?;
+            *out += &if json_out { format!("{}\n", json!({ "server": home.base })) } else { format!("connected to {}; this computer syncs with it from now on (`quiet sync on FOLDER`)\n", local::host(&home.base).replace('_', ":")) };
+            Ok(())
+        }
+        "server" => {
+            let data = home.data.clone();
+            match a.pos.get(1).map(String::as_str) {
+                None => { *out += &if json_out { format!("{}\n", json!({ "server": home.base, "own": home.self_hosted() })) } else { format!("{}{}\n", home.base, if home.self_hosted() { " (your own)" } else { " (Quiet's service)" }) }; }
+                Some("official") => {
+                    local::select(&data, None).map_err(err)?;
+                    *out += &format!("this computer syncs with Quiet's service again ({})\n", local::official_base());
+                }
+                Some(addr) => {
+                    let base = local::server_base(addr).ok_or_else(|| fail("bad_args", format!("{addr:?} isn't a server address")))?;
+                    if Home::for_base(&base).token().is_none() { return Err(fail("not_connected", format!("this computer hasn't connected to {base}")).hint("`quiet sync connect LINK` connects with its link")) }
+                    local::select(&data, Some(&base)).map_err(err)?;
+                    *out += &format!("this computer syncs with {base} again\n");
+                }
+            }
+            Ok(())
+        }
+        "pair" => {
+            own(&home)?;
+            run(&home)?;
+            let p = api(&home).pair_code().map_err(|e| noting(&home, e))?;
+            let c = Connection::parse(&p.link).ok_or_else(|| fail("sync", "the server sent a link this version can't read"))?;
+            if json_out { *out += &format!("{}\n", json!({ "link": p.link, "app_link": c.app_link(), "expires": p.expires })); return Ok(()) }
+            *out += &format!("{}\nScan it with the phone's camera and choose Open in Quiet, or paste this link in Quiet on the other device (Settings › Sync › Your own server):\n{}\nIt works once, until {}.\n", local::qr_text(&c.app_link()), p.link, fmt_time(p.expires));
+            Ok(())
+        }
+        "rotate-key" => {
+            own(&home)?;
+            run(&home)?;
+            let k = api(&home).rotate_key().map_err(|e| noting(&home, e))?;
+            *out += &if json_out { format!("{}\n", json!({ "link": k.link })) } else { format!("New key made: the old link no longer connects anything; devices already connected stay connected.\nThe new link:\n{}\n", k.link) };
+            Ok(())
+        }
+        "upgrade-server" => {
+            own(&home)?;
+            let name = a.get("name").map(String::from).or_else(|| deploy::worker_name(&home.base)).or_else(|| home.load().worker).ok_or_else(|| fail("usage", "which Worker? the server isn't on workers.dev").hint("pass --name WORKER"))?;
+            let token = cf_token(a)?;
+            let cf = local::http_for(deploy::API, None);
+            deploy::upgrade(&*cf, &token, a.get("account"), &name, env!("CARGO_PKG_VERSION")).map_err(deploy_err)?;
+            *out += &format!("{name} now runs the server of Quiet {}\n", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "login" if a.has("email") || a.get("email").is_some() => {
+            let u = email_login(&home, a)?;
+            *out += &if json_out { format!("{}\n", json!({ "signed_in": u })) } else { format!("signed in as {}\n", u.email) };
+            Ok(())
+        }
         "login" => {
-            let id_token = match signin::test_id_token() {
-                Some(t) => t,
-                None if a.has("device") => signin::device_flow(&*http(&home), &|url, code| eprintln!("On a phone or another computer, go to {url} and enter {code}")).map_err(err)?,
+            // Out of reach (a proxy only the browser uses): say which server, and how to name the proxy.
+            let reach = |e: Error| { let off = matches!(e, Error::Offline(_)); let f = err(e); if off { f.hint("if you use a proxy, set HTTPS_PROXY (e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:7891) or turn on your proxy app's TUN mode") } else { f } };
+            let u = match signin::test_id_token() {
+                Some(t) => local::sign_in(&home, http(&home), &t, PLATFORM).map_err(reach)?,
+                None if a.has("device") => {
+                    let t = signin::device_flow(&*http(&home), &|url, code| eprintln!("On a phone or another computer, go to {url} and enter {code}")).map_err(reach)?;
+                    local::sign_in(&home, http(&home), &t, PLATFORM).map_err(reach)?
+                }
                 None => {
-                    let p = signin::begin().map_err(|e| err(e).hint("set QUIET_GOOGLE_DESKTOP_CLIENT_ID and QUIET_GOOGLE_DESKTOP_SECRET, or use a build that has them"))?;
+                    let p = signin::begin().map_err(|e| err(e).hint("set QUIET_GOOGLE_DESKTOP_CLIENT_ID, or use a build that has it"))?;
                     open_browser(&p.url);
-                    p.wait(&*http(&home), &format!("{}/signed-in", local::web_base(&home.base)), &|| false).map_err(err)?
+                    let c = p.wait_code(&format!("{}/signed-in", local::web_base(&home.base)), &|| false).map_err(err)?;
+                    let h = http(&home);
+                    local::sign_in_code(&home, h.clone(), &c.google, &|| c.exchange(&*h), PLATFORM).map_err(reach)?
                 }
             };
-            let u = local::sign_in(&home, http(&home), &id_token, PLATFORM).map_err(err)?;
             *out += &if json_out { format!("{}\n", json!({ "signed_in": u })) } else { format!("signed in as {}\n", u.email) };
             Ok(())
         }
@@ -159,10 +332,35 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
             *out += &if json_out { "{\"signed_out\":true}\n".into() } else { "signed out; the folders stay as they are on this computer\n".to_string() };
             Ok(())
         }
+        // Which proxy sync goes through, and whether Quiet's server and Google's sign-in can be reached through it.
+        "check" => {
+            use fdl_core::remote::{Http, Request, UreqHttp, proxy};
+            let r = proxy::refresh().0;
+            let from = match r.from { proxy::Source::Env => "the environment (HTTPS_PROXY / ALL_PROXY)", proxy::Source::Setting => "Settings › Sync", proxy::Source::Pac => "the system's automatic setup (PAC)", proxy::Source::Manual => "the system's proxy", proxy::Source::None => "none" };
+            let probe = |url: String| {
+                let h = UreqHttp::new(None);
+                let t = std::time::Instant::now();
+                let res = h.send(Request { method: "GET".into(), url, headers: vec![], body: None });
+                let ms = t.elapsed().as_millis() as u64;
+                match res { Ok(x) => json!({ "ok": true, "status": x.status, "ms": ms, "via": h.way().flatten().unwrap_or_else(|| "direct".into()) }), Err(e) => json!({ "ok": false, "error": e.to_string(), "ms": ms }) }
+            };
+            let quiet = probe(format!("{}/v1/status", home.base.trim_end_matches('/')));
+            let google = probe("https://oauth2.googleapis.com/".into());
+            let v = json!({ "proxy": { "from": from, "proxies": r.proxies, "direct": r.direct }, "quiet": quiet, "google": google });
+            if json_out { *out += &format!("{v}\n"); return Ok(()) }
+            *out += &format!("proxy: {from}{}\n", if r.proxies.is_empty() { String::new() } else { format!(": {}{}", r.proxies.join(", "), if r.direct { ", then direct" } else { "" }) });
+            for (name, x) in [(home.base.split("://").nth(1).unwrap_or(&home.base).to_string(), &v["quiet"]), ("oauth2.googleapis.com (Google sign-in)".into(), &v["google"])] {
+                *out += &if x["ok"] == true { format!("{name}: reachable via {} ({} ms)\n", x["via"].as_str().unwrap_or(""), x["ms"]) } else { format!("{name}: can't connect: {}\n", x["error"].as_str().unwrap_or("")) };
+            }
+            Ok(())
+        }
         "status" => {
             let s = status(&home);
             if json_out { *out += &format!("{}\n", serde_json::to_string(&s).unwrap()); return Ok(()) }
+            let own = s.server.as_ref().map(|v| local::host(&v.base).replace('_', ":"));
             *out += &match &s.account {
+                AccountState::SignedIn { .. } if let Some(h) = &own => format!("connected to your server {h}{}\n", s.usage.map(|u| format!(", {} of {} used", size(u.current + u.history), size(u.quota))).unwrap_or_default()),
+                AccountState::SignedOut | AccountState::SigningIn | AccountState::Expired { .. } if let Some(h) = &own => format!("not connected to your server {h} (`quiet sync connect LINK`, or `quiet sync server official`)\n"),
                 AccountState::SignedOut | AccountState::SigningIn => "not signed in (`quiet sync login`)\n".to_string(),
                 AccountState::SignedIn { email, .. } => format!("signed in as {email}{}\n", s.usage.map(|u| format!(", {} of {} used", size(u.current + u.history), size(u.quota))).unwrap_or_default()),
                 AccountState::Expired { email } => format!("the sign-in of {email} ran out (`quiet sync login`)\n"),
@@ -398,7 +596,8 @@ pub fn status(home: &Home) -> CloudStatus {
         FolderSync { key: e.key.clone(), name: name_of(&e.path), library: link.map(|l| l.library.clone()), state, conflicts: home.conflicts(&e.key) }
     }).collect();
     let elsewhere = libs.into_iter().filter(|l| !c.folders.iter().any(|x| x.library == l.id)).collect();
-    CloudStatus { account, usage, folders, elsewhere, ..Default::default() }
+    let server = home.self_hosted().then(|| OwnServer { base: home.base.clone(), info: api.status().ok().and_then(|s| s.server) });
+    CloudStatus { account, usage, folders, elsewhere, server, ..Default::default() }
 }
 
 #[cfg(test)]

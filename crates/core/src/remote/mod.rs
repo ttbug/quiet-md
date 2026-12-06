@@ -16,7 +16,10 @@ pub mod cloud;
 #[cfg(not(any(target_family = "wasm", target_os = "ios")))]
 mod curl;
 pub mod engine;
+pub mod feishu;
 mod fake;
+#[cfg(not(any(target_family = "wasm", target_os = "ios")))]
+pub mod proxy;
 #[cfg(not(any(target_family = "wasm", target_os = "ios")))]
 mod ureq_http;
 mod github;
@@ -110,7 +113,16 @@ pub trait Http {
         sent(n);
         Ok(r)
     }
+    /// [`send_counted`](Self::send_counted), given up as soon as `stop` is set (the person paused):
+    /// where the client can, in the middle of the body going out or coming in.
+    fn send_until(&self, req: Request, sent: &dyn Fn(u64), stop: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Response> {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err(Error::Offline(PAUSED.into())) }
+        self.send_counted(req, sent)
+    }
 }
+
+/// The error of a request given up because the person paused ([`Http::send_until`]).
+pub const PAUSED: &str = "paused";
 
 /// A file a commit changed (compare `from...to`).
 #[derive(Clone, Debug, PartialEq, Eq)]

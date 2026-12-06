@@ -24,6 +24,9 @@ pub const HELP: &str = "quiet — read, search, edit and script a Quiet library
   quiet set DOC#REF [--text TEXT] [--done|--undone] [--kind K] [--seq-auto|--no-seq-auto] [--align A] [--bg C] [--color C] [--highlight C]
   quiet replace-text DOC FIND WITH [--regex]   查找和替换 › 全部替换
   quiet tidy-spacing DOC                 整理本文空格
+  quiet comments [DOC] [--in FOLDER] [--status open|solved|all]   评论: a page's, or every page's
+  quiet comment DOC#REF TEXT [--quote PHRASE] | quiet comment DOC --page TEXT   a new one
+  quiet comment reply|edit|react|solve|reopen|delete DOC ID …   answer, react, settle or remove one
   quiet rename ITEM TITLE | quiet rm ITEM…   ITEM: a document, or a folder (FOLDER/)
   quiet mv ITEM… FOLDER | quiet mv ITEM --before|--after ITEM | --start | --end [--in FOLDER]
   quiet duplicate ITEM [TITLE]           a copy beside it (\"TITLE 副本\")
@@ -37,6 +40,9 @@ pub const HELP: &str = "quiet — read, search, edit and script a Quiet library
   quiet table add|update|delete|import …  rows;  table field|view|new|rename|remove … its shape
   quiet board DOC[#REF]                  a 画板's elements; board add|rm|set|align|group|… 
   quiet history DOC [VERSION]            saved versions, or what changed since one
+  quiet log [DOC]                        the folder's Git history: who changed what, when
+  quiet revert COMMIT                    undo one recorded change (an agent's round)
+  quiet git on|off|always on|off|status  record changes in Git (to see and undo them)
   quiet history save|label|delete|copy DOC …   版本历史's buttons
   quiet restore DOC VERSION              put a document back as it was
   quiet trash [purge NAME…|empty] | quiet untrash NAME…   the trash
@@ -46,8 +52,12 @@ pub const HELP: &str = "quiet — read, search, edit and script a Quiet library
 
   quiet folders [add PATH | remove NAME | rename NAME NEW | order NAME…]   the sidebar's top-level folders
   quiet open DOC[#REF] | --folder F | --trash   show it in Quiet, at that block
-  quiet sync login|logout|status|devices|on F|off F|now [F]|list-remote|clone LIB DEST|history DOC|restore DOC V|export DEST
+  quiet sync login [--email]|logout|status|check|devices|on F|off F|now [F]|list-remote|clone LIB DEST|history DOC|restore DOC V|export DEST
+  quiet sync deploy|connect LINK|server [official|ADDR]|pair|rotate-key|upgrade-server
                                          Quiet's cloud sync (`quiet help sync`)
+  quiet feishu login [--lark] [--app ID]|logout|whoami|spaces|tree PLACE|link FOLDER PLACE|unlink F
+  quiet feishu sync [F…|--all] [--watch]|status|pull DOC-URL [FOLDER]|open DOC
+                                         two-way sync with Feishu/Lark docs and wiki (`quiet help feishu`)
 
   quiet run [FILE|-] [-e CODE]           a JavaScript script, as one transaction
   quiet call OP [JSON]                   any operation by name (what run's lib calls)
@@ -189,6 +199,35 @@ FIND is a regular expression and WITH may use $1, ${name}.
 
   quiet replace-text 周报 v1.2 v1.3
   quiet replace-text 周报 '(\\d+)月' '$1 月' --regex"),
+    (&["comments"], "quiet comments [DOC] [--in FOLDER] [--status open|solved|all] [--all] [--solved]
+
+评论: a page's threads, or (no DOC) those of every page in FOLDER and its
+folders, the whole library without one; the open ones unless --status says
+otherwise. Each has its id, status, what it is on (anchor: text, block, page,
+or deleted when its words are gone — 原文已删除), the words (quote), the blocks
+(refs) and every reply. --json for all of it.
+
+  quiet comments 周报
+  quiet comments --in 项目 --status all --json"),
+    (&["comment"], "quiet comment DOC#REF TEXT [--quote PHRASE [--occurrence N]] [--author NAME]
+quiet comment DOC --page TEXT
+quiet comment reply DOC ID TEXT | edit DOC ID --reply RID TEXT
+quiet comment react DOC ID EMOJI [--reply RID]
+quiet comment solve|reopen DOC ID | delete DOC ID [--reply RID]
+
+A new 评论 on a block: on PHRASE in its words (the Nth time it is there), on
+all of them, or on the block itself when it has none (an image, a code block, a
+画板); --page: on the whole page (全文评论). TEXT may use Markdown inline
+(links, **bold**). The author is --author, else $QUIET_AUTHOR, else your
+account's name: an agent writes its own name. `reply` answers a thread,
+`edit` changes a reply, `react` gives an emoji on a reply (the first without
+--reply; again takes it back), `solve` and `reopen` settle it or open it again,
+`delete` removes a reply (the first: the whole thread) or the thread.
+
+  quiet comment 周报#风险 '这里需要数据支持' --quote 进度落后
+  quiet comment reply 周报 c3k9x2m1q8z0a '已补充' --author Claude
+  quiet comment react 周报 c3k9x2m1q8z0a 👍
+  quiet comment solve 周报 c3k9x2m1q8z0a"),
     (&["tidy-spacing", "spacing"], "quiet tidy-spacing DOC
 
 整理本文空格: a space between Chinese and Latin letters or digits, everywhere
@@ -315,6 +354,31 @@ replaced). With VERSION (its name, or 1 for the newest, 2 …): what changed
 from it to now. The rest are 版本历史's buttons: save (保存当前版本, named
 or not), label (重命名; no NAME clears it), delete, copy (另存为副本: a new
 document from that version, \"<title>（<name or time>）\" by default)."),
+    (&["log"], "quiet log [DOC] [--limit N]
+
+The folder's Git history, newest first: each command or script an agent ran
+is one commit, its author the agent (Claude Code, Codex …, 命令行 when the CLI
+runs on its own); the user's own editing in Quiet is \"你\". A folder that is
+already a Git repository shows its own commits too. With DOC: only those that
+changed it. Needs a history: see `quiet help git`."),
+    (&["revert"], "quiet revert COMMIT [--take PATH]… [--dry-run]
+
+Undo one commit from `quiet log` (Quiet's 撤回这次改动): each file it changed
+goes back to how it was before it. A file changed again since is left as it is
+and listed, nothing merged: name it with --take to put it back all the same.
+The undo is a commit of its own, so it can be undone."),
+    (&["git"], "quiet git [status]
+quiet git on|off [--in FOLDER]
+quiet git always on|off
+
+Whether a folder records its changes in Git, so agents' edits can be seen and
+undone (`quiet log`, `quiet revert`). on: make the folder a history (in the
+folder as .git, or on this computer for a folder iCloud, Dropbox, OneDrive or
+Quiet's sync keeps); off: never record it nor ask again. always on: every
+folder an agent edits gets one without asking (Quiet's 总是初始化). A folder
+that is already a Git repository is recorded on refs/quiet/history/… only:
+its branches, index and working tree are left alone. Pictures and files over
+20 MB stay out."),
     (&["restore"], "quiet restore DOC VERSION
 
 DOC put back as it was at VERSION. What it has now is kept as a version
@@ -338,8 +402,9 @@ Copies into the library, the originals left alone: a file — Markdown (.md,
 Markdown) as a folder, its sub-folders, front matter and file times kept,
 ![[embeds]] found as Obsidian finds them, hidden folders and node_modules
 skipped; or 思源笔记 (a workspace, its data folder, a notebook, a .sy.zip),
-several notebooks inside one folder, with a report of what changed form
-(siyuan in the JSON: degraded, block_refs, broken_refs, databases …)."),
+several notebooks inside one folder, each database a 数据表 (related ones in
+one file), with a report of what changed form (siyuan in the JSON: degraded,
+block_refs, broken_refs, tables, table_losses, databases …)."),
     (&["settings"], "quiet settings [--in FOLDER] [--trash-days N] [--history-limit N]
 
 设置 › 文档库 for each top-level folder (or the one --in names): how many days
@@ -398,6 +463,8 @@ Operations: ls find load outline read blocks links check history trash_list
 info props settings assets (reading; props and settings also write);
 insert replace remove move set create mkdir rename mv trash pin unpin
 duplicate restore untrash import convert replace_text tidy_spacing
+comments comment_add comment_reply comment_edit comment_react comment_solve
+comment_reopen comment_delete
 trash_purge version_save version_label version_delete version_copy
 assets_clean table table_add table_update table_delete table_duplicate
 table_move table_import table_field_add table_field_change
@@ -423,8 +490,9 @@ The top-level folders Quiet's sidebar lists on this computer (主页), as
 key, and `default` for the one new things go to. `add` opens a folder where it
 is (nothing is copied; a hidden .quiet folder is made in it); it must exist,
 not be open already, not be inside one that is open, not hold one, and not be
-a disk's top, the home folder or a system folder. A code project or a folder
-with a great many files asks first, as the app does: --force adds it anyway.
+a disk's top, the home folder or a system folder. A folder with a great many
+files (dependencies and build output not counted) asks first, as the app does:
+--force adds it anyway.
 `remove` takes it off the sidebar; its files stay as they are. `rename`
 renames the folder on disk (重命名); `order` puts the ones named first, in
 that order, as a drag in the sidebar. A running
@@ -432,14 +500,18 @@ Quiet shows the change within a few seconds. --dry-run checks, writes nothing.
 
   quiet folders add ~/Documents/Notes
   quiet folders remove Notes"),
-    (&["sync"], "quiet sync login [--device] | logout [--everywhere] | status [--json]
+    (&["sync"], "quiet sync login [--device | --email [ADDRESS] [--code CODE]] | logout [--everywhere] | status [--json] | check [--json]
 quiet sync devices [--json] | devices sign-out ID
 quiet sync on FOLDER [--join LIBRARY] | off FOLDER | now [FOLDER] [--merge]
 quiet sync list-remote | clone LIBRARY DEST | history DOC | restore DOC VERSION | export DEST
+quiet sync deploy [--token-stdin] [--name N] [--domain HOST] [--storage auto|do|r2] [--region R] [--quota-gb N]
+quiet sync connect LINK | connect ADDR KEY | connect - | server [official|ADDR] | pair | rotate-key | upgrade-server [--name N]
 
 Quiet's cloud sync. This computer's CLI and app are one device: one sign-in
 (kept in the system keychain), one set of synced folders. `login` opens the
-browser to sign in with Google (--device: a code to enter on another device);
+browser to sign in with Google (--device: a code to enter on another device;
+--email: a code sent to the address, typed here, or, without a terminal, sent
+now and given with --code afterwards);
 `logout --everywhere` signs every device of the account out first. `devices`
 lists where the account is signed in; `devices sign-out ID` signs one out
 (its folders stay on it).
@@ -452,10 +524,77 @@ cloud's libraries, `clone` downloads one into a new or empty DEST and adds it
 to Quiet's folders. `history` lists a document's cloud versions (DOC as
 FOLDER/path or a path on disk), `restore` puts one back (its number or
 commit) as a new edit. `export` downloads every library into DEST.
+`check` says which proxy sync goes through and whether Quiet's server and
+Google's sign-in can be reached. The proxy is HTTPS_PROXY or ALL_PROXY when
+set, else the system's (Windows's and macOS's proxy settings, an automatic
+PAC setup too); each proxy is tried in turn, then a direct connection.
 QUIET_CLOUD_API picks the service (default https://api.quiet.md).
 
+A server of your own: `deploy` puts Quiet's sync server on your Cloudflare
+account (the free plan is enough; no Quiet account, no Google sign-in) and
+connects this computer to it. It needs a Cloudflare API token, piped in with
+--token-stdin or in CLOUDFLARE_API_TOKEN; with neither it prints the page that
+makes one with the right permissions. --domain HOST also serves it on a
+hostname of a domain in the account (workers.dev isn't reachable from
+mainland China); --region picks where the data lives (enam, wnam, sam, weur,
+eeur, apac, oc, afr, me; default: near this computer). It prints a link that
+connects any device: `connect LINK` on another computer (`connect -` reads it
+from stdin), or `pair` for a one-time code and a QR code to scan with a phone.
+`rotate-key` makes a new key (the old link stops working; connected devices
+stay). `upgrade-server` brings the server to this version. `server` says which
+server this computer syncs with; `server official` goes back to Quiet's, and
+`server ADDR` to an own one connected before. Each keeps its own sign-in and
+folders. `devices` lists and signs out devices of your server too.
+
+  quiet sync deploy --token-stdin < token.txt
   quiet sync on Notes
   quiet sync history Notes/周报.xml && quiet sync restore Notes/周报.xml 2"),
+    (&["feishu", "lark"], "quiet feishu login [--lark] [--app ID [--secret-stdin] [--device-code]] | logout | whoami | status [--json]
+quiet feishu spaces | tree PLACE [--depth N | -r]
+quiet feishu link FOLDER PLACE [FOLDER PLACE …] [--dry-run] [--no-sync] [--delete-on-feishu] | link --batch JSON|-
+quiet feishu unlink FOLDER|DOC… [--dry-run] | sync [FOLDER|DOC…|--all] [--watch [--interval S]]
+quiet feishu pull DOC-URL [FOLDER] | open DOC… [--browser]
+
+Two-way sync with Feishu (飞书) and Lark docs and wiki, as 设置 › 同步 › 飞书 in
+the app: the CLI and the app on this computer share one Feishu account (its
+secrets in the system keychain), the same connections (kept in the folder's
+metadata, so they reach your other devices) and a lock per folder.
+
+`login` connects an account: by default Feishu makes a personal app for you
+(scan the first code with the Feishu app, or open its link), then asks you to
+allow Quiet into your docs (a second code); --lark for Lark (international).
+--app ID uses an app you or your admin made (its App Secret piped in with
+--secret-stdin, or typed), signing in through the browser (the app must list
+http://127.0.0.1:47823/callback as a redirect URL) or, --device-code, a code.
+With --json the codes come as JSON lines on stderr ({\"event\":\"confirm\",…}).
+`logout` forgets the sign-in here; `whoami` says who Feishu says you are.
+
+PLACE is a wiki space, a wiki node or a drive folder: its link (…/wiki/space/7…,
+…/wiki/TOKEN, …/drive/folder/TOKEN), or space:ID, node:TOKEN, folder:TOKEN,
+my-space. `spaces` lists the wiki spaces you can see; `tree` what is in a place.
+
+`link` pairs a top-level folder (one in `quiet folders`) with a place on
+Feishu and syncs it once: documents both ways, sub-pages as child documents,
+folders as pages, renames, moves;
+something removed on one side goes to the other's trash (Quiet's, or the
+「从 Quiet 删除」 page on Feishu; --delete-on-feishu deletes there instead).
+Sheets, mind maps and the like come as read-only links. --dry-run says what
+would happen: how many documents go down and up, and which documents hold
+what Feishu can't (the files here keep it all). Several pairs at once, or
+--batch with [{\"folder\": …, \"to\": …}]; --json gives each one's result.
+`sync` syncs every connection (or those named; a document syncs the
+folder it is in), each on its line; --watch keeps going every --interval
+seconds (60). Edits both sides made to one block are a conflict: this side's
+text stays, Feishu's is kept for you to pick in Quiet. `pull` makes a document
+from a Feishu document's link and keeps it synced (in a folder that isn't
+linked as a whole); `open` prints a synced document's Feishu address.
+`unlink` stops; both sides keep what they have.
+QUIET_FEISHU_TOKEN gives a user access token instead of signing in (scripts
+against a test tenant; QUIET_FEISHU_BRAND=lark for Lark).
+
+  quiet feishu login
+  quiet feishu link Notes https://example.feishu.cn/wiki/space/7123456789 --dry-run
+  quiet feishu pull https://example.feishu.cn/docx/AbCd… Inbox && quiet feishu sync --watch"),
     (&["open"], "quiet open DOC[#REF] [--dry-run] | quiet open --folder FOLDER | quiet open --trash
 
 Shows the document in Quiet, scrolled to the block REF names and with that

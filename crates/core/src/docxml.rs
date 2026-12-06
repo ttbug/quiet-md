@@ -104,12 +104,202 @@ pub fn parse(xml: &str) -> Result<Document> {
             });
             continue;
         }
+        if let Node::El(e) = n && e.name == "properties" {
+            doc.props = Some(props_yaml(e));
+            continue;
+        }
+        if let Node::El(e) = n && e.name == "comments" {
+            doc.comments.extend(comments_of(e));
+            continue;
+        }
         parse_block_node(n, &mut doc.blocks);
     }
     if doc.blocks.is_empty() {
         doc.blocks.push(Block::text(""));
     }
+    // An anchor without its thread (a file edited by hand, a thread lost) says nothing.
+    if xml.contains("comment-ids") {
+        let known: std::collections::HashSet<String> = doc.comments.iter().map(|t| t.id.clone()).collect();
+        let a = crate::comments::anchored(&doc);
+        if a.iter().any(|id| !known.contains(id)) { crate::comments::strip(&mut doc, |id| !known.contains(id)); }
+    }
     Ok(doc)
+}
+
+/// The Feishu ids [`parse_with_ids`] read off a document: the title's (the document's own id)
+/// and each block's, by its [`BlockPath`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockIds {
+    pub doc: Option<String>,
+    pub blocks: Vec<(BlockPath, String)>,
+}
+
+/// Where a block sits: indices from `Document::blocks` down through `children`; a table cell's
+/// blocks are one step further, the cell's slot in the table's grid (`row * ncols + col`), then
+/// the block's index in the cell.
+pub type BlockPath = Vec<usize>;
+
+/// A Feishu document read with its block ids (`docs_ai` fetch with `export_block_id`): every
+/// block's `id="…"` taken off into [`BlockIds`] (blocks kept verbatim lose theirs and their
+/// inner blocks' too), the document as [`parse`] reads the same XML without them.
+pub fn parse_with_ids(xml: &str) -> Result<(Document, BlockIds)> {
+    let doc_id = parse_dom(xml)?.into_iter().find_map(|n| match n { Node::El(e) if e.name == "title" => e.attr("id").map(str::to_string), _ => None });
+    let outer = IDS.replace(Some(Default::default()));
+    let doc = parse(xml);
+    let map = IDS.replace(outer).unwrap_or_default();
+    let doc = doc?;
+    let mut ids = BlockIds { doc: doc_id, blocks: vec![] };
+    fn walk(bs: &[Block], at: &mut BlockPath, map: &std::collections::HashMap<u64, String>, out: &mut Vec<(BlockPath, String)>) {
+        for (i, b) in bs.iter().enumerate() {
+            at.push(i);
+            if let Some(id) = map.get(&b.id.0) { out.push((at.clone(), id.clone())) }
+            walk(&b.children, at, map, out);
+            if let BlockKind::Table(t) = &b.kind {
+                for (slot, cell) in t.rows.iter().flatten().enumerate() {
+                    at.push(slot);
+                    walk(&cell.blocks, at, map, out);
+                    at.pop();
+                }
+            }
+            at.pop();
+        }
+    }
+    walk(&doc.blocks, &mut vec![], &map, &mut ids.blocks);
+    Ok((doc, ids))
+}
+
+/// `<comments>`: one `<comment>` a thread, its `<reply>`s inside (comments.md 3).
+fn comments_of(e: &Element) -> Vec<crate::comments::Thread> {
+    use crate::comments::{Reply, Solved, Thread, parse_iso, valid_id};
+    let mut out: Vec<Thread> = vec![];
+    for c in e.children.iter().filter_map(|n| if let Node::El(c) = n && c.name == "comment" { Some(c) } else { None }) {
+        let Some(id) = c.attr("id").filter(|id| valid_id(id) && !out.iter().any(|t| t.id == *id)) else { continue };
+        let replies: Vec<Reply> = c.children.iter().filter_map(|n| if let Node::El(r) = n && r.name == "reply" { Some(r) } else { None }).map(|r| Reply {
+            id: r.attr("id").filter(|i| valid_id(i)).map_or_else(|| crate::comments::new_id('r'), str::to_string),
+            author: r.attr("author").unwrap_or_default().to_string(),
+            at: r.attr("at").and_then(parse_iso).unwrap_or(0),
+            edited: r.attr("edited").and_then(parse_iso),
+            text: inline_text(&r.children),
+            reactions: vec![],
+        }).collect();
+        let mut replies = replies;
+        // 回应: `<reaction reply= emoji= by=/>` after the replies
+        for x in c.children.iter().filter_map(|n| if let Node::El(x) = n && x.name == "reaction" { Some(x) } else { None }) {
+            let (Some(rid), Some(e), Some(by)) = (x.attr("reply"), x.attr("emoji").filter(|e| crate::comments::valid_reaction(e)), x.attr("by")) else { continue };
+            if let Some(r) = replies.iter_mut().find(|r| r.id == rid) && !r.reactions.iter().any(|(a, b)| a == e && b == by) { r.reactions.push((e.to_string(), by.to_string())); }
+        }
+        if replies.is_empty() { continue }
+        out.push(Thread {
+            id: id.to_string(),
+            quote: c.attr("quote").unwrap_or_default().to_string(),
+            whole: c.attr("whole") == Some("true"),
+            solved: c.attr("solved-at").and_then(parse_iso).map(|at| Solved { by: c.attr("solved-by").unwrap_or_default().to_string(), at }),
+            replies,
+        });
+    }
+    out
+}
+
+fn write_comments(threads: &[crate::comments::Thread], s: &mut String) {
+    use crate::comments::iso;
+    if threads.is_empty() { return }
+    s.push_str("<comments>\n");
+    for t in threads {
+        s.push_str(&format!("  <comment id=\"{}\"", esc_attr(&t.id)));
+        if !t.quote.is_empty() { s.push_str(&format!(" quote=\"{}\"", esc_attr(&t.quote).replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;"))); }
+        if t.whole { s.push_str(" whole=\"true\""); }
+        if let Some(sv) = &t.solved { s.push_str(&format!(" solved-by=\"{}\" solved-at=\"{}\"", esc_attr(&sv.by), iso(sv.at))); }
+        s.push_str(">\n");
+        for r in &t.replies {
+            s.push_str(&format!("    <reply id=\"{}\" author=\"{}\" at=\"{}\"", esc_attr(&r.id), esc_attr(&r.author), iso(r.at)));
+            if let Some(e) = r.edited { s.push_str(&format!(" edited=\"{}\"", iso(e))); }
+            s.push('>');
+            write_inline(&r.text, s);
+            s.push_str("</reply>\n");
+        }
+        for r in &t.replies {
+            for (e, by) in &r.reactions { s.push_str(&format!("    <reaction reply=\"{}\" emoji=\"{}\" by=\"{}\"/>\n", esc_attr(&r.id), esc_attr(e), esc_attr(by))); }
+        }
+        s.push_str("  </comment>\n");
+    }
+    s.push_str("</comments>\n");
+}
+
+/// Inline content written as a paragraph's (a reply kept in a Markdown file's sidecar).
+pub fn inline_xml(t: &RichText) -> String {
+    let mut s = String::new();
+    write_inline(t, &mut s);
+    s
+}
+
+/// `inline_xml` read back; plain text if it doesn't parse.
+pub fn parse_inline(xml: &str) -> RichText {
+    match parse_dom(&format!("<x>{xml}</x>")) {
+        Ok(nodes) => match nodes.first() { Some(Node::El(e)) => inline_text(&e.children), _ => RichText::plain(xml) },
+        Err(_) => RichText::plain(xml),
+    }
+}
+
+/// `comment-ids="a b"`: the threads anchored here, those that can be ids, sorted.
+fn ids_attr(e: &Element) -> Vec<String> {
+    let mut v: Vec<String> = e.attr("comment-ids").unwrap_or_default().split_whitespace().filter(|i| crate::comments::valid_id(i)).map(str::to_string).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// A whole-block anchor's attribute (`ids_attr`); any block but one kept verbatim.
+fn cm_attr(b: &Block) -> String {
+    if b.comments.is_empty() || matches!(b.kind, BlockKind::Raw { .. }) { return String::new() }
+    format!(" comment-ids=\"{}\"", esc_attr(&b.comments.join(" ")))
+}
+
+/// `<properties>` as the YAML `Document::props` holds: one `<property name type>`
+/// a line (`props::set` writes it), a `yaml` one as its lines.
+fn props_yaml(e: &Element) -> String {
+    use crate::props::Value;
+    let text = |n: &[Node]| n.iter().map(|c| match c { Node::Text(t) => t.as_str(), _ => "" }).collect::<String>();
+    let mut yaml = String::new();
+    for p in e.children.iter().filter_map(|n| match n { Node::El(p) if p.name == "property" => Some(p), _ => None }) {
+        let key = p.attr("name").unwrap_or_default();
+        if key.is_empty() { continue }
+        let t = text(&p.children);
+        let value = match p.attr("type").unwrap_or("text") {
+            "list" => Value::List(p.children.iter().filter_map(|n| match n { Node::El(i) if i.name == "item" => Some(text(&i.children)), _ => None }).collect()),
+            "number" => Value::Number(t),
+            "checkbox" => Value::Checkbox(t.trim() == "true"),
+            "date" => Value::Date(t),
+            "datetime" => Value::DateTime(t),
+            "yaml" => { yaml.push_str(t.trim_end_matches('\n')); yaml.push('\n'); continue }
+            _ => Value::Text(t),
+        };
+        yaml = crate::props::set(&yaml, key, &value);
+    }
+    yaml
+}
+
+/// `Document::props` as `<properties>` (nothing when there are none). What
+/// the YAML has besides properties (comments) a DocxXML page doesn't keep.
+fn write_props(yaml: &str, s: &mut String) {
+    use crate::props::Value;
+    let props = crate::props::parse(yaml);
+    if props.is_empty() { return }
+    s.push_str("<properties>\n");
+    for p in &props {
+        let (ty, body) = match &p.value {
+            Value::Text(t) => ("", esc(t)),
+            Value::List(v) => ("list", v.iter().map(|i| format!("<item>{}</item>", esc(i))).collect()),
+            Value::Number(t) => ("number", esc(t)),
+            Value::Checkbox(b) => ("checkbox", b.to_string()),
+            Value::Date(t) => ("date", esc(t)),
+            Value::DateTime(t) => ("datetime", esc(t)),
+            Value::Raw(t) => ("yaml", esc(t).replace('\n', "&#10;")),
+        };
+        let ty = if ty.is_empty() { String::new() } else { format!(" type=\"{ty}\"") };
+        indent(s, 1);
+        s.push_str(&format!("<property name=\"{}\"{ty}>{body}</property>\n", esc_attr(&p.key)));
+    }
+    s.push_str("</properties>\n");
 }
 
 pub(crate) fn is_block_tag(name: &str) -> bool {
@@ -177,7 +367,42 @@ fn parse_blocks(children: &[Node]) -> Vec<Block> {
     out
 }
 
+thread_local! {
+    /// While [`parse_with_ids`] reads: each block's Feishu `id`, by the block's own id.
+    static IDS: std::cell::RefCell<Option<std::collections::HashMap<u64, String>>> = const { std::cell::RefCell::new(None) }
+}
+
+/// `e` without its `id` (taken into `IDS` for the block made of it), when ids are being read.
+fn take_id(e: &Element) -> (Option<String>, Option<Element>) {
+    if !feishu() { return (None, None) }
+    let Some(id) = e.attr("id").map(str::to_string) else { return (None, None) };
+    let mut e = e.clone();
+    e.attrs.retain(|(k, _)| k != "id");
+    (Some(id), Some(e))
+}
+
+fn note_id(id: Option<String>, b: &Block) {
+    if let Some(id) = id { IDS.with_borrow_mut(|m| if let Some(m) = m { m.insert(b.id.0, id); }) }
+}
+
+/// A block kept verbatim carries no Feishu ids of its own or of blocks inside it.
+fn strip_ids(e: &Element) -> Element {
+    let mut e = e.clone();
+    e.attrs.retain(|(k, _)| k != "id");
+    for c in &mut e.children { if let Node::El(c) = c && is_block_tag(&c.name) { *c = strip_ids(c) } }
+    e
+}
+
 fn parse_block(e: &Element, out: &mut Vec<Block>) {
+    let (id, stripped) = take_id(e);
+    let e = stripped.as_ref().unwrap_or(e);
+    let at = out.len();
+    parse_block_inner(e, out);
+    // (a list's items note their own)
+    if out.len() == at + 1 { note_id(id, &out[at]) }
+}
+
+fn parse_block_inner(e: &Element, out: &mut Vec<Block>) {
     let name = e.name.as_str();
     // Ours: an Excalidraw scene. Other boards (飞书's `type="blank"`, cloud
     // ones), or a scene that doesn't read, stay as they came.
@@ -185,7 +410,9 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
         let json: String = e.children.iter().filter_map(|n| if let Node::Text(t) = n { Some(t.as_str()) } else { None }).collect();
         let height = e.attr("height").and_then(|v| v.parse::<f32>().ok()).filter(|h| h.is_finite() && *h > 0.).unwrap_or(crate::whiteboard::DEFAULT_HEIGHT);
         if let Some(bd) = crate::whiteboard::Board::from_scene(&json, height) {
-            out.push(Block::new(BlockKind::Board(std::sync::Arc::new(bd)), RichText::default()));
+            let mut b = Block::new(BlockKind::Board(std::sync::Arc::new(bd)), RichText::default());
+            b.comments = ids_attr(e);
+            out.push(b);
             return;
         }
     }
@@ -194,7 +421,9 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
         let height = e.attr("height").and_then(|v| v.parse::<f32>().ok()).filter(|h| h.is_finite() && *h > 0.).unwrap_or(crate::table::DEFAULT_HEIGHT);
         let named = |k: &str| e.attr(k).filter(|v| !v.is_empty()).map(str::to_string);
         let width = e.attr("width").and_then(|v| v.parse::<f32>().ok()).filter(|w| w.is_finite() && *w > 0.);
-        out.push(Block::new(BlockKind::DataTable(crate::table::TableRef { src: src.to_string(), table: named("table"), view: named("view"), height, width }), RichText::default()));
+        let mut b = Block::new(BlockKind::DataTable(crate::table::TableRef { src: src.to_string(), table: named("table"), view: named("view"), height, width }), RichText::default());
+        b.comments = ids_attr(e);
+        out.push(b);
         return;
     }
     let mut block = match name {
@@ -260,7 +489,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             Block::new(
                 BlockKind::Code {
                     lang: crate::lang::from_token(e.attr("lang").unwrap_or("")),
-                    caption: e.attr("caption").map(str::to_string),
+                    caption: caption_of(e),
                     wrap: e.attr("wrap") == Some("true"),
                     show_code: e.attr("view") == Some("code"),
                 },
@@ -276,9 +505,9 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
                 BlockKind::Image {
                     src_kind: kind,
                     src,
-                    width: e.attr("width").and_then(|v| v.parse().ok()),
-                    height: e.attr("height").and_then(|v| v.parse().ok()),
-                    caption: e.attr("caption").filter(|c| !c.is_empty()).map(str::to_string),
+                    width: e.attr("width").and_then(|v| v.parse::<f32>().ok()).map(|w| scaled(e, w)),
+                    height: e.attr("height").and_then(|v| v.parse::<f32>().ok()).map(|h| scaled(e, h)),
+                    caption: caption_of(e).filter(|c| !c.is_empty()),
                     crop: e.attr("crop").and_then(parse_crop),
                 },
                 RichText::default(),
@@ -305,8 +534,11 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
                 })
                 .map(|c| {
                     let ratio = c.attr("width-ratio").and_then(|v| v.parse().ok()).unwrap_or(0.5);
-                    Block::new(BlockKind::Column { ratio }, RichText::default())
-                        .with_children(non_empty(parse_blocks(&c.children)))
+                    let mut b = Block::new(BlockKind::Column { ratio }, RichText::default())
+                        .with_children(non_empty(parse_blocks(&c.children)));
+                    note_id(take_id(c).0, &b);
+                    b.comments = ids_attr(c);
+                    b
                 })
                 .collect();
             Block::new(BlockKind::Grid, RichText::default()).with_children(cols)
@@ -318,16 +550,37 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             Block::new(BlockKind::File(file_of(figure_source(e).unwrap_or(e), view)), RichText::default())
         }
         _ if is_inline_object(name) => Block::new(BlockKind::Text, inline_text(std::slice::from_ref(&Node::El(e.clone())))),
+        _ if feishu() => Block::new(BlockKind::Raw { tag: e.name.clone(), xml: serialize_el(&strip_ids(e)) }, RichText::default()),
         _ => Block::new(BlockKind::Raw { tag: e.name.clone(), xml: serialize_el(e) }, RichText::default()),
     };
     block.align = parse_align(e);
-    // Images are centred by default.
-    if e.name == "img" && e.attr("align").is_none() {
+    // Images are centred by default (飞书's are left: it leaves `align` out for left).
+    if e.name == "img" && e.attr("align").is_none() && !feishu() {
         block.align = Align::Center;
     }
     block.folded = e.attr("folded") == Some("true");
     block.bg = parse_bg(e, &block.kind);
+    if !matches!(block.kind, BlockKind::Raw { .. }) { block.comments = ids_attr(e); }
     out.push(block);
+}
+
+/// Reading a Feishu document ([`parse_with_ids`]).
+fn feishu() -> bool { IDS.with_borrow(|m| m.is_some()) }
+
+/// A code block's or image's caption; Feishu ends every one with a newline (an empty one is just that).
+fn caption_of(e: &Element) -> Option<String> {
+    let c = e.attr("caption")?;
+    if !feishu() { return Some(c.to_string()) }
+    let c = c.strip_suffix('\n').unwrap_or(c);
+    (!c.is_empty()).then(|| c.to_string())
+}
+
+/// Feishu keeps an image's natural size and the `scale` it is shown at; the model keeps the size shown.
+fn scaled(e: &Element, v: f32) -> f32 {
+    match e.attr("scale").and_then(|s| s.parse::<f32>().ok()).filter(|s| feishu() && s.is_finite() && *s > 0.) {
+        Some(s) => (v * s).round(),
+        None => v,
+    }
 }
 
 fn non_empty(mut v: Vec<Block>) -> Vec<Block> {
@@ -338,14 +591,24 @@ fn non_empty(mut v: Vec<Block>) -> Vec<Block> {
 }
 
 fn parse_li(li: &Element, ordered: bool) -> Block {
+    let (id, stripped) = take_id(li);
+    let li = stripped.as_ref().unwrap_or(li);
+    let b = parse_li_inner(li, ordered);
+    note_id(id, &b);
+    b
+}
+
+fn parse_li_inner(li: &Element, ordered: bool) -> Block {
     let (inline, mut nested) = split_inline_and_blocks(&li.children);
-    // A <li> whose only content is a <p> uses the paragraph's text.
+    // A <li> whose only content is a <p> uses the paragraph's text (and its nested blocks).
     let mut text = inline_text(&inline);
     if text.is_empty()
         && let Some(first) = nested.first()
         && matches!(first.kind, BlockKind::Text)
     {
-        text = nested.remove(0).text;
+        let first = nested.remove(0);
+        text = first.text;
+        nested.splice(0..0, first.children);
     }
     let kind = if ordered {
         let seq = li.attr("seq").and_then(|s| s.parse().ok());
@@ -357,6 +620,7 @@ fn parse_li(li: &Element, ordered: bool) -> Block {
     b.align = parse_align(li);
     b.folded = li.attr("folded") == Some("true");
     b.bg = parse_bg(li, &b.kind);
+    b.comments = ids_attr(li);
     b.children = nested;
     b
 }
@@ -686,7 +950,8 @@ fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) {
                     "u" => m.underline = true,
                     "del" | "s" => m.strike = true,
                     "code" => m.code = true,
-                    "a" if e.attr("type") != Some("url-preview") || e.attr("href").is_some() => {
+                    // 飞书's 链接预览 (`<a type="url-preview">`) has no style here: kept whole, as an object.
+                    "a" if e.attr("type") != Some("url-preview") => {
                         m.link = e.attr("href").map(str::to_string);
                     }
                     "span" => {
@@ -696,6 +961,7 @@ fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) {
                         if let Some(c) = e.attr("background-color") {
                             m.bg_color = Some(ColorName(c.into()));
                         }
+                        for id in ids_attr(e) { crate::comments::add_id(&mut m.comments, &id); }
                     }
                     _ => {
                         // Inline objects (equations, mentions, ...) are one U+FFFC
@@ -739,8 +1005,20 @@ pub fn serialize(doc: &Document) -> String {
     s.push('>');
     write_inline(&doc.title, &mut s);
     s.push_str("</title>\n");
+    if let Some(yaml) = &doc.props { write_props(yaml, &mut s); }
     write_blocks(&doc.blocks, &mut s, 0);
+    write_comments(&doc.comments, &mut s);
     s
+}
+
+/// DocxXML on one line, nothing indented: what goes to Feishu, which takes the spaces and
+/// newlines between blocks for text (feishu-sync.md §8.2). Written as table cells are (newlines
+/// in content as `&#10;`), so it reads back as [`serialize`]'s output does.
+pub fn serialize_compact(doc: &Document) -> String {
+    let outer = IN_CELL.replace(true);
+    let s = serialize(doc);
+    IN_CELL.set(outer);
+    s.replace('\n', "")
 }
 
 thread_local! {
@@ -805,7 +1083,7 @@ fn write_blocks(blocks: &[Block], s: &mut String, depth: usize) {
                         BlockKind::Ordered { seq: Some(n) } => format!(" seq=\"{n}\""),
                         _ => String::new(),
                     };
-                    s.push_str(&format!("<li{seq}{}{}{}>", align_attr(li.align), bg_attr(li), folded_attr(li.folded)));
+                    s.push_str(&format!("<li{seq}{}{}{}{}>", align_attr(li.align), bg_attr(li), folded_attr(li.folded), cm_attr(li)));
                     write_inline(&li.text, s);
                     // An empty item's first child paragraph would be read
                     // back as the item's own text (parse_li); spell it out.
@@ -849,7 +1127,7 @@ fn write_text_with_children(b: &Block, close: &str, s: &mut String, depth: usize
 
 fn write_block(b: &Block, s: &mut String, depth: usize) {
     indent(s, depth);
-    let al = format!("{}{}", align_attr(b.align), bg_attr(b));
+    let al = format!("{}{}{}", align_attr(b.align), bg_attr(b), cm_attr(b));
     let fo = folded_attr(b.folded && b.kind.has_text());
     match &b.kind {
         BlockKind::Text => {
@@ -884,12 +1162,13 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 s.push_str(" view=\"code\"");
             }
             s.push_str(fo);
+            s.push_str(&cm_attr(b));
             s.push_str("><code>");
             s.push_str(&esc(&b.text.text));
             s.push_str("</code></pre>\n");
         }
         BlockKind::Quote => {
-            s.push_str(&format!("<blockquote{}>\n", bg_attr(b)));
+            s.push_str(&format!("<blockquote{}{}>\n", bg_attr(b), cm_attr(b)));
             write_blocks(&b.children, s, depth + 1);
             indent(s, depth);
             s.push_str("</blockquote>\n");
@@ -908,13 +1187,14 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             if let Some(t) = md {
                 s.push_str(&format!(" md-type=\"{}\"", esc_attr(t)));
             }
+            s.push_str(&cm_attr(b));
             s.push_str(">\n");
             write_blocks(&b.children, s, depth + 1);
             indent(s, depth);
             s.push_str("</callout>\n");
         }
-        BlockKind::Divider => s.push_str("<hr/>\n"),
-        BlockKind::SubPageList => s.push_str("<sub-page-list/>\n"),
+        BlockKind::Divider => s.push_str(&format!("<hr{}/>\n", cm_attr(b))),
+        BlockKind::SubPageList => s.push_str(&format!("<sub-page-list{}/>\n", cm_attr(b))),
         BlockKind::Countdown(c) => {
             s.push_str(&format!(
                 "<countdown duration=\"{}\" start-time=\"{}\" notify=\"{}\" color=\"{}\" timing=\"{}\"",
@@ -931,6 +1211,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             if !c.date.is_empty() {
                 s.push_str(&format!(" date=\"{}\" time=\"{}\"", esc_attr(&c.date), esc_attr(&c.time)));
             }
+            s.push_str(&cm_attr(b));
             s.push_str("/>\n");
         }
         BlockKind::File(f) => {
@@ -959,15 +1240,16 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 Align::Right => " align=\"right\"",
                 Align::Justify => " align=\"justify\"",
             });
+            s.push_str(&cm_attr(b));
             s.push_str("/>\n");
         }
-        BlockKind::Table(t) => write_table(t, s, depth),
+        BlockKind::Table(t) => write_table(t, s, depth, &cm_attr(b)),
         BlockKind::Grid => {
-            s.push_str("<grid>\n");
+            s.push_str(&format!("<grid{}>\n", cm_attr(b)));
             for col in &b.children {
                 let ratio = if let BlockKind::Column { ratio } = col.kind { ratio } else { 0.5 };
                 indent(s, depth + 1);
-                s.push_str(&format!("<column width-ratio=\"{}\">\n", fmt_num(ratio)));
+                s.push_str(&format!("<column width-ratio=\"{}\"{}>\n", fmt_num(ratio), cm_attr(col)));
                 write_blocks(&col.children, s, depth + 2);
                 indent(s, depth + 1);
                 s.push_str("</column>\n");
@@ -976,13 +1258,13 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             s.push_str("</grid>\n");
         }
         BlockKind::Column { ratio } => {
-            s.push_str(&format!("<column width-ratio=\"{}\">\n", fmt_num(*ratio)));
+            s.push_str(&format!("<column width-ratio=\"{}\"{}>\n", fmt_num(*ratio), cm_attr(b)));
             write_blocks(&b.children, s, depth + 1);
             indent(s, depth);
             s.push_str("</column>\n");
         }
         BlockKind::Board(bd) => {
-            s.push_str(&format!("<whiteboard type=\"excalidraw\" height=\"{}\">", fmt_num(bd.height)));
+            s.push_str(&format!("<whiteboard type=\"excalidraw\" height=\"{}\"{}>", fmt_num(bd.height), cm_attr(b)));
             s.push_str(&esc(&bd.scene_json()));
             s.push_str("</whiteboard>\n");
         }
@@ -992,6 +1274,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             if let Some(n) = &t.view { s.push_str(&format!(" view=\"{}\"", esc_attr(n))); }
             s.push_str(&format!(" height=\"{}\"", fmt_num(t.height)));
             if let Some(w) = t.width { s.push_str(&format!(" width=\"{}\"", fmt_num(w))); }
+            s.push_str(&cm_attr(b));
             s.push_str("/>\n");
         }
         BlockKind::Raw { xml, .. } => {
@@ -1017,11 +1300,12 @@ fn fmt_num(v: f32) -> String {
     if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{}", (v * 1000.0).round() / 1000.0) }
 }
 
-fn write_table(t: &Table, s: &mut String, depth: usize) {
+fn write_table(t: &Table, s: &mut String, depth: usize, extra: &str) {
     s.push_str("<table");
     if let Some(c) = &t.caption {
         s.push_str(&format!(" caption=\"{}\"", esc_attr(c)));
     }
+    s.push_str(extra);
     s.push_str(">\n");
     indent(s, depth + 1);
     s.push_str("<colgroup>");
@@ -1083,6 +1367,10 @@ fn write_table(t: &Table, s: &mut String, depth: usize) {
 /// wrappers share the elements, so a colored paragraph is one `<span>`.
 fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
     let mut w = vec![];
+    // Outermost, so words commented across styles are one element.
+    if !m.comments.is_empty() {
+        w.push((format!("<span comment-ids=\"{}\">", esc_attr(&m.comments.join(" "))), "</span>"));
+    }
     if m.text_color.is_some() || m.bg_color.is_some() {
         let mut open = "<span".to_string();
         if let Some(c) = &m.text_color {

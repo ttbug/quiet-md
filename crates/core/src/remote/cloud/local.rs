@@ -24,6 +24,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// A secret in the system keychain.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+type Keychained = keyring_core::Entry;
+#[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+type Keychained = keyring::Entry;
+
 pub const DEFAULT_API: &str = "https://api.quiet.md";
 /// A first upload commits this many files at most at a time (§6.4) …
 pub const BATCH_FILES: usize = if cfg!(test) { 50 } else { 500 };
@@ -32,12 +38,140 @@ pub const BATCH_BYTES: u64 = 200 * 1024 * 1024;
 #[cfg(not(target_family = "wasm"))]
 const KEYCHAIN_SERVICE: &str = "md.quiet.cloud";
 
-/// The service: `QUIET_CLOUD_API`, else the one the build was made for (`QUIET_CLOUD_API` at
-/// compile time: a phone build for staging, which an app on a phone can't be told at launch), else
-/// `https://api.quiet.md`; no trailing `/`.
-pub fn api_base() -> String {
+/// Quiet's own service: `QUIET_CLOUD_API`, else the one the build was made for (`QUIET_CLOUD_API`
+/// at compile time: a phone build for staging, which an app on a phone can't be told at launch),
+/// else `https://api.quiet.md`; no trailing `/`.
+pub fn official_base() -> String {
     let clean = |s: &str| Some(s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty());
     std::env::var("QUIET_CLOUD_API").ok().and_then(|s| clean(&s)).or_else(|| option_env!("QUIET_CLOUD_API").and_then(clean)).unwrap_or_else(|| DEFAULT_API.into())
+}
+
+/// The service this device syncs with: a server of the person's own when one is chosen
+/// ([`select`], `<app data>/cloud/server.json`), else Quiet's ([`official_base`]).
+pub fn api_base() -> String { selected(&data_dir().0).unwrap_or_else(official_base) }
+
+/// The app data cloud state lives under, and whether its token goes in the keychain:
+/// `QUIET_CLOUD_HOME` (each test device its own), else the app data (temporary for scripted runs).
+fn data_dir() -> (PathBuf, bool) {
+    match std::env::var_os("QUIET_CLOUD_HOME").filter(|v| !v.is_empty()) {
+        Some(d) => (PathBuf::from(d), false),
+        None => (crate::store::local_data_dir(), !cfg!(test) && std::env::var_os("QUIET_MD_HOME").is_none()),
+    }
+}
+
+/// `<data>/cloud/server.json`: the person's own server, when they chose one (`base`), and the last one
+/// they did (`own`, kept while they sync with Quiet's service again, to go back to).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Chosen { #[serde(default)] base: String, #[serde(default, skip_serializing_if = "Option::is_none")] own: Option<String> }
+
+fn chosen_file(data: &Path) -> PathBuf { data.join("cloud").join("server.json") }
+
+fn chosen(data: &Path) -> Chosen { crate::vfs::read(chosen_file(data)).ok().and_then(|b| serde_json::from_slice::<Chosen>(&b).ok()).unwrap_or_default() }
+
+/// The server of their own the person chose on this device (cloud-self-host.md), if any.
+pub fn selected(data: &Path) -> Option<String> { Some(chosen(data).base).filter(|b| !b.is_empty()) }
+
+/// The last server of their own the person chose on this device, chosen now or not.
+pub fn last_own(data: &Path) -> Option<String> { let c = chosen(data); Some(c.base).filter(|b| !b.is_empty()).or(c.own) }
+
+/// Syncs with `base` from now on (None: Quiet's service). Each keeps its own sign-in and folders
+/// (`<app data>/cloud/<host>/`), so switching back finds them as they were.
+pub fn select(data: &Path, base: Option<&str>) -> Result<()> {
+    let p = chosen_file(data);
+    let own = base.map(|b| b.trim_end_matches('/').to_string()).or_else(|| last_own(data));
+    let c = Chosen { base: base.map(|b| b.trim_end_matches('/').to_string()).unwrap_or_default(), own };
+    if c == Chosen::default() { return match crate::vfs::remove_file(&p) { Ok(()) => Ok(()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(local(&p, e)) } }
+    if let Some(d) = p.parent() { crate::vfs::create_dir_all(d).map_err(|e| local(d, e))? }
+    crate::store::write_atomic(&p, &serde_json::to_vec_pretty(&c).expect("encodes")).map_err(|e| local(&p, e))
+}
+
+/// Whether `base` is one of Quiet's own (not a server of the person's).
+pub fn is_official(base: &str) -> bool { base == official_base() || base == DEFAULT_API || host(base).ends_with("quiet.md") }
+
+// ------------------------------------------------------------ a server of one's own
+
+/// How to reach a self-hosted server: its address and the key or a one-time pairing code
+/// (cloud-self-host.md §2.3). Read from the link the server and the app hand out,
+/// `https://<server>/pair#<secret>`; from `quietmd://open?view=sync&connect=<that link>` (a QR code
+/// a phone scanned); or from the address and the secret pasted side by side.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Connection { pub base: String, pub secret: String }
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Connection({}, …)", self.base) }
+}
+
+impl Connection {
+    pub fn parse(s: &str) -> Option<Connection> {
+        let s = s.trim();
+        if let Some(rest) = s.strip_prefix("quietmd://").or_else(|| s.strip_prefix("QUIETMD://")) {
+            let q = rest.split_once('?')?.1;
+            let v = q.split('&').find_map(|p| p.strip_prefix("connect="))?;
+            return Connection::parse(&unquery(v)?);
+        }
+        let (addr, secret) = match s.split_once('#') {
+            Some((a, k)) => (a.trim(), k.trim()),
+            None => { let mut w = s.split_whitespace(); let a = w.next()?; let k = w.next()?; if w.next().is_some() { return None } (a, k) }
+        };
+        let base = server_base(addr)?;
+        let ok = (16..=200).contains(&secret.len()) && secret.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.~".contains(&c));
+        ok.then(|| Connection { base, secret: secret.into() })
+    }
+
+    /// The link that carries it, to show or put in a QR code.
+    pub fn link(&self) -> String { format!("{}/pair#{}", self.base, self.secret) }
+    /// The same as a `quietmd://` link: a phone's camera offers to open it in Quiet.
+    pub fn app_link(&self) -> String { format!("quietmd://open?view=sync&connect={}", query(&self.link()).replace('/', "%2F")) }
+}
+
+/// The QR code of `text`, rows of dark modules, with no quiet zone (the one showing it adds its own margin).
+pub fn qr(text: &str) -> Vec<Vec<bool>> {
+    let Ok(c) = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M) else { return vec![] };
+    let w = c.width();
+    let dark = c.to_colors();
+    (0..w).map(|y| (0..w).map(|x| dark[y * w + x] == qrcode::Color::Dark).collect()).collect()
+}
+
+/// [`qr`] in a terminal: two rows per line in half blocks, dark on light with a margin of two.
+pub fn qr_text(text: &str) -> String {
+    let m = qr(text);
+    let n = m.len() as i64;
+    let at = |x: i64, y: i64| x >= 0 && y >= 0 && x < n && y < n && m[y as usize][x as usize];
+    let mut out = String::new();
+    let mut y = -2;
+    while y < n + 2 {
+        for x in -2..n + 2 { out.push(match (at(x, y), at(x, y + 1)) { (false, false) => '█', (true, false) => '▄', (false, true) => '▀', (true, true) => ' ' }) }
+        out.push('\n');
+        y += 2;
+    }
+    out
+}
+
+/// `https://host[:port]` of an address someone pasted (`/pair` or other paths dropped); `http://`
+/// only for this computer (a local `wrangler dev`).
+pub fn server_base(addr: &str) -> Option<String> {
+    let addr = addr.trim().trim_end_matches('/');
+    let (scheme, rest) = match addr.split_once("://") { Some((s, r)) => (s.to_ascii_lowercase(), r), None => ("https".into(), addr) };
+    let host = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    let name = host.rsplit_once(':').map_or(host.as_str(), |(h, p)| if p.bytes().all(|c| c.is_ascii_digit()) { h } else { host.as_str() });
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-.[]:".contains(&c)) { return None }
+    let local = matches!(name, "localhost" | "127.0.0.1" | "[::1]");
+    match scheme.as_str() { "https" => Some(format!("https://{host}")), "http" if local => Some(format!("http://{host}")), _ => None }
+}
+
+/// `%xx` (and `+`) undone.
+fn unquery(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => { out.push(u8::from_str_radix(s.get(i + 1..i + 3)?, 16).ok()?); i += 3 }
+            b'+' => { out.push(b' '); i += 1 }
+            c => { out.push(c); i += 1 }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// `api.quiet.md` from `https://api.quiet.md`, a name for a folder.
@@ -51,10 +185,10 @@ pub fn web_base(base: &str) -> String {
     if base.contains("://api.") || base.contains(".api.") { base.replacen("api.", "app.", 1) } else { base.to_string() }
 }
 
-/// `macos`, `windows`, `linux` or `ios`; `web` in the browser.
+/// `macos`, `windows`, `linux`, `ios` or `android`; `web` in the browser.
 pub fn platform() -> &'static str {
     if cfg!(target_family = "wasm") { return "web" }
-    match std::env::consts::OS { "macos" => "macos", "windows" => "windows", "ios" => "ios", _ => "linux" }
+    match std::env::consts::OS { "macos" => "macos", "windows" => "windows", "ios" => "ios", "android" => "android", _ => "linux" }
 }
 
 /// `Quiet-App`: `<version>/<platform>` (the CLI says `cli`).
@@ -103,6 +237,10 @@ pub struct Config {
     /// turning it back on joins that library again instead of making a second one.
     #[serde(default)]
     pub former: std::collections::BTreeMap<String, String>,
+    /// The Worker a server of the person's own runs as, when this device deployed it (for upgrading it
+    /// where its address doesn't say: a domain of their own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
 }
 
 impl Config {
@@ -132,15 +270,15 @@ pub struct Home {
 }
 
 impl Home {
-    /// This computer's, for the service `QUIET_CLOUD_API` names: `QUIET_CLOUD_HOME`
+    /// This computer's, for the service it syncs with ([`api_base`]): in `QUIET_CLOUD_HOME`
     /// when set (each test device its own), else the app data (temporary for scripted runs).
-    pub fn new() -> Home {
-        let base = api_base();
-        match std::env::var_os("QUIET_CLOUD_HOME").filter(|v| !v.is_empty()) {
-            Some(d) => Home { data: PathBuf::from(d), base, keychain: false },
-            None => Home { data: crate::store::local_data_dir(), base, keychain: !cfg!(test) && std::env::var_os("QUIET_MD_HOME").is_none() },
-        }
-    }
+    pub fn new() -> Home { Home::for_base(&api_base()) }
+
+    /// This computer's, for the service at `base`.
+    pub fn for_base(base: &str) -> Home { let (data, keychain) = data_dir(); Home { data, base: base.into(), keychain } }
+
+    /// A server of the person's own (not Quiet's service).
+    pub fn self_hosted(&self) -> bool { !is_official(&self.base) }
 
     /// A home in `data` for `base`, the token kept in a file (tests).
     pub fn at(data: &Path, base: &str) -> Home { Home { data: data.into(), base: base.into(), keychain: false } }
@@ -199,18 +337,45 @@ impl Home {
 
     fn token_file(&self) -> PathBuf { self.dir().join("session") }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn entry(&self) -> Option<Keychained> { self.entry_named(&self.account()) }
+    /// The keychain item `account` of Quiet's service, if this Home keeps secrets there.
     #[cfg(target_os = "ios")]
-    fn entry(&self) -> Option<keyring_core::Entry> {
+    fn entry_named(&self, account: &str) -> Option<Keychained> {
         static STORE: std::sync::OnceLock<Option<Arc<keyring_core::CredentialStore>>> = std::sync::OnceLock::new();
         if !self.keychain { return None }
         let store = STORE.get_or_init(|| apple_native_keyring_store::protected::Store::new().ok().map(|s| s as Arc<keyring_core::CredentialStore>));
-        keyring_core::Entry::new_in_store(store.as_ref()?, KEYCHAIN_SERVICE, &host(&self.base)).ok()
+        keyring_core::Entry::new_in_store(store.as_ref()?, KEYCHAIN_SERVICE, account).ok()
     }
-    #[cfg(not(any(target_family = "wasm", target_os = "ios")))]
-    fn entry(&self) -> Option<keyring::Entry> { if self.keychain { keyring::Entry::new(KEYCHAIN_SERVICE, &host(&self.base)).ok() } else { None } }
+    /// Android: the Keystore-backed store the app set as keyring-core's default (src/android.rs).
+    #[cfg(target_os = "android")]
+    fn entry_named(&self, account: &str) -> Option<Keychained> { if self.keychain { keyring_core::Entry::new(KEYCHAIN_SERVICE, account).ok() } else { None } }
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    fn entry_named(&self, account: &str) -> Option<Keychained> { if self.keychain { keyring::Entry::new(KEYCHAIN_SERVICE, account).ok() } else { None } }
     /// The browser keeps the session in an HttpOnly cookie: no token here at all.
     #[cfg(target_family = "wasm")]
     fn entry(&self) -> Option<NoKeychain> { None }
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    fn account(&self) -> String { host(&self.base) }
+
+    /// The Cloudflare API token the person's own server was deployed with (desktop), kept beside its
+    /// session (keychain `cloudflare@<host>`, else the file `cloudflare`), for upgrading it later.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn cloudflare_token(&self) -> Option<String> {
+        if let Some(e) = self.entry_named(&format!("cloudflare@{}", host(&self.base))) && let Ok(t) = e.get_password() && !t.is_empty() { return Some(t) }
+        crate::vfs::read_to_string(self.dir().join("cloudflare")).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn set_cloudflare_token(&self, token: &str) -> Result<()> {
+        if let Some(e) = self.entry_named(&format!("cloudflare@{}", host(&self.base))) && e.set_password(token).is_ok() { return Ok(()) }
+        let p = self.dir().join("cloudflare");
+        if let Some(d) = p.parent() { crate::vfs::create_dir_all(d).map_err(|e| local(d, e))? }
+        crate::store::write_atomic(&p, token.as_bytes()).map_err(|e| local(&p, e))?;
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)); }
+        Ok(())
+    }
 
     /// The session token, if signed in.
     pub fn token(&self) -> Option<String> {
@@ -247,7 +412,9 @@ impl Home {
 
     pub fn set_last_state(&self, key: &str, s: &SyncState) {
         let d = self.state_dir(key);
-        if crate::vfs::create_dir_all(&d).is_ok() { let _ = crate::store::write_atomic(&d.join("status.json"), &serde_json::to_vec(s).expect("status encodes")); }
+        // Only what the sidebar says (synced at …), written after every round: never torn, but not
+        // worth a full flush of the disk each time.
+        if crate::vfs::create_dir_all(&d).is_ok() { let _ = crate::store::write_atomic_with(&d.join("status.json"), &serde_json::to_vec(s).expect("status encodes"), false, crate::store::Flush::Ordered); }
     }
 
     /// Whether folder `key` also syncs with GitHub (`<app data>/sync/<key>/github.json`): one or the other (§6.6).
@@ -291,13 +458,37 @@ impl Api {
 
     /// Google's id token (or a test one: `test:<secret>:<email>` on staging, `fake:<email>` with [`super::FakeCloud`]) for a session.
     pub fn sign_in(&self, id_token: &str, device: &Device, platform: &str) -> Result<SignedIn> {
-        let b = api::GoogleSignIn { id_token: id_token.into(), device_id: device.id.clone(), device_name: device.name.clone(), platform: platform.into() };
+        let b = api::GoogleSignIn { id_token: id_token.into(), code: None, device_id: device.id.clone(), device_name: device.name.clone(), platform: platform.into() };
+        self.call("POST", "/v1/auth/google", Some(serde_json::to_value(b).expect("encodes")))
+    }
+    /// Signs in with the code from Google's page, for the service to trade ([`api::GoogleCode`]).
+    pub fn sign_in_code(&self, code: &api::GoogleCode, device: &Device, platform: &str) -> Result<SignedIn> {
+        let b = api::GoogleSignIn { id_token: String::new(), code: Some(code.clone()), device_id: device.id.clone(), device_name: device.name.clone(), platform: platform.into() };
         self.call("POST", "/v1/auth/google", Some(serde_json::to_value(b).expect("encodes")))
     }
     /// Sign in with Apple's answer (`fake:<email>` as the identity token with [`super::FakeCloud`]).
     pub fn sign_in_apple(&self, a: &Apple, device: &Device, platform: &str) -> Result<SignedIn> {
         let b = api::AppleSignIn { identity_token: a.identity_token.clone(), authorization_code: a.authorization_code.clone(), nonce: a.nonce.clone(), name: a.name.clone(), device_id: device.id.clone(), device_name: device.name.clone(), platform: platform.into() };
         self.call("POST", "/v1/auth/apple", Some(serde_json::to_value(b).expect("encodes")))
+    }
+    /// A self-hosted server's key or a pairing code for a session (cloud-self-host.md §2.4).
+    pub fn pair(&self, secret: &str, device: &Device, platform: &str) -> Result<SignedIn> {
+        let b = api::PairSignIn { secret: secret.into(), device_id: device.id.clone(), device_name: device.name.clone(), platform: platform.into() };
+        self.call("POST", "/v1/auth/pair", Some(serde_json::to_value(b).expect("encodes")))
+    }
+    /// A one-time code another device connects with (self-hosted).
+    pub fn pair_code(&self) -> Result<api::PairCode> { self.call("POST", "/v1/pair", None) }
+    /// A new server key; the old one stops working (self-hosted).
+    pub fn rotate_key(&self) -> Result<api::NewKey> { self.call("POST", "/v1/selfhost/key", None) }
+    pub fn status(&self) -> Result<api::Status> { self.call("GET", "/v1/status", None) }
+    /// Sends a sign-in code to `email` (`fake:` addresses with [`super::FakeCloud`] get `123456`).
+    pub fn email_start(&self, email: &str) -> Result<api::EmailSent> {
+        self.call("POST", "/v1/auth/email/start", Some(serde_json::to_value(api::EmailStart { email: email.into() }).expect("encodes")))
+    }
+    /// The code sent to `email`, for a session.
+    pub fn sign_in_email(&self, email: &str, code: &str, device: &Device, platform: &str) -> Result<SignedIn> {
+        let b = api::EmailSignIn { email: email.into(), code: code.into(), device_id: device.id.clone(), device_name: device.name.clone(), platform: platform.into() };
+        self.call("POST", "/v1/auth/email/verify", Some(serde_json::to_value(b).expect("encodes")))
     }
     pub fn logout(&self) -> Result<()> { self.call::<serde_json::Value>("POST", "/v1/auth/logout", None).map(|_| ()) }
     pub fn me(&self) -> Result<Me> { self.call("GET", "/v1/me", None) }
@@ -319,6 +510,12 @@ impl Api {
     /// Libraries removed in the last 30 days, newest first.
     pub fn deleted(&self) -> Result<Vec<api::DeletedLibrary>> { self.call::<api::DeletedLibraries>("GET", "/v1/libraries?deleted=1", None).map(|l| l.libraries) }
     pub fn undelete(&self, id: &str) -> Result<Library> { self.call("POST", &format!("/v1/libraries/{id}/undelete"), None) }
+    /// Where the account's space goes, by folder (管理空间).
+    pub fn space(&self) -> Result<api::Space> { self.call("GET", "/v1/me/space", None) }
+    /// 清除历史版本: only the folder's current files stay; the space is freed within minutes.
+    pub fn clear_history(&self, id: &str) -> Result<api::Space> { self.call("POST", &format!("/v1/libraries/{id}/history/clear"), None) }
+    /// 永久删除 a folder removed from the cloud, not waiting for its 30 days.
+    pub fn purge(&self, id: &str) -> Result<api::Space> { self.call("POST", &format!("/v1/libraries/{id}/purge"), None) }
     /// Starts an export of every folder (with every older version when `history`); one at a time.
     pub fn start_export(&self, history: bool) -> Result<api::Export> { self.call("POST", "/v1/me/export", Some(serde_json::to_value(api::NewExport { history }).expect("encodes"))) }
     /// The account's exports, newest first; a ready one's `url` comes from [`Api::export`].
@@ -345,11 +542,60 @@ pub fn sign_in(home: &Home, http: Arc<dyn Http + Send + Sync>, id_token: &str, p
     keep(home, s)
 }
 
+/// Signs in with the code from Google's desktop page and keeps the session; returns who it is.
+/// The service trades the code (so this computer needn't reach Google, which a proxy may keep it
+/// from); one that can't yet ([`traded_here`]) gets the id token traded here with `exchange`.
+pub fn sign_in_code(home: &Home, http: Arc<dyn Http + Send + Sync>, code: &api::GoogleCode, exchange: &dyn Fn() -> Result<String>, platform: &str) -> Result<User> {
+    let device = home.device()?;
+    let api = home.api(http, platform);
+    let s = match api.sign_in_code(code, &device, platform) {
+        Err(e) if traded_here(&e) => api.sign_in(&exchange()?, &device, platform)?,
+        r => r?,
+    };
+    keep(home, s)
+}
+
+/// Whether the service turned Google's code away for this computer to trade itself: an older
+/// service asks for the id token, one without the desktop client's secret for no code.
+pub fn traded_here(e: &Error) -> bool { matches!(e, Error::Other(m) if m == "id_token" || m == "code") }
+
 /// Signs in with Sign in with Apple's answer and keeps the session; returns who it is.
 pub fn sign_in_apple(home: &Home, http: Arc<dyn Http + Send + Sync>, a: &Apple, platform: &str) -> Result<User> {
     let device = home.device()?;
     let s = home.api(http, platform).sign_in_apple(a, &device, platform)?;
     keep(home, s)
+}
+
+/// Connects this device to a server of the person's own and syncs with it from now on: checks
+/// it is one, pairs with the link's secret, keeps the session, chooses it ([`select`]).
+pub fn connect(http: Arc<dyn Http + Send + Sync>, c: &Connection, platform: &str) -> Result<(Home, User)> {
+    let home = Home::for_base(&c.base);
+    connect_in(&home, http, c, platform)?;
+    select(&home.data, Some(&c.base))?;
+    Ok((home.clone(), home.load().user.expect("just connected")))
+}
+
+/// [`connect`] in `home` (for `c.base`), without choosing it.
+pub fn connect_in(home: &Home, http: Arc<dyn Http + Send + Sync>, c: &Connection, platform: &str) -> Result<User> {
+    let api = Api { http: http.clone(), base: c.base.clone(), token: None, app: app_header(platform) };
+    let st = api.status().map_err(|e| match e { Error::Offline(m) => Error::Offline(m), _ => Error::Other(format!("{} isn't a Quiet sync server", c.base)) })?;
+    if !st.self_hosted() { return Err(Error::Other(format!("{} is Quiet's own service: sign in instead", c.base))) }
+    let device = home.device()?;
+    let s = api.pair(&c.secret, &device, platform)?;
+    keep(home, s)
+}
+
+/// Signs in with the code sent to `email` and keeps the session; returns who it is.
+pub fn sign_in_email(home: &Home, http: Arc<dyn Http + Send + Sync>, email: &str, code: &str, platform: &str) -> Result<User> {
+    let device = home.device()?;
+    let s = home.api(http, platform).sign_in_email(email, code, &device, platform)?;
+    keep(home, s)
+}
+
+/// What a person types for a code: full-width digits (a Chinese input method) as ASCII, spaces,
+/// dashes and anything else that isn't a digit left out (as pasted from the email).
+pub fn clean_code(s: &str) -> String {
+    s.chars().filter_map(|c| match c { '0'..='9' => Some(c), '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32), _ => None }).collect()
 }
 
 fn keep(home: &Home, s: SignedIn) -> Result<User> {
@@ -387,12 +633,14 @@ pub struct Run<'a> {
     pub user: String,
     pub device: Device,
     pub app: String,
+    /// The person's pause: set, requests under way are given up at once (a first upload or download stops in a second).
+    pub stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Run<'_> {
     pub fn remote(&self, library: &str) -> QuietCloud {
         let s = Session { base: self.home.base.clone(), token: self.token.clone(), device_id: self.device.id.clone(), device_name: self.device.name.clone(), app: self.app.clone() };
-        QuietCloud::new(self.http.clone(), s, library).with_cache(self.home.objects(&self.user))
+        QuietCloud::new(self.http.clone(), s, library).with_cache(self.home.objects(&self.user)).with_stop(self.stop.clone())
     }
     fn api(&self) -> Api { Api { http: self.http.clone(), base: self.home.base.clone(), token: Some(self.token.clone()), app: self.app.clone() } }
 }
@@ -437,6 +685,29 @@ pub fn sync_edit(run: &Run, link: &Link, paused: &dyn Fn() -> bool, progress: &d
 /// [`sync_folder`] (or [`sync_edit`], `assume`) through `folder`, which
 /// stands for the link's folder: the web client's notes what each write replaces.
 pub fn sync_in(run: &Run, link: &Link, folder: &dyn Folder, assume: bool, paused: &dyn Fn() -> bool, progress: &dyn Fn(Phase, u64, u64, Option<(u64, u64)>)) -> Result<(Done, Outcome)> {
+    // Paused in the middle of a request (given up, `Run::stop`): paused where the progress was, not a failure.
+    let at = std::cell::Cell::new((0u64, 0u64));
+    // The bar never goes back: files added meanwhile grow the total, not shrink what's done.
+    let shown = std::cell::Cell::new((Phase::Checking, 0f64));
+    let told = |p: Phase, done: u64, total: u64, bytes: Option<(u64, u64)>| {
+        let first = matches!(p, Phase::FirstUpload | Phase::FirstDownload);
+        if first { at.set((done, total)) }
+        let bytes = bytes.map(|(b, all)| {
+            if !first || all == 0 { return (b, all) }
+            let (q, f) = shown.get();
+            let f = if q == p { f.max(b as f64 / all as f64) } else { b as f64 / all as f64 };
+            shown.set((p, f.min(1.)));
+            (((f.min(1.)) * all as f64) as u64, all)
+        });
+        progress(p, done, total, bytes)
+    };
+    match sync_inner(run, link, folder, assume, paused, &told) {
+        Err(_) if paused() => { let (done, total) = at.get(); Ok((Done::Paused { done, total }, Outcome::default())) }
+        r => r,
+    }
+}
+
+fn sync_inner(run: &Run, link: &Link, folder: &dyn Folder, assume: bool, paused: &dyn Fn() -> bool, progress: &dyn Fn(Phase, u64, u64, Option<(u64, u64)>)) -> Result<(Done, Outcome)> {
     let _lock = run.home.folder_lock(&link.key, true)?;
     if !link.path.fs_is_dir() { return Err(Error::Local(format!("{} is not there", link.path.display()))) }
     // A folder inside another library: what its pages take from that one's pictures goes along.
@@ -505,26 +776,42 @@ pub fn sync_in(run: &Run, link: &Link, folder: &dyn Folder, assume: bool, paused
     let batched = !small && (head.is_none() || state.commit.is_some());
     let mut all = Outcome::default();
     if batched {
-        let total = pending.len() as u64;
-        let (mut done, mut sent) = (0usize, 0u64);
+        // The plan follows the folder: before each batch, what is still to go is read again, so a
+        // file removed meanwhile drops out (and the total with it), one added or changed goes up as
+        // it is now; the commit is always of the folder as it is.
+        let mut given: HashSet<String> = HashSet::new();
+        let (mut done, mut sent) = (0u64, 0u64);
         o.on_sent = Some(&on_sent);
-        progress(Phase::FirstUpload, 0, total, Some((0, bytes)));
-        while done < pending.len() {
-            if paused() { return Ok((Done::Paused { done: done as u64, total }, all)) }
+        progress(Phase::FirstUpload, 0, pending.len() as u64, Some((0, bytes)));
+        loop {
+            let st = State::load(&dir)?;
+            let mut rest: Vec<Local> = folder.list()?.into_iter().filter(|f| engine::synced(&f.path) && !st.files.contains_key(&f.path) && !given.contains(&f.path)).collect();
+            rest.sort_by(|a, b| a.path.cmp(&b.path));
+            let (total, all_bytes) = (done + rest.len() as u64, sent + rest.iter().map(|f| f.size).sum::<u64>());
+            if paused() { return Ok((Done::Paused { done, total }, all)) }
+            if rest.is_empty() { break }
             let (mut n, mut size) = (0, 0u64);
-            while done + n < pending.len() && n < BATCH_FILES && (n == 0 || size + pending[done + n].size <= BATCH_BYTES) { size += pending[done + n].size; n += 1 }
-            let gate = Gate { inner: folder, hidden: pending[done + n..].iter().map(|f| f.path.clone()).collect() };
-            window.set((done as u64, sent, size, total, bytes));
+            while n < rest.len() && n < BATCH_FILES && (n == 0 || size + rest[n].size <= BATCH_BYTES) { size += rest[n].size; n += 1 }
+            let gate = Gate { inner: folder, hidden: rest[n..].iter().map(|f| f.path.clone()).collect() };
+            window.set((done, sent, size, total, all_bytes));
             match engine::sync(&gate, &remote, &dir, &o) {
                 Ok(out) if out.needs_choice => return Ok((Done::NeedsChoice, out)),
                 Ok(out) => absorb(&mut all, out),
                 Err(Error::Other(m)) if m == GATED => break,
                 Err(e) => return Err(e),
             }
-            (done, sent) = (done + n, sent + size);
-            progress(Phase::FirstUpload, done as u64, total, Some((sent, bytes)));
+            given.extend(rest[..n].iter().map(|f| f.path.clone()));
+            (done, sent) = (done + n as u64, sent + size);
+            progress(Phase::FirstUpload, done, total, Some((sent, all_bytes)));
         }
-        if done >= pending.len() { return Ok((Done::Synced, all)) }
+        // What changed in files already sent, or was removed, meanwhile: one more pass, as the folder is now.
+        if !paused() {
+            o.on_sent = None;
+            let out = engine::sync(folder, &remote, &dir, &o)?;
+            if out.needs_choice { return Ok((Done::NeedsChoice, out)) }
+            absorb(&mut all, out);
+            return Ok((Done::Synced, all))
+        }
     }
     if state.commit.is_none() && first_total.is_none() && !pending.is_empty() {
         window.set((0, 0, bytes, here, bytes));

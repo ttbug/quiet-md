@@ -66,9 +66,9 @@ pub fn folders(a: &Args, out: &mut String) -> R<()> {
                 Err(AddError::System) => return Err(fail("too_broad", format!("{} is a system folder", dir.display())).hint("add the folder your notes are in, e.g. ~/Documents/Notes")),
                 Err(AddError::Other(e)) => return Err(fail("io", e)),
             }
-            // As 添加文件夹 asks first about a code project or a very big folder: here --force says yes.
+            // As 添加文件夹 asks first about a very big folder: here --force says yes.
             if !dir.join(INTERNAL).exists() && !a.has("force") {
-                let why = match fdl_core::shown::survey(&dir) { Survey::Plain => None, Survey::Project => Some("looks like a code project"), Survey::Big => Some("holds a great many files") };
+                let why = match fdl_core::shown::survey(&dir) { Survey::Plain => None, Survey::Big => Some("holds a great many files") };
                 if let Some(why) = why {
                     return Err(fail("confirm", format!("{} {why}; Quiet shows only its Markdown and Quiet documents, skips dependencies, build output and what .gitignore ignores, and adds a hidden .quiet folder", dir.display())).hint("add --force to add it anyway"));
                 }
@@ -189,7 +189,7 @@ fn doc_target(s: &mut Session, spec: &str) -> R<(Target, String)> {
         None => None,
     };
     let shown = match &block { Some(b) => format!("{}{b}", d.path), None => d.path.clone() };
-    Ok((Target::Doc { top: Some(app_key(s, &d.top.clone())?), doc: id, block }, shown))
+    Ok((Target::Doc { top: Some(app_key(s, &d.top.clone())?), doc: id, block, comment: None }, shown))
 }
 
 fn folder_target(s: &Session, spec: &str) -> R<(Target, String)> {

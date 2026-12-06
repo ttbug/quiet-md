@@ -10,6 +10,7 @@ use crate::store::{TRASH_DAYS, TrashEntry};
 use crate::design::{MenuItem, MenuLabel, MenuSeparator, Popover};
 pub(crate) use crate::ui::{ToastKind, list_header_text, row_hover, row_line};
 use crate::design::{Button, ButtonSize, Checkbox, Dialog};
+use crate::design::Pointer;
 use crate::theme::{self, Theme};
 use crate::ui::{ROW_RADIUS, TipExt, TitleBarExt, icon, ui_text};
 use gpui::{prelude::FluentBuilder, *};
@@ -45,7 +46,7 @@ fn remaining(deleted: u64, days: u64) -> String {
 
 /// The page header, as tall as the document's so the header pills sit in
 /// the same place: a 17pt semibold view title, and the open-sidebar
-/// button when the sidebar is hidden.
+/// button (and a downloaded update's) when the sidebar is hidden.
 pub(crate) fn page_header(ws: &Workspace, title: &'static str, left: f32, cx: &mut Context<Workspace>) -> Stateful<Div> {
     page_header_with(ws, div().text_size(px(17.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).child(crate::settings::label(title)), left, cx)
 }
@@ -53,7 +54,7 @@ pub(crate) fn page_header(ws: &Workspace, title: &'static str, left: f32, cx: &m
 /// `page_header` with any title element (a folder page puts its breadcrumbs there).
 pub(crate) fn page_header_with(ws: &Workspace, title: impl IntoElement, left: f32, cx: &mut Context<Workspace>) -> Stateful<Div> {
     // iOS: the drawer's button on its icon column (回收站's 展开侧栏 places its own)
-    let ios = cfg!(target_os = "ios");
+    let ios = cfg!(mobile);
     div()
         .id("page-header")
         .h(px(crate::app::HEADER_H))
@@ -61,20 +62,22 @@ pub(crate) fn page_header_with(ws: &Workspace, title: impl IntoElement, left: f3
         .flex()
         .items_center()
         // Clear of the traffic lights, like the document header.
-        .pl(if ws.sidebar_open { px(left) } else if ios && ws.view != crate::app::View::Trash { px(crate::sidebar::TOUCH_BUTTON_X) } else { px(theme::traffic_lights_w()) })
+        .pl(if !ws.tabs.corner.get() { px(left) } else if ios && ws.view != crate::app::View::Trash { px(crate::sidebar::TOUCH_BUTTON_X) } else { px(theme::traffic_lights_w()) })
         .pr(px(crate::ui::header_right_inset()))
         .title_bar()
         // 回收站 (设置's sidebar): 展开侧栏, as 设置's own header; a folder's page: the toggle. Either
         // way then the document header's rule, so the text after it starts where a document's
         // path does (a plain title 4 further in: a path's links carry 4 of padding).
-        .when(!ws.sidebar_open && ws.view == crate::app::View::Trash, |d| d.child(ws.header_navigation(cx))
+        .when(ws.tabs.corner.get() && ws.view == crate::app::View::Trash, |d| d.child(ws.header_navigation(cx))
             .child(div().ml(px(12.)).mr(px(16.)).child(crate::design::Separator::new().vertical().h(px(18.)))))
-        .when(!ws.sidebar_open && ws.view != crate::app::View::Trash, |d| {
+        .when(ws.tabs.corner.get() && ws.view != crate::app::View::Trash, |d| {
             d.child(
                 if ios { Button::ghost("open-sidebar").no_drag().icon(crate::sidebar::toggle_glyph(false)) } else { crate::ui::sidebar_opener("open-sidebar").ml(px(4.)) }
                     .tip(crate::settings::tr("展开侧栏", "Show sidebar"), Some(crate::shortcuts::hint("workspace::ToggleSidebar", "⌘ + ⌥ + B")))
                     .on_click(cx.listener(|w, _, _, cx| w.set_sidebar(true, cx))),
             )
+            // the sidebar's update button (a downloaded update), by its button while it is hidden, as on a document's header
+            .children(if ios { None } else { crate::settings::update_pill(cx) }.map(|p| div().ml(px(crate::app::HEADER_ACTIONS_GAP)).flex().child(p)))
             .child(div().mx(px(12.)).child(crate::design::Separator::new().vertical().h(px(18.))))
         })
         .child(title)
@@ -325,20 +328,30 @@ impl Workspace {
 
     fn purge_doc(&mut self, id: &str, cx: &mut Context<Self>) {
         let success = crate::settings::text("已彻底删除");
-        self.purge_trash(vec![id.to_string()], success, cx);
+        self.purge_trash(vec![id.to_string()], success, None, cx);
     }
 
     /// 清空回收站: purges every trashed page; stops at the first failure.
     fn empty_trash(&mut self, cx: &mut Context<Self>) {
         let ids: Vec<String> = self.trash.iter().map(|t| t.id.clone()).collect();
         let success = crate::settings::text("已清空回收站");
-        self.purge_trash(ids, success, cx);
+        self.purge_trash(ids, success, None, cx);
     }
 
-    fn purge_trash(&mut self, ids: Vec<String>, success: &'static str, cx: &mut Context<Self>) {
+    /// 管理空间's 清空回收站 for one top-level folder (`key`); then 检查未使用资源 there, since the
+    /// pictures only those pages used are unused now.
+    fn empty_trash_of(&mut self, key: &str, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.trash.iter().filter(|t| self.store.trash_top(&t.id).as_deref() == Some(key)).map(|t| t.id.clone()).collect();
+        let root = self.store.top_keys_dirs().into_iter().find(|(k, _)| k == key).map(|(_, d)| d);
+        if ids.is_empty() { if let Some(r) = root { self.check_unused(r, cx) } return }
+        self.purge_trash(ids, crate::settings::text("已清空回收站"), root, cx);
+    }
+
+    /// `then`: a top-level folder to check for unused assets once the pages are gone.
+    fn purge_trash(&mut self, ids: Vec<String>, success: &'static str, then: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
         if self.store.file_task_busy() || self.file_history.busy || ids.is_empty() { return; }
-        let later = ids.clone();
-        if self.after_tree_writes(move |w, _, cx| w.purge_trash(later, success, cx)) { return; }
+        let (later, after) = (ids.clone(), then.clone());
+        if self.after_tree_writes(move |w, _, cx| w.purge_trash(later, success, after, cx)) { return; }
         let Some(task_guard) = self.store.begin_file_task() else { return };
         // Each top-level folder's 回收站 is its own: one writer, and one write, per top-level folder.
         let mut writers: Vec<(String, crate::store::Store, Vec<String>)> = vec![];
@@ -371,8 +384,10 @@ impl Workspace {
                 for (key, trash) in listed.lists { w.trash = w.store.merge_trash(&key, trash); }
                 let mut errors = done.errors;
                 errors.extend(listed.warnings.iter().map(|s| crate::settings::diagnostic(s)));
-                if errors.is_empty() { w.show_toast(success, cx); }
-                else {
+                if errors.is_empty() {
+                    w.show_toast(success, cx);
+                    if let Some(root) = then { w.check_unused(root, cx) }
+                } else {
                     let msg = errors.iter().map(|e| crate::localized_format!("删除失败：{}", "Deleting the document failed: {}", crate::settings::diagnostic(e))).collect::<Vec<_>>().join("；");
                     w.show_toast_kind(crate::ui::ToastKind::Error, &msg, cx);
                     w.status = crate::app::SaveStatus::Failed(msg);
@@ -451,6 +466,9 @@ impl Workspace {
             Confirm::Restore(id) => self.restore_doc(&id, cx),
             Confirm::Purge(id) => self.purge_doc(&id, cx),
             Confirm::EmptyTrash => self.empty_trash(cx),
+            Confirm::EmptyTrashOf(key, _, _) => self.empty_trash_of(&key, cx),
+            Confirm::ClearHistory(lib, _, _) => crate::cloud::Cloud::clear_history(&lib, cx),
+            Confirm::PurgeLibrary(lib, _) => crate::cloud::Cloud::purge_library(&lib, cx),
             Confirm::RemoveUnused(root, files) => self.remove_unused_assets(root, files, cx),
             Confirm::Refs { show, no_ask } => {
                 if no_ask {
@@ -470,6 +488,7 @@ impl Workspace {
             Confirm::RemoveFromCloud(key, _) => self.remove_from_cloud(&key, cx),
             Confirm::ClearBrowser(_) => crate::cloud::Cloud::sign_in(cx),
             Confirm::DeleteAccount(_) => crate::cloud::Cloud::delete_account(cx),
+            Confirm::RotateKey => crate::cloud::Cloud::rotate_key(cx),
             Confirm::Import { what, target } => self.import_dropped(what, target, window, cx),
             Confirm::Convert { id, markdown, .. } => self.convert_doc(&id, markdown, window, cx),
             Confirm::AddFolder(ask) => self.add_asked_folder(ask, window, cx),
@@ -573,6 +592,25 @@ impl Workspace {
                 crate::settings::text("清空"),
                 true,
             ),
+            Confirm::EmptyTrashOf(_, name, n) => (
+                crate::localized_format!("清空「{}」的回收站？", "Empty the Trash of “{}”?", name),
+                format!("{} {}", crate::localized_count!(*n, "回收站中的 {} 项将被彻底删除，无法恢复。", "The {} item in its Trash will be deleted permanently. This cannot be undone.", "The {} items in its Trash will be deleted permanently. This cannot be undone.", *n),
+                    crate::settings::tr("之后会检查哪些图片和附件不再被使用，由你决定是否移除。", "Afterwards, the pictures and attachments nothing uses any more are listed for you to remove.")),
+                crate::settings::tr("清空", "Empty"),
+                true,
+            ),
+            Confirm::ClearHistory(_, name, bytes) => (
+                crate::localized_format!("清除「{}」的历史版本？", "Clear the version history of “{}”?", name),
+                crate::localized_format!("云端会只保留这个文件夹现在的文件，旧版本和删掉的文件（{}）会立即删除，无法找回；各设备上的文件不受影响。", "The cloud keeps only the folder’s files as they are now; older versions and deleted files ({}) are removed at once and can’t be restored. Files on your devices are not affected.", crate::cloud::ui::size(*bytes)),
+                crate::settings::tr("清除历史版本", "Clear History"),
+                true,
+            ),
+            Confirm::PurgeLibrary(_, name) => (
+                crate::localized_format!("永久删除「{}」？", "Delete “{}” permanently?", name),
+                crate::settings::tr("云端的这个文件夹和它的历史版本会立即删除，无法找回；各设备上已有的文件不受影响。", "This folder and its version history are deleted from the cloud at once and can’t be restored. Files already on your devices are not affected.").to_string(),
+                crate::settings::tr("永久删除", "Delete Permanently"),
+                true,
+            ),
             Confirm::Purge(_) => (crate::settings::text("确认彻底删除？").to_string(), crate::settings::text("彻底删除后，该页面及其子页面将无法恢复").to_string(), crate::settings::text("删除"), true),
             Confirm::RemoveUnused(_, files) => (
                 crate::settings::text("清理未使用资源").to_string(),
@@ -664,6 +702,12 @@ impl Workspace {
                 crate::settings::tr("注销账号", "Delete Account"),
                 true,
             ),
+            Confirm::RotateKey => (
+                crate::settings::tr("更换服务器密钥？", "Change the server key?").to_string(),
+                crate::settings::tr("旧的连接链接会立即失效，已经连接的设备不受影响。新的链接只显示一次。", "The old connection link stops working at once; devices already connected stay connected. The new link is shown only once.").to_string(),
+                crate::settings::tr("更换密钥", "Change Key"),
+                false,
+            ),
             Confirm::Convert { markdown, losses, .. } => (
                 if *markdown { crate::settings::tr("转换为 Markdown？", "Convert to Markdown?") } else { crate::settings::tr("转换为 Quiet 文档？", "Convert to a Quiet document?") }.to_string(),
                 crate::localized_format!("转换后会丢失：{}。原文件会移到回收站，可以从那里恢复。", "Converting drops {}. The original file goes to the Trash, where you can restore it.",
@@ -686,10 +730,7 @@ impl Workspace {
             }
             Confirm::AddFolder(ask) => {
                 let name = ask[0].0.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let why = match ask[0].1 {
-                    fdl_core::shown::Survey::Big => crate::localized_format!("这个文件夹里有 {} 多个文件。", "This folder holds more than {} files. ", crate::loading::grouped(fdl_core::shown::SURVEY_LIMIT)),
-                    _ => crate::settings::tr("这个文件夹看起来是代码项目。", "This folder looks like a code project. ").to_string(),
-                };
+                let why = crate::localized_format!("这个文件夹里有 {} 多个文件。", "This folder holds more than {} files. ", crate::loading::grouped(fdl_core::shown::SURVEY_LIMIT));
                 (
                     crate::localized_format!("添加「{}」？", "Add “{}”?", name),
                     why + crate::settings::tr("Quiet 只显示其中的 Markdown 文件和 Quiet 文档，不进入依赖、构建产物和 .gitignore 忽略的文件夹；添加后，文件夹里会多一个隐藏的 .quiet 文件夹。",
@@ -753,7 +794,7 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .cursor_default()
+                            .cursor_control()
                             .on_click(cx.listener(|w, _, _, cx| {
                                 if let Some(Confirm::Refs { no_ask, .. }) = &mut w.confirm {
                                     *no_ask = !*no_ask;

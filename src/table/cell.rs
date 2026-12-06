@@ -35,7 +35,7 @@ pub(crate) fn value_view(base: &Base, f: &Field, v: &Value, wrap: bool) -> AnyEl
         Value::Number(n) if f.ty == FieldType::Progress => div().w_full().flex().items_center().gap(px(8.))
             .child(div().flex_1().min_w(px(20.)).h(px(6.)).rounded(px(3.)).bg(crate::design::color::muted()).child(div().h_full().rounded(px(3.)).bg(Theme::primary()).w(relative(n.clamp(0., 1.) as f32))))
             .child(div().flex_none().text_color(Theme::text()).child(field::format_number(*n, f))).into_any_element(),
-        Value::Number(n) => div().w_full().flex().justify_end().text_color(Theme::text()).line_height(px(20.)).whitespace_nowrap().child(ui_text(field::format_number(*n, f)).strut()).into_any_element(),
+        Value::Number(n) => div().w_full().flex().justify_end().text_color(Theme::text()).line_height(px(20.)).whitespace_nowrap().child(ui_text(field::format_number(*n, f)).strut().end()).into_any_element(),
         Value::Text(s) if f.ty == FieldType::Url || f.ty == FieldType::Email => text_line(s.clone(), Theme::link(), false).into_any_element(),
         Value::Text(s) => text_line(s.clone(), Theme::text(), wrap).into_any_element(),
         Value::Date(_) | Value::List(_) => text_line(field::display_in(base, f, v), Theme::text(), wrap).into_any_element(),
@@ -47,7 +47,7 @@ pub(crate) fn content(v: &TableView, base: &Base, _t: &Table, f: &Field, r: &Rec
     let val = r.get(f.id);
     let cell: CellId = (r.id, f.id);
     match f.ty {
-        FieldType::Checkbox => div().w_full().flex().justify_center().child(div().id(("tb-chk", r.id as usize)).cursor_default().p(px(4.)).child(checkbox(matches!(val, Value::Bool(true))))
+        FieldType::Checkbox => div().w_full().flex().justify_center().child(div().id(("tb-chk", r.id as usize)).cursor_control().p(px(4.)).child(checkbox(matches!(val, Value::Bool(true))))
             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
                 cx.stop_propagation();
                 v.commit_edit(true, window, cx);
@@ -58,7 +58,7 @@ pub(crate) fn content(v: &TableView, base: &Base, _t: &Table, f: &Field, r: &Rec
             let n = val.as_number().unwrap_or(0.);
             div().group("tb-stars").flex().items_center().gap(px(2.)).children((1..=f.stars()).map(|s| {
                 let on = (s as f64) <= n;
-                div().id(("tb-star", (r.id as usize) << 4 | s as usize)).cursor_default().when(!on, |d| d.invisible().group_hover("tb-row", |s| s.visible()))
+                div().id(("tb-star", (r.id as usize) << 4 | s as usize)).cursor_control().when(!on, |d| d.invisible().group_hover("tb-row", |s| s.visible()))
                     .child(icon("star", 15., if on { star() } else { crate::design::color::border() }))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
                         cx.stop_propagation();

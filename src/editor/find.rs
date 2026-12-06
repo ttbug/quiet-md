@@ -11,6 +11,7 @@ use crate::design::{Button, ButtonSize, ButtonVariant, Field, FieldSize, Popover
 use gpui::{prelude::FluentBuilder, *};
 use regex::Regex;
 use std::ops::Range;
+use crate::design::Pointer;
 
 pub struct Find {
     /// 替换 tab selected.
@@ -62,6 +63,8 @@ const BTN_W: f32 = 80.;
 
 impl Editor {
     pub fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // a 数据库 in front searches its cells (it has no 替换)
+        if self.find_in_table(window, cx) { return }
         // Seed the query with a single-line selection, like the browser find bar.
         let (a, b) = self.core.ordered();
         if !self.core.in_block_mode() && a.block == b.block && a.offset < b.offset {
@@ -311,7 +314,7 @@ impl Editor {
                 .h_full()
                 .flex()
                 .items_center()
-                .cursor_default()
+                .cursor_control()
                 .text_size(px(15.))
                 .text_color(if active { crate::design::color::foreground() } else { Theme::text_caption() })
                 .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))

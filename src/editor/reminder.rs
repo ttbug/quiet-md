@@ -2,7 +2,7 @@
 //! colour (red once past due, orange within a week, blue later). Hovering
 //! shows the full date; a click opens the editor: a calendar, 设置时间 and
 //! 提醒 (how early). Due reminders post a system notification (see
-//! `Workspace::check_reminders`). Times are unix ms, days local.
+//! `reminders`, `Workspace::due_reminders`). Times are unix ms, days local.
 
 use super::core::Pos;
 use super::overlays::{Probe, at};
@@ -14,6 +14,7 @@ use crate::editor_theme::{Theme, c, craft};
 use crate::design::{Button, ButtonSize, Checkbox, Field, FieldSize, MenuItem, Popover, menu as dmenu};
 use gpui::{prelude::FluentBuilder, *};
 use std::{cell::Cell, rc::Rc, time::Duration};
+use crate::design::Pointer;
 
 pub const DAY: i64 = 86_400_000;
 const HOUR: i64 = 3_600_000;
@@ -314,7 +315,7 @@ impl RmUi {
         let tick = cx.spawn(async |this, cx| {
             loop {
                 let now = crate::time::now_ms() as i64;
-                let Ok(next) = this.update(cx, |e, _| next_change(&e.core.doc.reminders(), now)) else { break };
+                let Ok(next) = this.update(cx, |e, _| next_change(&e.core.reminders(), now)) else { break };
                 let wait = next.map_or(MINUTE, |t| (t - now).clamp(1000, MINUTE));
                 cx.background_executor().timer(Duration::from_millis(wait as u64)).await;
                 let due = next.is_some_and(|t| crate::time::now_ms() as i64 >= t);
@@ -569,7 +570,7 @@ impl Editor {
                         .justify_center()
                         .rounded(px(8.))
                         .text_size(px(13.))
-                        .cursor_default()
+                        .cursor_control()
                         .text_color(if sel {
                             gpui::white()
                         } else if is_today {
@@ -602,7 +603,7 @@ impl Editor {
         // 设置时间 / 提醒
         let timed = !r.whole_day;
         let check_row = |key: &'static str, on: bool, label: &'static str| {
-            div().id(key).h(px(22.)).mb(px(8.)).flex().items_center().cursor_default().child(Checkbox::new(on).mr(px(8.))).child(div().line_height(px(22.)).child(label))
+            div().id(key).h(px(22.)).mb(px(8.)).flex().items_center().cursor_control().child(Checkbox::new(on).mr(px(8.))).child(div().line_height(px(22.)).child(label))
         };
         let open = p.drop;
         // The selects: small select fields, focused while open.

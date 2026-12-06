@@ -14,6 +14,7 @@ use crate::design::menu::{LABEL_H, PAD, ROW_H, SEP_H};
 use crate::design::toolbar::{TOOLBAR_H, TOOLBAR_PAD, toolbar_layout};
 use crate::design::{ButtonGroup, ButtonGroupSeparator, Toggle, Toolbar};
 use gpui::{prelude::FluentBuilder, *};
+use crate::design::Pointer;
 
 const SLASH_W: f32 = crate::design::menu_w::MD;
 const SLASH_MAX_H: f32 = 351.;
@@ -21,7 +22,7 @@ pub(super) const MENU_W: f32 = crate::design::menu_w::MD;
 /// Table handle: 44.5 left of the grid, centred on the column-dot row 16.5 above it.
 const TABLE_HANDLE_DX: f32 = 44.5;
 const TABLE_HANDLE_DY: f32 = 16.5 + 13.;
-/// The selection toolbar's items (design::toolbar): T▾, |, ≡▾, |, six marks and 转为公式, A▾, |, 更多; Markdown
+/// The selection toolbar's items (design::toolbar): T▾, |, ≡▾, |, six marks and 转为公式, A▾, |, 评论, 更多; Markdown
 /// documents drop ≡▾ and A▾ (and the rule after ≡▾).
 fn toolbar_widths(md: bool) -> Vec<f32> {
     use crate::design::toolbar::w;
@@ -29,7 +30,7 @@ fn toolbar_widths(md: bool) -> Vec<f32> {
     if !md { v.extend([w::DROPDOWN, w::SEPARATOR]) }
     v.extend([w::TOGGLE; 7]);
     if !md { v.push(w::SPLIT) }
-    v.extend([w::SEPARATOR, w::BUTTON]);
+    v.extend([w::SEPARATOR, w::TOGGLE, w::BUTTON]);
     v
 }
 /// Callout hover bar: a toolbar with the palette button; it floats 9px
@@ -158,7 +159,7 @@ fn swatch(id: impl Into<ElementId>, sel: bool, hairline: bool, inner: Div) -> St
         .rounded(px(4.))
         .border_2()
         .border_color(if sel { Theme::primary_500() } else { transparent_black() })
-        .cursor_default()
+        .cursor_control()
         .child(inner.size(px(22.)).rounded(px(2.)).when(hairline && !sel, |d| d.border_1().border_color(Theme::swatch_border())))
 }
 
@@ -340,6 +341,7 @@ impl Editor {
             Some(Menu::Lang { block, selected }) => self.lang_menu(block, selected, cx),
             Some(Menu::Emoji { target, selected }) => self.emoji_picker(target, selected, window, cx),
             Some(Menu::CoverEdit) => self.cover_menu(cx),
+            Some(Menu::Prop { key }) => self.prop_menu(&key, cx),
             Some(Menu::CoverPick { upload }) => self.cover_panel(upload, window, cx),
             Some(Menu::Button { block, offset }) => self.button_panel(block, offset, window, cx),
             Some(Menu::Reminder { block, offset }) => self.reminder_popover(block, offset, window, cx),
@@ -633,7 +635,7 @@ impl Editor {
             .id("size-grid")
             .mx(px(12.))
             .mb(px(12.))
-            .cursor_default()
+            .cursor_control()
             .on_hover(cx.listener(|e, hovered: &bool, _, cx| {
                 if !*hovered && e.size_pick != (0, 0) {
                     e.size_pick = (0, 0);
@@ -768,6 +770,7 @@ impl Editor {
             .child(separator_h().on_mouse_move(set_sub(None)))
             .child(row("bm-cut", "scissors", crate::settings::text("剪切"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Cut)))
             .child(row("bm-copy", "copy", crate::settings::text("复制"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Copy)))
+            .child(row("bm-comment", "comment", crate::settings::text("评论"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Comment)))
             .when(menu_downloads(&kind), |m| m.child(row("bm-download", "download", crate::settings::text("下载"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Download))))
             .child(row("bm-del", "trash-2", crate::settings::text("删除"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Delete)))
             .child(separator_h().on_mouse_move(set_sub(None)))
@@ -1324,6 +1327,20 @@ impl Editor {
             )
             .when(!self.markdown, |d| d.child(self.color_split("tb-color", matches!(dropdown, Some(Menu::Color)), cx)))
             .child(sep())
+            .child(
+                // 评论 (comments.md 5): a card for a new comment beside the page
+                Toggle::new("tb-comment")
+                    .editor_icon("comment")
+                    .tip_above(crate::settings::text("评论"), Some(crate::shortcuts::hint("editor::AddComment", "⌘ + Option + M")))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|e, _, window, cx| {
+                            cx.stop_propagation();
+                            e.menu = None;
+                            e.start_comment(window, cx);
+                        }),
+                    ),
+            )
             .child(
                 Button::ghost("tb-more")
                     .sized(ButtonSize::Sm)

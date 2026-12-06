@@ -6,6 +6,8 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 
 ## 已完成
 
+- 2026-12-06 解决 main（`9a5a6143`）的图标文档冲突：保留 Agent 与上游新增图标，核对实际 SVG 清单，统一为 86 个 Nucleo 界面图标、26 个自绘界面图标及 173 个编辑器图标（25 个 Nucleo、58 个 Lucide、90 个自绘）；图标清单、冲突标记及 workspace 编译检查（`gpui_platform/runtime_shaders`）通过，未创建合并提交。
+
 - 2026-12-05 解决 main（`70662a42`）的三处文档与忽略规则冲突：`.gitignore` 保留临时目录、Cloud 依赖及生成的 Xcode 工程忽略项；`THIRD_PARTY.md` 和 `docs/ICONS.md` 合并 Agent 与同步功能的自绘图标说明，并按实际 SVG 清单统一为 86 个 Nucleo 界面图标、23 个自绘界面图标及 171 个编辑器图标。图标清单、忽略规则及冲突检查通过，冲突文件已暂存，未创建合并提交。
 
 - 2026-12-05 解决 main（`31d0a795`）合并冲突：`src/app.rs` 同时保留 Agent 文档引用订阅与窗口可见性监听、Agent 面板显示条件与鼠标后退／前进监听。Release workspace 测试和普通／devtools 两种配置 Clippy 通过，未创建合并提交。

@@ -11,9 +11,21 @@ use fdl_core::remote::cloud::status::*;
 
 type Cx<'a> = Context<'a, Gallery>;
 
-const STATES: [(&str, &str); 9] = [("signed-out", "未登录"), ("closed-beta", "不在测试名单"), ("signing-in", "登录中"), ("synced", "已同步"), ("syncing", "同步中"), ("attention", "需要处理"), ("offline", "离线"), ("full", "空间满"), ("expired", "登录过期")];
+const STATES: [(&str, &str); 13] = [("signed-out", "未登录"), ("closed-beta", "不在测试名单"), ("signing-in", "登录中"), ("synced", "已同步"), ("syncing", "同步中"), ("attention", "需要处理"), ("offline", "离线"), ("full", "空间满"), ("expired", "登录过期"),
+    ("own-setup", "自己的服务器"), ("own-deploying", "部署中"), ("own-connected", "已连接"), ("own-link", "添加设备")];
 
 fn sample(state: &str) -> CloudStatus {
+    if let Some(own) = state.strip_prefix("own-") {
+        if own == "setup" { return CloudStatus { setup: Some(Setup::Choose), ..Default::default() } }
+        if own == "deploying" { return CloudStatus { setup: Some(Setup::Deploying { step: 3, of: 6 }), ..Default::default() } }
+        let mut s = Cloud::sample("synced");
+        s.account = AccountState::SignedIn { email: String::new(), name: "Quiet".into(), picture: None };
+        s.usage = Some(fdl_core::remote::cloud::api::Usage { current: 312 << 20, history: 41 << 20, quota: 4 << 30 });
+        s.sign_ins.clear();
+        s.server = Some(OwnServer { base: "https://quiet-sync.han.workers.dev".into(), info: Some(fdl_core::remote::cloud::api::ServerInfo { version: "0.2.2".into(), storage: "do".into(), region: "apac".into(), key: "set".into(), quota: 4 << 30 }) });
+        if own == "link" { s.setup = Some(Setup::Link { link: "https://quiet-sync.han.workers.dev/pair#qp_5k2m7q3x9w4z6v8t2r5n7p3c4d".into(), app_link: "quietmd://open?view=sync&connect=https%3A%2F%2Fquiet-sync.han.workers.dev%2Fpair%23qp_5k2m7q3x9w4z6v8t2r5n7p3c4d".into(), expires: Some(fdl_core::remote::cloud::now() + 600_000), key: false }) }
+        return s;
+    }
     if state == "expired" {
         let mut s = Cloud::sample("synced");
         s.account = AccountState::Expired { email: "han.meimei@example.com".into() };
@@ -32,7 +44,7 @@ fn on(cx: &mut Cx) -> OnAct {
 fn folder(key: &str, name: &str, state: SyncState) -> FolderSync { FolderSync { key: key.into(), name: name.into(), library: Some(format!("lib-{key}")), state, conflicts: 0 } }
 
 fn bar(place: conflict::Place, theirs: &str, places: usize) -> conflict::Bar {
-    conflict::Bar { record: "record.json".into(), device: "Han’s iPad".into(), place, theirs: theirs.into(), places, reverse: false }
+    conflict::Bar { record: "record.json".into(), device: "Han’s iPad".into(), place, theirs: theirs.into(), places, reverse: false, outside: false }
 }
 
 pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
@@ -44,7 +56,7 @@ pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         seg = seg.child(Segment::new(("sync-st", i), *label).selected(picked == i).on_click(tap(cx, move |g, _, _| { g.pick.insert(("sync-state", 0), i); })));
     }
     let live = div().flex().flex_col().gap(px(16.)).child(seg)
-        .child(div().w(px(640.)).child(page::page(&sample(STATES[picked].0), &on, None)));
+        .child(div().w(px(640.)).child(page::page(&sample(STATES[picked].0), &on, None, None)));
 
     // every sync state of a folder's row
     let states = vec![
@@ -67,7 +79,9 @@ pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
     let rows = |list: Vec<FolderSync>, id: &'static str| {
         let n = list.len();
         let mut c = Card::new(id).w(px(640.));
-        for (i, f) in list.iter().enumerate() { c = c.child(page::folder_row(f, quota, true, &on, None)); if i + 1 < n { c = c.child(Separator::new()); } }
+        for (i, f) in list.iter().enumerate() { // in another sync service already: iCloud on, Dropbox off
+            let drive = match f.key.as_str() { "a" => Some("icloud"), "i" => Some("dropbox"), _ => None };
+            c = c.child(page::folder_row(f, quota, true, &on, None, drive)); if i + 1 < n { c = c.child(Separator::new()); } }
         c
     };
     let attention: Vec<FolderSync> = reasons.into_iter().enumerate().map(|(i, r)| folder(&format!("r{i}"), "Quiet Notes", SyncState::Attention(r))).collect();
@@ -94,7 +108,8 @@ pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         .child(item("这里删掉的内容在另一台上改过", conflict::bar_el("g-bar-2", &bar(conflict::Place::Blocks { parent: vec![], start: 4, len: 0, ours: String::new() }, "A paragraph rewritten there.", 1), false, true, say(cx), |_, _| {}).w(px(640.))))
         .child(item("标题、图标或封面；一份记录有 3 处", conflict::bar_el("g-bar-3", &bar(conflict::Place::Head, "Weekly notes", 3), false, true, say(cx), |_, _| {}).w(px(640.))))
         .child(item("整个文件（不是文档，或没有共同的底）", conflict::bar_el("g-bar-4", &bar(conflict::Place::Whole, "", 1), false, true, say(cx), |_, _| {}).w(px(640.))))
-        .child(item("反过来：这里已换成另一台的，折叠里是我的", conflict::bar_el("g-bar-5", &conflict::Bar { reverse: true, ..bar(blocks.clone(), "Ship the beta on Thursday.", 1) }, true, true, say(cx), |_, _| {}).w(px(640.))));
+        .child(item("反过来：这里已换成另一台的，折叠里是我的", conflict::bar_el("g-bar-5", &conflict::Bar { reverse: true, ..bar(blocks.clone(), "Ship the beta on Thursday.", 1) }, true, true, say(cx), |_, _| {}).w(px(640.))))
+        .child(item("编辑时 Agent 也改了同一段（保存时合并）", conflict::bar_el("g-bar-6", &conflict::Bar { outside: true, device: "Claude Code".into(), ..bar(blocks.clone(), "Ship the beta on Friday.", 1) }, false, true, say(cx), |_, _| {}).w(px(640.))));
 
     let comps = row()
         .child(item("Progress 0 / 40% / 15%+5% / 100%", div().w(px(240.)).flex().flex_col().gap(px(12.)).child(Progress::new(0.)).child(Progress::new(0.4)).child(Progress::new(0.15).then(0.05)).child(Progress::new(1.))))

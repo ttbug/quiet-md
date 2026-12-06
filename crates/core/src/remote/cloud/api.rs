@@ -106,16 +106,27 @@ pub fn error_from(status: u16, body: &[u8], now: u64) -> Error {
 
 // ------------------------------------------------------------ bodies
 
-/// `POST /v1/auth/google`.
+/// `POST /v1/auth/google`: Google's id token, or (empty) the code from Google's page for the
+/// service to trade with the desktop client's secret, so the app needn't reach Google itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoogleSignIn {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id_token: String,
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<GoogleCode>,
     /// The app's device id (FORMAT 6) and its name.
     pub device_id: String,
     pub device_name: String,
     /// `macos`, `windows`, `linux`, `ios`, `web`, `cli`.
     pub platform: String,
 }
+
+/// What Google's page sent back to the desktop app's loopback port, with what the service needs
+/// to trade it: the PKCE verifier, the redirect it was sent to (`http://127.0.0.1:<port>`) and the
+/// nonce its id token must carry. An older service answers `bad_request` (`id_token`), one without
+/// the client's secret `bad_request` (`code`): the app trades it itself then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoogleCode { pub code: String, pub code_verifier: String, pub redirect_uri: String, pub nonce: String }
 
 /// `POST /v1/auth/apple`: Sign in with Apple's answer. `nonce` is the raw one; Apple's token
 /// carries its SHA-256. `name` comes only the first time a person authorizes the app.
@@ -130,6 +141,22 @@ pub struct AppleSignIn {
     pub device_name: String,
     pub platform: String,
 }
+
+/// `POST /v1/auth/email/start`: a sign-in code to `email`. The answer is the same whether or not an account has the address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailStart { pub email: String }
+
+/// What `/v1/auth/email/start` answers: seconds until another code may be asked for, and until this one expires.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailSent { pub resend_after: u64, pub expires_in: u64 }
+
+/// `POST /v1/auth/email/verify`: the code sent to `email`, for a session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailSignIn { pub email: String, pub code: String, pub device_id: String, pub device_name: String, pub platform: String }
+
+/// Why a code was refused (`unauthorized`'s message; cloud/shared/api.ts): try again, or ask for a new one.
+pub const EMAIL_CODE_WRONG: &str = "that code isn't right";
+pub const EMAIL_CODE_EXPIRED: &str = "that code has expired or was used; ask for a new one";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedIn { pub token: String, pub user: User }
@@ -148,17 +175,23 @@ pub struct User {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Me { pub user: User, pub usage: Usage, pub limits: Limits, #[serde(default)] pub sign_ins: Vec<SignInMethod> }
 
-/// One of the ways to sign in to the account (`google` or `apple`, with that account's email), Google first.
+/// One of the ways to sign in to the account (`google`, `apple` or `email`, with that account's email), Google first.
 /// `POST /v1/me/sign-ins` adds one ([`LinkSignIn`]), `DELETE /v1/me/sign-ins/:provider` takes one away (never the last).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignInMethod { pub provider: String, pub email: String }
 
-/// `POST /v1/me/sign-ins`: Google's id token, or Sign in with Apple's answer (as [`AppleSignIn`], without the device).
+/// `POST /v1/me/sign-ins`: Google's id token, Sign in with Apple's answer (as [`AppleSignIn`], without the device), or an address and the code sent to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "lowercase")]
 pub enum LinkSignIn {
-    Google { id_token: String },
+    Google {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        id_token: String,
+        #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+        code: Option<GoogleCode>,
+    },
     Apple { identity_token: String, #[serde(skip_serializing_if = "String::is_empty")] authorization_code: String, nonce: String, #[serde(skip_serializing_if = "Option::is_none")] name: Option<String> },
+    Email { email: String, code: String },
 }
 
 /// Why adding a way to sign in was refused (`forbidden`'s message; cloud/shared/api.ts).
@@ -243,6 +276,44 @@ pub struct DeletedLibrary {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeletedLibraries { pub libraries: Vec<DeletedLibrary> }
+
+/// Bytes and files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Amount { pub bytes: u64, pub files: u64 }
+
+/// `GET /v1/me/space` (Settings › Sync's 管理空间): where the account's space goes, by folder;
+/// `POST /v1/libraries/:id/history/clear` and `POST /v1/libraries/:id/purge` answer with it too.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Space { pub usage: Usage, pub libraries: Vec<LibrarySpace>, #[serde(default)] pub deleted: Vec<LibrarySpace> }
+
+/// A folder's current files by kind, its largest, and what only older versions hold (largest first).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibrarySpace {
+    pub id: String,
+    pub name: String,
+    /// When it was removed from the cloud (milliseconds since 1970); None: it's there.
+    #[serde(default)]
+    pub deleted: Option<u64>,
+    pub current: Amount,
+    pub kinds: Kinds,
+    pub history: Amount,
+    #[serde(default)]
+    pub largest: Vec<Sized>,
+    #[serde(default)]
+    pub largest_history: Vec<Kept>,
+}
+
+/// Current files by kind: documents, what asset folders hold, Quiet's 回收站 (`.quiet/trash/`), the rest of `.quiet/`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kinds { pub documents: Amount, pub attachments: Amount, pub trash: Amount, pub other: Amount }
+
+/// A current file and its size.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sized { pub path: String, pub size: u64 }
+
+/// A file's older versions: what they hold, how many, and whether the file itself is gone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept { pub path: String, pub bytes: u64, pub versions: u64, pub deleted: bool }
 
 /// `POST /v1/me/export`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,7 +438,33 @@ pub struct Status {
     pub min_app: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    /// `selfhost` on a server someone deployed on their own Cloudflare account (cloud-self-host.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerInfo>,
 }
+
+impl Status {
+    pub fn self_hosted(&self) -> bool { self.mode.as_deref() == Some("selfhost") }
+}
+
+/// A self-hosted server (`Status::server`): the code's version, where files are kept (`do`: Durable
+/// Objects, `r2`), the region its data went to, whether a key is set (`set`, `weak`, `missing`), the space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo { pub version: String, pub storage: String, pub region: String, pub key: String, pub quota: u64 }
+
+/// `POST /v1/auth/pair` (self-hosted): the server key or a one-time pairing code (`qp_…`), for a session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairSignIn { pub secret: String, pub device_id: String, pub device_name: String, pub platform: String }
+
+/// `POST /v1/pair`: a code for another device, the link carrying it, when it stops working (ms).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairCode { pub code: String, pub link: String, pub expires: u64 }
+
+/// `POST /v1/selfhost/key`: the new server key (shown once) and its link.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewKey { pub key: String, pub link: String }
 
 /// A message on `GET /v1/libraries/:id/live` (a WebSocket).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

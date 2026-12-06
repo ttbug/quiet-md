@@ -36,6 +36,10 @@ pub struct Conflict {
     /// ours back, Both keeps both.
     #[serde(default)]
     pub reverse: bool,
+    /// Not another device's: a program on this computer (an agent, a script) changed the file
+    /// while it was edited here, and the editor's save merged the two (`Store::save_editor_since`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
 }
 
 /// One place where ours was kept: `len` blocks from `start` among the
@@ -60,7 +64,7 @@ pub struct Region {
 pub enum Pick { Mine, Theirs, Both }
 
 fn fragment(blocks: &[Block]) -> String {
-    crate::docxml::serialize(&Document { title: Default::default(), icon: None, cover: None, blocks: blocks.to_vec() })
+    crate::docxml::serialize(&Document { title: Default::default(), icon: None, cover: None, blocks: blocks.to_vec(), props: None, comments: vec![] })
 }
 
 /// The record for a conflict sync just found (`engine::Found`).
@@ -74,7 +78,7 @@ pub fn from_found(path: &str, merged: &[u8], theirs: &[u8], places: &[Place], de
         }
         _ => Some(Region { parent: vec![], start: 0, len: 0, ours: String::new(), theirs: String::new(), head: true }),
     }).collect();
-    Conflict { path: path.into(), theirs: theirs.to_vec(), theirs_device: device.into(), theirs_device_id: String::new(), regions, time, reverse: false }
+    Conflict { path: path.into(), theirs: theirs.to_vec(), theirs_device: device.into(), theirs_device_id: String::new(), regions, time, reverse: false, outside: false }
 }
 
 fn siblings<'a>(doc: &'a Document, parent: &[usize]) -> Option<&'a Vec<Block>> {
@@ -162,7 +166,8 @@ fn own_ids(app_data: &Path) -> Vec<String> {
 /// - this device against itself (a push whose answer was lost, pulled back as another's by
 ///   builds before `engine::State::sending`), or this device's own metadata, which only it writes.
 fn moot(c: &Conflict, own: &[String]) -> bool {
-    let own_meta = |id: &String| c.path.strip_prefix(".quiet/meta/").and_then(|r| r.strip_prefix(id.as_str())).is_some_and(|r| r.starts_with('/') || r == ".json");
+    let own_meta = |id: &String| c.path.strip_prefix(".quiet/meta/").and_then(|r| r.strip_prefix(id.as_str())).is_some_and(|r| r.starts_with('/') || r == ".json")
+        || c.path.strip_prefix(".quiet/comments/").and_then(|r| r.strip_prefix(id.as_str())).is_some_and(|r| r.starts_with('/'));
     crate::remote::engine::merges_itself(&c.path) || own.contains(&c.theirs_device_id) || own.iter().any(own_meta)
 }
 

@@ -8,15 +8,18 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { P, decodeBatch, decodeFramed, encodeBatch, encodeFramed, type Changes, type ChangesFrom, type DeleteAccount, type Head, type HistoryOf, type LinkSignIn, type MoveHead, type NewExport, type NewLibrary, type Push, type RenameLibrary, type Restore, type Shas } from "../../shared/api";
 import { isKind, isSha, objectSha, type Kind } from "../../shared/objects";
-import { authenticate, link, signIn, signInApple, unlink, type Who } from "./auth";
+import { authenticate, emailStart, link, signIn, signInApple, signInEmail, unlink, type Who } from "./auth";
 import type { Env } from "./env";
 import { ApiError, body, errorResponse, fail, json, newId, now } from "./http";
 import { blobKey } from "./jobs";
 import type { Moved } from "./library";
 import * as ops from "./ops";
 import { zoneOf, type Zone } from "./zip";
+import { withObjects } from "./blobs";
+import * as self from "./selfhost";
 
 export { Account } from "./account";
+export { Blobs } from "./blobs";
 export { Library } from "./library";
 export { Limiter } from "./limiter";
 
@@ -25,6 +28,8 @@ export class Internal extends WorkerEntrypoint<Env> {
   private api = ops.internalApi(this.env);
   signIn(idToken: string, nonce: string | null, deviceName: string, ip: string | null = null) { return this.api.signIn(idToken, nonce, deviceName, ip); }
   signInApple(identityToken: string, code: string | null, nonce: string, name: string, deviceName: string, ip: string | null = null) { return this.api.signInApple(identityToken, code, nonce, name, deviceName, ip); }
+  emailStart(email: string, ip: string | null = null) { return this.api.emailStart(email, ip); }
+  signInEmail(email: string, code: string, deviceName: string, ip: string | null = null) { return this.api.signInEmail(email, code, deviceName, ip); }
   link(user: string, b: LinkSignIn, nonce: string | null) { return this.api.link(user, b, nonce); }
   unlink(user: string, provider: string) { return this.api.unlink(user, provider); }
   me(user: string) { return this.api.me(user); }
@@ -42,16 +47,28 @@ export class Internal extends WorkerEntrypoint<Env> {
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    withObjects(env);
+    const own = self.selfhost(env);
+    if (own && req.method === "OPTIONS") return self.preflight(env, req);
     let r: Response;
     try {
-      r = await route(req, env, ctx);
+      // /v1/status (asked often, before anything else) doesn't wait: one D1 round trip, not three.
+      if (own) {
+        const status = req.method === "GET" && new URL(req.url).pathname === "/v1/status";
+        const m = self.migrate(env);
+        self.lazyDue(env, ctx, (e) => m.then(() => ops.due(e)));
+        if (status) ctx.waitUntil(m.catch(() => {})); else await m;
+      }
+      r = own ? await selfRoute(req, env, ctx) : await route(req, env, ctx);
     } catch (e) {
       if (e instanceof ApiError) r = errorResponse(e);
       else { console.error(e); r = errorResponse(new ApiError("internal", "something went wrong on our side")); }
     }
-    return hardened(r);
+    return own ? self.withCors(env, req, hardened(r)) : hardened(r);
   },
   async scheduled(_c: ScheduledController, env: Env, ctx: ExecutionContext) {
+    withObjects(env);
+    if (self.selfhost(env)) await self.migrate(env);
     ctx.waitUntil(ops.due(env));
   },
 } satisfies ExportedHandler<Env>;
@@ -62,10 +79,37 @@ export default {
  */
 function hardened(r: Response): Response {
   if (r.status === 101 || r.webSocket) return r;
+  // A self-hosted server's own pages (selfhost.ts) bring their own policy.
+  if (r.headers.get("Content-Type")?.startsWith("text/html")) return r;
   const h = new Headers(r.headers);
   h.set("X-Content-Type-Options", "nosniff");
   h.set("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'");
   return new Response(r.body, { status: r.status, statusText: r.statusText, headers: h });
+}
+
+/**
+ * A self-hosted server (selfhost.ts): its pages, pairing in place of Google and Apple, its own
+ * status; then the service's routes as they are, minus the account's sign-ins and deleting it.
+ */
+async function selfRoute(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const url = new URL(req.url), base = url.origin, m = req.method, path = url.pathname.replace(/\/+$/, "") || "/";
+  env.PUBLIC_API ||= base;
+  if (m === "GET" && path === "/") return self.home(env, base);
+  if (m === "GET" && path === "/pair") return self.pairPage();
+  if (m === "GET" && path === "/v1/status") return json({ ...ops.status(env), mode: "selfhost", server: await self.info(env) });
+  if (path === "/v1/auth/google" || path === "/v1/auth/apple" || path.startsWith("/v1/auth/email/") || path.startsWith("/v1/me/sign-ins")) fail("not_found", "this server has no accounts: connect with its key (POST /v1/auth/pair)");
+  if (m === "DELETE" && path === "/v1/me") fail("forbidden", "a server of your own has no account to delete; remove the Worker in Cloudflare instead");
+  const protocol = Number(req.headers.get(P.headers.protocol) ?? (req.headers.get("Upgrade")?.toLowerCase() === "websocket" ? url.searchParams.get("protocol") : null));
+  if (m === "POST" && path === "/v1/auth/pair") {
+    if (!(protocol >= 1)) fail("upgrade_required", "update Quiet to keep syncing");
+    return json(await self.pair(env, req));
+  }
+  if (m === "POST" && (path === "/v1/pair" || path === "/v1/selfhost/key")) {
+    if (!(protocol >= 1)) fail("upgrade_required", "update Quiet to keep syncing");
+    const who = await authenticate(env, req, ctx);
+    return json(path === "/v1/pair" ? await self.pairCode(env, base, who.session) : await self.rotate(env, base));
+  }
+  return route(req, env, ctx);
 }
 
 async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -85,6 +129,8 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
 
   if (is("POST", "v1", "auth", "google")) return json(await signIn(env, req));
   if (is("POST", "v1", "auth", "apple")) return json(await signInApple(env, req));
+  if (is("POST", "v1", "auth", "email", "start")) return json(await emailStart(env, req));
+  if (is("POST", "v1", "auth", "email", "verify")) return json(await signInEmail(env, req));
 
   const who = await authenticate(env, req, ctx);
   const account = env.ACCOUNT.get(env.ACCOUNT.idFromName(who.user));
@@ -122,6 +168,8 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
     return json(ops.library({ id, name, format: b.format, head: null, created_at: t, updated_at: t, bytes: 0, files: 0 }), 201);
   }
   if (is("POST", "v1", "libraries", "*", "undelete")) return json(await ops.undeleteLibrary(env, who.user, parts[2]));
+  if (is("POST", "v1", "libraries", "*", "purge")) return json(await ops.purgeLibrary(env, who.user, parts[2]));
+  if (is("GET", "v1", "me", "space")) return json(await ops.space(env, who.user));
   if (parts[0] === "v1" && parts[1] === "libraries" && parts[2]) return inLibrary(req, env, ctx, who, parts[2], parts.slice(3), url);
 
   if (is("POST", "v1", "objects", "missing")) {
@@ -159,6 +207,7 @@ async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who
     return json(ops.library({ ...row, name }));
   }
   if (m === "DELETE" && r === "") { await ops.deleteLibrary(env, who.user, id); return json({}); }
+  if (m === "POST" && r === "history/clear") return json(await ops.clearHistory(env, who.user, id));
   if (m === "GET" && r === "head") return json(await lib.head());
   if (m === "POST" && r === "head") {
     const b = await body<MoveHead>(req);

@@ -12,26 +12,60 @@ export const H = protocol.headers;
 /** `head`: on `head_moved`, where the head is now (so the device needn't ask). */
 export interface ErrorBody { error: { code: ErrorCode; message: string; retry_after?: number; missing?: string[]; head?: Head } }
 
-export interface GoogleSignIn { id_token: string; device_id: string; device_name: string; platform: string }
+/**
+ * `POST /v1/auth/google`: Google's id token, or (no id_token) the code the desktop app's loopback port got
+ * from Google's page, for the service to trade with the desktop client's secret (`bad_request` `code` when
+ * it can't: the app trades it itself; an older service says `bad_request` `id_token`).
+ */
+export interface GoogleSignIn extends Partial<GoogleCode> { id_token?: string; device_id: string; device_name: string; platform: string }
+/** Google's code with its PKCE verifier, the loopback redirect it went to (`http://127.0.0.1:<port>`) and the nonce its id token carries. */
+export interface GoogleCode { code: string; code_verifier: string; redirect_uri: string; nonce: string }
 /** `POST /v1/auth/apple` (the iPhone and iPad app): Apple's identity token, its authorization code, the nonce in the clear (the token carries its SHA-256), and the name Apple gives only the first time. */
 export interface AppleSignIn { identity_token: string; authorization_code?: string; nonce: string; name?: string; device_id: string; device_name: string; platform: string }
+/**
+ * `POST /v1/auth/email/start`: send a sign-in code to `email`. The answer is the same whether or not an
+ * account has that address (`EmailSent`); `rate_limited` with `retry_after` before `resend_after` has passed.
+ * `POST /v1/auth/email/verify` (`EmailSignIn`): the code for a session, as the other sign-ins.
+ */
+export interface EmailStart { email: string }
+export interface EmailSent { sent: true; resend_after: number; expires_in: number }
+export interface EmailSignIn { email: string; code: string; device_id: string; device_name: string; platform: string }
+/** Why a code was refused (`unauthorized`'s message), which the clients tell apart: try again, or ask for a new one. */
+export const EMAIL_CODE_WRONG = "that code isn't right";
+export const EMAIL_CODE_EXPIRED = "that code has expired or was used; ask for a new one";
 export interface User { id: string; email: string; name: string; picture: string | null; plan: string }
 export interface SignedIn { token: string; user: User }
 export interface Usage { current: number; history: number; quota: number }
 export interface Limits { max_file_bytes: number; max_files_per_library: number; upload_bytes_per_hour: number }
 export interface Me { user: User; usage: Usage; limits: Limits; sign_ins: SignInMethod[] }
+/** Bytes and files. */
+export interface Amount { bytes: number; files: number }
+/**
+ * `GET /v1/me/space` (Settings › Sync's 管理空间): where the account's space goes, by folder.
+ * A folder's current files by kind (`documents`; `attachments`, what an asset folder holds;
+ * `trash`, Quiet's 回收站 in `.quiet/trash/`; `other`, the rest of `.quiet/`), its largest,
+ * and what only older versions hold (each kept version counted once), the largest first. From
+ * the history index, so a file in two folders counts in both; `usage` is the account's own count.
+ */
+export interface Space { usage: Usage; libraries: LibrarySpace[]; deleted: LibrarySpace[] }
+export interface LibrarySpace {
+  id: string; name: string; deleted: number | null;
+  current: Amount; kinds: { documents: Amount; attachments: Amount; trash: Amount; other: Amount };
+  history: Amount; largest: { path: string; size: number }[];
+  largest_history: { path: string; bytes: number; versions: number; deleted: boolean }[];
+}
 /** One way to sign in to the account (`Me.sign_ins`): the provider and the address it gave (Apple's may be its relay). */
 /** Why adding a way to sign in was refused (`forbidden`'s message), which the clients tell apart. */
 export const LINK_IN_USE = "it signs in to another Quiet account that has folders";
 export const LINK_HAS_ONE = "this account already signs in with another account of that kind";
-export interface SignInMethod { provider: "google" | "apple"; email: string }
+export interface SignInMethod { provider: "google" | "apple" | "email"; email: string }
 /**
  * `POST /v1/me/sign-ins`: one more way to sign in to this account, proved as signing in proves it (Google's id token,
- * or Apple's token with its nonce and code). An identity already on an account with nothing in it moves here (that
+ * Apple's token with its nonce and code, or an email address with the code sent to it). An identity already on an account with nothing in it moves here (that
  * account goes); on one with folders it is refused. `DELETE /v1/me/sign-ins/:provider` takes one away, never the last.
  * Both answer with the account's sign-ins as they are then.
  */
-export type LinkSignIn = { provider: "google"; id_token: string; nonce?: string } | ({ provider: "apple" } & Omit<AppleSignIn, "device_id" | "device_name" | "platform">);
+export type LinkSignIn = ({ provider: "google"; id_token?: string; nonce?: string } & Partial<Omit<GoogleCode, "nonce">>) | { provider: "email"; email: string; code: string } | ({ provider: "apple" } & Omit<AppleSignIn, "device_id" | "device_name" | "platform">);
 /**
  * `GET /v1/sessions`: the account's sign-ins that still work, most recently used first. `id` is the
  * first 16 hex digits of the token's hash (the token itself is never kept); `current`: the one asking.
@@ -98,7 +132,19 @@ export interface Export {
 export interface Exports { exports: Export[] }
 export interface Shas { shas: string[] }
 export interface Missing { missing: string[] }
-export interface Status { ok: boolean; protocol: number; min_protocol: number; min_app: string | null; message: string | null }
+/** `mode` and `server` only on a self-hosted server (docs/design/cloud-self-host.md). */
+export interface Status { ok: boolean; protocol: number; min_protocol: number; min_app: string | null; message: string | null; mode?: "selfhost"; server?: ServerInfo }
+/**
+ * A self-hosted server: the code's version, where files are kept (`do`: Durable Objects, `r2`), the region its
+ * data was placed in, whether a usable key is set (`weak`: QUIET_KEY under 16 characters), the space allowed.
+ */
+export interface ServerInfo { version: string; storage: "do" | "r2"; region: string; key: "set" | "weak" | "missing"; quota: number }
+/** `POST /v1/auth/pair` (self-hosted): the server key or a one-time pairing code (`qp_…`), for a session like a sign-in's. */
+export interface PairSignIn { secret: string; device_id: string; device_name: string; platform: string }
+/** `POST /v1/pair`: a pairing code for another device, the link that carries it, when it stops working. */
+export interface PairCode { code: string; link: string; expires: number }
+/** `POST /v1/selfhost/key`: the server's new key (shown once) and the link that carries it. */
+export interface NewKey { key: string; link: string }
 export type Live = { type: "head"; commit: string | null; seq: number } | { type: "ping" } | { type: "pong" };
 
 /** A line of JSON, then objects in the batch framing: `/commit`'s body and `/changes`' answer. */

@@ -92,7 +92,7 @@ Importar desde otra app… (en el menú Archivo) busca en el ordenador tus bibli
 - [x] Archivos Markdown, abiertos y editados donde están
 - [x] Pizarras: diagramas y bocetos a mano alzada, dentro de las notas o por separado
 - [x] Abre cualquier carpeta donde está, una junto a otra en la barra lateral
-- [x] Importa desde Obsidian, Logseq, SiYuan, Typora, iA Writer y cualquier carpeta de Markdown
+- [x] Importa desde Obsidian, Logseq, SiYuan (sus bases de datos como tablas de datos), Typora, iA Writer y cualquier carpeta de Markdown
 - [x] Modos de escritura: concentración, máquina de escribir y enfoque de párrafo
 - [x] Temas, modo oscuro y nueve idiomas
 - [x] Una CLI `quiet` y una skill para agentes de IA
@@ -127,6 +127,15 @@ Importar desde otra app… (en el menú Archivo) busca en el ordenador tus bibli
 También puedes descargarla desde [quiet.md](https://quiet.md/?lang=en). Todas las versiones y sus sumas SHA-256 están en [GitHub Releases](https://github.com/s1dashu/quiet-md/releases).
 
 En el primer arranque, Quiet abre directamente una carpeta **Quiet Notes** en tus Documentos (o la carpeta `Quiet.md` que creó una versión anterior) con la guía **Getting started**: un recorrido de diez minutos por las funciones principales. Nunca sobrescribe las notas que ya tengas. Añade otras carpetas o trae notas de otras apps cuando quieras, desde el menú Archivo.
+
+## Sincroniza a través de tu propio servidor
+
+¿Prefieres no usar una cuenta de Quiet? Pon el servicio de sincronización de Quiet en tu propia cuenta de Cloudflare. El plan gratuito basta, no hace falta cuenta de Quiet ni inicio de sesión con Google, y tus archivos solo pasan por tu cuenta.
+
+1. En Quiet, en un ordenador, abre Ajustes › Sincronización › **Tu propio servidor** › Desplegar en Cloudflare. **Abrir Cloudflare** crea un token de API con los permisos ya puestos. Pégalo y elige **Desplegar**. Tarda unos 20 segundos y el ordenador queda conectado.
+2. Para un móvil, elige **Añadir dispositivo** en el ordenador y escanea el código QR con la cámara. En otro ordenador, pega en la misma página el enlace que da Añadir dispositivo.
+
+En China continental, `workers.dev` no es accesible: al desplegar, indica un nombre de host de un dominio que tengas en Cloudflare. Desde la línea de comandos: `quiet sync deploy --token-stdin < token.txt` y luego `quiet sync pair`. También hay un botón [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/s1dashu/quiet-md/tree/main/cloud/selfhost), y los detalles están en [cloud/selfhost](../../cloud/selfhost/README.md).
 
 ## Rendimiento
 

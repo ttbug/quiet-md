@@ -7,8 +7,11 @@
 mod app_control;
 mod blocks;
 mod boards;
+mod comments;
 mod entries;
 mod fail;
+mod feishu;
+mod git;
 mod help;
 mod js;
 mod library;
@@ -41,7 +44,7 @@ pub struct Args {
     flags: Vec<String>,
 }
 
-const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "seq-auto", "no-seq-auto", "relative", "all", "regex", "device", "merge", "everywhere"];
+const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "seq-auto", "no-seq-auto", "relative", "all", "regex", "device", "merge", "everywhere", "token-stdin", "page", "solved", "lark", "secret-stdin", "device-code", "watch", "no-sync", "delete-on-feishu", "browser"];
 
 pub fn parse(raw: Vec<String>) -> R<Args> {
     let a = parse_as(raw.clone(), false)?;
@@ -61,6 +64,8 @@ fn parse_as(raw: Vec<String>, table: bool) -> R<Args> {
             // `--stats` alone, or `--stats sum,average` / `--stats 页数=sum` (after DOC, any word: a wrong one is reported)
             Some(n) if table && n == "stats" && it.peek().is_some_and(|v| !v.starts_with("--") && (a.pos.len() >= 2 || v.contains('=') || v.split(',').all(|x| tables::stat_named(x).is_some()))) => { let v = it.next().unwrap(); a.opt.entry(n).or_default().push(v); }
             Some(n) if FLAGS.contains(&n.as_str()) && !(table && matches!(n.as_str(), "start" | "end")) => a.flags.push(n),
+            // `quiet sync login --email` asks for the address; `--email ADDRESS` names it.
+            Some(n) if n == "email" && it.peek().is_none_or(|v| v.starts_with("--")) => a.flags.push(n),
             Some(n) => { let v = it.next().ok_or_else(|| fail("usage", format!("--{n} needs a value")))?; a.opt.entry(n).or_default().push(v); }
             None => a.pos.push(s),
         }
@@ -140,7 +145,8 @@ fn cells(a: &Args) -> R<Option<Value>> {
 
 const WRITES: &[&str] = &["insert", "replace", "remove", "move", "set", "create", "mkdir", "rename", "mv", "trash", "pin", "unpin", "duplicate", "restore", "untrash", "import", "table_add", "table_update", "table_delete",
     "table_field_add", "table_field_change", "table_field_delete", "table_view_add", "table_view_set", "table_view_rename", "table_view_delete", "table_new", "table_rename", "table_remove", "table_import", "board_add", "board_remove", "guide_import",
-    "trash_purge", "settings", "props", "convert", "replace_text", "tidy_spacing", "table_duplicate", "table_move", "table_field_duplicate", "board_act", "board_set", "version_save", "version_label", "version_delete", "version_copy", "assets_clean"];
+    "trash_purge", "settings", "props", "convert", "replace_text", "tidy_spacing", "table_duplicate", "table_move", "table_field_duplicate", "board_act", "board_set", "version_save", "version_label", "version_delete", "version_copy", "assets_clean",
+    "comment_add", "comment_reply", "comment_edit", "comment_react", "comment_solve", "comment_reopen", "comment_delete"];
 
 /// `--where` (repeatable), `--any`, `--view`: which rows of a 数据表.
 fn rows_where(v: &mut Value, a: &Args) {
@@ -260,6 +266,31 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
         ("ls", _) => { put(&mut v, "folder", a.pos.first().cloned()); if a.has("recursive") { v["recursive"] = json!(true); } put(&mut v, "kind", a.get("kind")); put(&mut v, "sort", a.get("sort")); "ls" }
         ("find" | "search", _) => { if a.pos.is_empty() { return Err(fail("usage", "find needs a query")); } v["query"] = json!(a.pos.join(" ")); put(&mut v, "folder", a.get("in")); put(&mut v, "limit", num("limit")); "find" }
         ("outline", _) => { with_doc(&mut v, false)?; "outline" }
+        // 评论 (comments.md 6): `comments [DOC] [--in FOLDER] [--status …]`.
+        ("comments", _) => {
+            if let Some(d) = a.pos.first() { v["doc"] = json!(d); v["split"] = json!(true); }
+            put(&mut v, "folder", a.get("in"));
+            put(&mut v, "status", a.get("status").or(a.has("all").then_some("all")).or(a.has("solved").then_some("solved")));
+            "comments"
+        }
+        // `comment DOC#REF TEXT [--quote …]`, `comment DOC --page TEXT`, `comment reply|edit|react|solve|reopen|delete DOC ID …`.
+        ("comment", _) => {
+            let text = |from: usize, input: &mut Input| -> R<Option<String>> { Ok(match input.value(a, "text")? { Some(t) => Some(t), None => (a.pos.len() > from).then(|| a.pos[from..].join(" ")) }) };
+            if let Some(w @ ("reply" | "edit" | "react" | "solve" | "resolve" | "reopen" | "delete" | "rm")) = a.pos.first().map(String::as_str) {
+                let mut v = json!({ "doc": a.nth(1, "a document")?, "split": true, "id": a.nth(2, "a comment id (from `quiet comments DOC`)")? });
+                put(&mut v, "text", text(3, input)?);
+                put(&mut v, "reply", a.get("reply")); put(&mut v, "author", a.get("author")); put(&mut v, "rev", a.get("expect-rev"));
+                let op = match w { "reply" => "comment_reply", "edit" => "comment_edit", "react" => "comment_react", "solve" | "resolve" => "comment_solve", "reopen" => "comment_reopen", _ => "comment_delete" };
+                return Ok((vec![(op.to_string(), v)], true));
+            }
+            v["doc"] = json!(a.nth(0, "a document")?);
+            v["split"] = json!(true);
+            put(&mut v, "text", text(1, input)?);
+            for k in ["quote", "occurrence", "author", "at"] { put(&mut v, k, a.get(k)); }
+            put(&mut v, "rev", a.get("expect-rev"));
+            if a.has("page") { v["page"] = json!(true); }
+            "comment_add"
+        }
         ("read" | "cat", _) => {
             with_doc(&mut v, false)?;
             put(&mut v, "as", a.get("as"));
@@ -498,6 +529,9 @@ fn main() {
     if raw.first().map(String::as_str) == Some("__send-usage") { std::process::exit(usage::send()); }
     if raw.first().map(String::as_str) == Some("mcp") { usage::count("mcp", true); std::process::exit(mcp::serve(raw[1..].to_vec())); }
     let name = usage::name(&raw);
+    // Who writes (the Git history's author): a script, or the CLI in whichever agent runs it.
+    let kind = if raw.first().map(String::as_str) == Some("run") { fdl_core::provenance::ActorKind::Script } else { fdl_core::provenance::ActorKind::Cli };
+    fdl_core::provenance::set_actor(fdl_core::provenance::Actor::cli(kind));
     let mut out = String::new();
     let r = execute(raw, Input(None), &mut out);
     usage::count(&name, r.is_ok());
@@ -530,12 +564,24 @@ pub fn execute(raw: Vec<String>, mut input: Input, out: &mut String) -> R<()> {
         "folders" => return app_control::folders(&a, out),
         // Cloud sync: the account and the synced folders, no library to open first.
         "sync" => return sync::sync(&a, out),
+        // Feishu sync: the account, and folders whose libraries it opens itself.
+        "feishu" | "lark" => return feishu::feishu(&a, out),
         _ => {}
     }
     let json_out = a.has("json");
     let dry = a.has("dry-run");
     let mut s = Session::open(a.get("library"))?;
     if cmd == "open" { return app_control::open(&mut s, &a, out); }
+    // A folder's Git history (docs/design/agent-safety-net.md).
+    if matches!(cmd.as_str(), "git" | "log" | "revert") {
+        let v = match cmd.as_str() {
+            "git" => git::git(&mut s, &a.pos, a.get("in"))?,
+            "log" => git::log(&mut s, a.pos.first().map(String::as_str), a.get("limit").and_then(|n| n.parse().ok()).unwrap_or(20))?,
+            _ => { let take: Vec<String> = a.all("take").to_vec(); git::revert(&mut s, a.nth(0, "a commit (from `quiet log`)")?, &take, dry)? }
+        };
+        *out += &if json_out { format!("{v}\n") } else { output::git(&cmd, &v) };
+        return Ok(());
+    }
     if cmd == "run" {
         let code = match (a.get("code"), a.pos.first().map(String::as_str)) {
             (Some(c), _) => c.to_string(),
@@ -548,7 +594,7 @@ pub fn execute(raw: Vec<String>, mut input: Input, out: &mut String) -> R<()> {
         r?;
         if s.changed() {
             let report = s.commit(dry)?;
-            if json_out { *out += &format!("{}\n", json!({ "committed": !dry, "changes": report })); } else { *out += &output::report(&report, dry); }
+            if json_out { *out += &format!("{}\n", json!({ "committed": !dry, "changes": report, "history": s.history })); } else { *out += &output::report(&report, dry); *out += &output::history(&s.history); }
         }
         return Ok(());
     }
@@ -566,7 +612,8 @@ pub fn execute(raw: Vec<String>, mut input: Input, out: &mut String) -> R<()> {
             if !v.is_object() { v = json!({ "results": v }); }
             v["changes"] = report;
             v["committed"] = json!(!dry);
-        } else { *out += &output::report(&report, dry); }
+            if !s.history.is_empty() { v["history"] = json!(s.history); }
+        } else { *out += &output::report(&report, dry); *out += &output::history(&s.history); }
     }
     if json_out { *out += &format!("{v}\n"); }
     // `new … --open`: written, then shown in Quiet, as 新建 there opens what it made.

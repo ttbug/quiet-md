@@ -6,7 +6,9 @@
 //! needs is stored, the space limit — and can play the network going away,
 //! errors, and another device moving the head first.
 //!
-//! Sign in with `id_token` `fake:<email>`.
+//! Sign in with `id_token` `fake:<email>`. [`FakeCloud::self_hosted`] plays a
+//! server on someone's own Cloudflare (cloud-self-host.md): no Google, one
+//! user, devices paired with its key or a one-time code.
 
 use super::api::{self, ChangedFile, Changes, ChangesFrom, ErrorBody, Head, Libraries, Library, Log, LogEntry, Me, MoveHead, NewLibrary, Push, RenameLibrary, Shas, SignedIn, User};
 use super::object::{self, Commit, Item, Kind};
@@ -39,6 +41,9 @@ struct Inner {
     next_id: u64,
     /// Plays a service from before `/commit` and `/changes` (`no route`).
     legacy: bool,
+    /// A self-hosted server's key; pairing codes not yet used.
+    key: Option<String>,
+    codes: Vec<String>,
 }
 
 struct Lib {
@@ -55,6 +60,9 @@ struct Lib {
 
 impl FakeCloud {
     pub fn new() -> Self { let f = FakeCloud::default(); f.inner.lock().unwrap().quota = api::QUOTA_BYTES; f }
+
+    /// A self-hosted server with key `key`.
+    pub fn self_hosted(key: &str) -> Self { let f = FakeCloud::new(); f.inner.lock().unwrap().key = Some(key.into()); f }
 
     /// Every request fails as offline until set back.
     pub fn set_offline(&self, offline: bool) { self.inner.lock().unwrap().offline = offline }
@@ -168,16 +176,30 @@ impl Inner {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let m = req.method.as_str();
+        let own = self.key.is_some();
         if parts == ["v1", "status"] {
-            return ok(&api::Status { ok: true, protocol: api::PROTOCOL, min_protocol: 1, min_app: None, message: None });
+            let server = own.then(|| api::ServerInfo { version: "fake".into(), storage: "do".into(), region: "auto".into(), key: "set".into(), quota: self.quota });
+            return ok(&api::Status { ok: true, protocol: api::PROTOCOL, min_protocol: 1, min_app: None, message: None, mode: own.then(|| "selfhost".into()), server });
         }
         match header(req, api::H_PROTOCOL).and_then(|v| v.parse::<u32>().ok()) {
             Some(p) if p >= 1 => {}
             _ => return Err((426, "upgrade_required", "send Quiet-Protocol".into())),
         }
+        if own && (parts.get(2) == Some(&"google") || parts.get(2) == Some(&"apple")) { return Err((404, "not_found", "this server has no accounts".into())) }
+        if own && m == "POST" && parts == ["v1", "auth", "pair"] {
+            let b: api::PairSignIn = body(req)?;
+            let known = Some(&b.secret) == self.key.as_ref() || self.codes.contains(&b.secret);
+            if !known { return Err((401, "unauthorized", "that isn't this server's key".into())) }
+            self.codes.retain(|c| *c != b.secret);
+            let (token, mut user) = self.sign_in("");
+            user.plan = "self".into();
+            return ok(&SignedIn { token, user });
+        }
         if m == "POST" && parts == ["v1", "auth", "google"] {
             let b: api::GoogleSignIn = body(req)?;
-            let Some(email) = b.id_token.strip_prefix("fake:") else { return Err((401, "unauthorized", "bad id_token".into())) };
+            // Google's code traded here as an id token would be (`fake:<email>` either way).
+            let token = b.code.as_ref().filter(|_| b.id_token.is_empty()).map_or(b.id_token.as_str(), |c| c.code.as_str());
+            let Some(email) = token.strip_prefix("fake:") else { return Err((401, "unauthorized", "bad id_token".into())) };
             let (token, user) = self.sign_in(email);
             return ok(&SignedIn { token, user });
         }
@@ -188,10 +210,34 @@ impl Inner {
             let (token, user) = self.sign_in(email);
             return ok(&SignedIn { token, user });
         }
+        // Email: every code is 123456.
+        if m == "POST" && parts == ["v1", "auth", "email", "start"] {
+            let b: api::EmailStart = body(req)?;
+            if !b.email.contains('@') { return Err((400, "bad_request", "that doesn't look like an email address".into())) }
+            return ok(&api::EmailSent { resend_after: 60, expires_in: 600 });
+        }
+        if m == "POST" && parts == ["v1", "auth", "email", "verify"] {
+            let b: api::EmailSignIn = body(req)?;
+            if b.code != "123456" { return Err((401, "unauthorized", api::EMAIL_CODE_WRONG.into())) }
+            let (token, user) = self.sign_in(&b.email.trim().to_lowercase());
+            return ok(&SignedIn { token, user });
+        }
         let token = header(req, "Authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("");
         let Some(user) = self.sessions.get(token).cloned() else { return Err((401, "unauthorized", "sign in".into())) };
         match (m, parts.as_slice()) {
             ("POST", ["v1", "auth", "logout"]) => { self.sessions.remove(token); ok(&serde_json::json!({})) }
+            ("POST", ["v1", "pair"]) if own => {
+                self.next_id += 1;
+                let code = format!("qp_fake{:019}", self.next_id);
+                self.codes.push(code.clone());
+                ok(&api::PairCode { link: format!("https://fake.test/pair#{code}"), code, expires: super::client::now() + 600_000 })
+            }
+            ("POST", ["v1", "selfhost", "key"]) if own => {
+                self.next_id += 1;
+                let key = format!("qk_fake{:045}", self.next_id);
+                self.key = Some(key.clone());
+                ok(&api::NewKey { link: format!("https://fake.test/pair#{key}"), key })
+            }
             ("GET", ["v1", "me"]) => {
                 let used = self.used(&user);
                 ok(&Me {

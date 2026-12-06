@@ -32,6 +32,7 @@ const FULL_SCAN: Duration = Duration::from_secs(3600);
 const POLL: Duration = Duration::from_secs(60);
 const LIVE_MAX_BACKOFF: Duration = Duration::from_secs(300);
 const PING: Duration = Duration::from_secs(45);
+const FOCUS_PULL: Duration = Duration::from_secs(30);
 /// A file sync just wrote, reported by the watcher within this and still as sync left it, is sync's own write.
 const OWN_WRITE: Duration = Duration::from_secs(5);
 /// What quitting waits for an upload under way.
@@ -49,6 +50,8 @@ pub enum Event {
     SignIns(Result<Vec<api::SignInMethod>, String>),
     /// A device was signed out from here (Settings › Sync); Err: why not.
     Revoked(Result<(), String>),
+    /// Where the account's space goes (管理空间), asked or after letting some go.
+    Space(api::Space),
     /// A fresh one-time link to the latest export, to open in the browser; or why not.
     ExportLink(Result<String, String>),
     /// The account is gone from the service: sign out here.
@@ -65,6 +68,12 @@ pub enum Event {
     /// A library downloaded into a new folder under a stand-in key: (stand-in key, folder, library).
     /// Save what the windows hold, then answer.
     Flush(Sender<()>),
+    /// What the person's own server says of itself (its version, storage, key), asked with the account.
+    Server(api::ServerInfo),
+    /// Setting up a server of one's own: a deploy's step under way ([`Setup`]), a link to show, or what went wrong.
+    Setup(Option<fdl_core::remote::cloud::status::Setup>),
+    /// Connected to (or deployed and connected to) the server at this address: sync with it from now on.
+    Connected(String),
 }
 
 enum Cmd { Dirty(Vec<String>), Pull, Now, Pause(bool), Stop }
@@ -94,7 +103,7 @@ pub struct Ctx {
 
 impl Ctx {
     fn run(&self) -> Run<'_> {
-        Run { home: &self.home, http: self.http.clone(), token: self.token.clone(), user: self.user.clone(), device: self.device.clone(), app: local::app_header(local::platform()) }
+        Run { home: &self.home, http: self.http.clone(), token: self.token.clone(), user: self.user.clone(), device: self.device.clone(), stop: None, app: local::app_header(local::platform()) }
     }
 }
 
@@ -112,6 +121,8 @@ pub struct Runtime {
     pub sessions: Vec<api::Session>,
     pub deleted: Vec<DeletedLibrary>,
     pub export: Option<Export>,
+    /// 管理空间, once asked for.
+    pub space: Option<fdl_core::remote::cloud::status::SpaceView>,
     pub signing_in: Option<Arc<AtomicBool>>,
     /// The account's ways to sign in, and one being added (its provider; set to stop its wait).
     pub sign_ins: Vec<api::SignInMethod>,
@@ -122,6 +133,12 @@ pub struct Runtime {
     /// Folders being turned on (a library being made or joined).
     pub linking: std::collections::HashSet<String>,
     last_account: Option<Instant>,
+    /// When coming forward last pulled every folder ([`Runtime::pull_on_focus`]).
+    last_focus_pull: Option<Instant>,
+    /// The person's own server's account of itself (None: Quiet's service, or not asked yet).
+    pub server: Option<api::ServerInfo>,
+    /// Setting up or connecting to a server of one's own, or adding a device to it (the Sync page shows it).
+    pub setup: Option<fdl_core::remote::cloud::status::Setup>,
 }
 
 impl Runtime {
@@ -131,19 +148,28 @@ impl Runtime {
         let home = Home::new();
         let rt = Runtime {
             http: http_for(&home.base, None), home: home.clone(), events: tx.clone(), token: None, device: None, workers: HashMap::new(), states: HashMap::new(),
-            usage: None, libraries: vec![], sessions: vec![], deleted: vec![], export: None, signing_in: None, sign_ins: vec![], adding: None, sign_in_error: None, joining: vec![], linking: Default::default(), last_account: None,
+            usage: None, libraries: vec![], sessions: vec![], deleted: vec![], export: None, space: None, signing_in: None, sign_ins: vec![], adding: None, sign_in_error: None, joining: vec![], linking: Default::default(), last_account: None, last_focus_pull: None,
+            server: None, setup: None,
         };
-        std::thread::Builder::new().name("cloud-boot".into()).spawn(move || {
-            let t = Instant::now();
-            let token = home.token();
-            if t.elapsed() > Duration::from_secs(1) { log(&format!("cloud: reading the session took {:.1} s", t.elapsed().as_secs_f32())) }
-            match home.device() { Ok(d) => { let _ = tx.send(Event::Boot(token, d)); } Err(e) => log(&format!("cloud: no device id: {e}")) }
-        }).ok();
+        boot(home, tx);
         (rt, rx)
     }
 
-    /// With the system proxy (found off the main thread; `scutil` can take a moment).
-    pub fn set_proxy(&mut self, proxy: Option<String>) { self.http = http_for(&self.home.base, proxy.as_deref()); live::set_system_proxy(proxy); }
+    /// Syncs with the service at `base` from now on (cloud-self-host.md §1): this one's folder threads
+    /// stop, and that one's session and folders (`<app data>/cloud/<host>/`) take over, as at start.
+    pub fn switch(&mut self, base: &str) {
+        self.stop_all();
+        if let Some(c) = self.signing_in.take() { c.store(true, Ordering::SeqCst) }
+        if let Some((_, c)) = self.adding.take() { c.store(true, Ordering::SeqCst) }
+        self.home = Home::for_base(base);
+        self.http = http_for(base, None);
+        (self.token, self.device, self.usage, self.export, self.sign_in_error, self.last_account, self.server) = (None, None, None, None, None, None, None);
+        self.states.clear(); self.libraries.clear(); self.sessions.clear(); self.deleted.clear(); self.sign_ins.clear(); self.joining.clear(); self.linking.clear();
+        boot(self.home.clone(), self.events.clone());
+    }
+
+    /// HTTP for another address (a server being connected to or deployed), through the same proxies (`remote::proxy`).
+    pub fn http_to(&self, base: &str) -> Arc<dyn Http + Send + Sync> { http_for(base, None) }
 
     pub fn ctx(&self) -> Option<Ctx> {
         let c = self.home.load();
@@ -171,7 +197,20 @@ impl Runtime {
     }
     pub fn sync_now(&self, key: Option<&str>) { self.send(key, || Cmd::Now) }
     pub fn pull_all(&self) { self.send(None, || Cmd::Pull) }
-    pub fn pause(&self, key: &str, paused: bool) { self.send(Some(key), || Cmd::Pause(paused)) }
+    /// A window come forward: every folder pulls, at most every half minute. Each pull walks
+    /// the whole folder and asks the service; switching windows back and forth asked it
+    /// again each time, and what changed elsewhere comes over the live feed meanwhile.
+    pub fn pull_on_focus(&mut self) {
+        if self.last_focus_pull.is_some_and(|t| t.elapsed() < FOCUS_PULL) { return }
+        self.last_focus_pull = Some(Instant::now());
+        self.pull_all();
+    }
+    /// Takes hold at once, also in the middle of a first upload or download: the flag the sync and
+    /// its requests watch is set here, not when the folder's thread (busy with that sync) reads its messages.
+    pub fn pause(&self, key: &str, paused: bool) {
+        if let Some(w) = self.workers.get(key) { w.paused.store(paused, Ordering::SeqCst) }
+        self.send(Some(key), || Cmd::Pause(paused))
+    }
 
     /// The account's usage and libraries, at most once a minute unless `force`d.
     pub fn refresh_account(&mut self, force: bool) {
@@ -186,6 +225,7 @@ impl Runtime {
             if matches!(me, Err(Error::Auth(_))) { let _ = tx.send(Event::Expired); return }
             if let Some(url) = home.load().user.and_then(|u| u.picture) { fetch_avatar(&home, &*api.http, &url) }
             let (usage, sign_ins) = me.ok().map(|m| (m.usage, m.sign_ins)).unzip();
+            if home.self_hosted() && let Some(info) = api.status().ok().and_then(|s| s.server) { let _ = tx.send(Event::Server(info)); }
             let _ = tx.send(Event::Account { usage, sign_ins, libraries: api.libraries().ok(), sessions: api.sessions().ok(), deleted: api.deleted().ok(), export: api.exports().ok().map(|e| e.into_iter().next()) });
         });
     }
@@ -200,6 +240,16 @@ impl Runtime {
     }
 
     pub fn is_paused(&self, key: &str) -> bool { self.workers.get(key).is_some_and(|w| w.paused.load(Ordering::SeqCst)) }
+}
+
+/// Reads `home`'s session and this device off the main thread, then says so ([`Event::Boot`]).
+fn boot(home: Home, tx: Sender<Event>) {
+    std::thread::Builder::new().name("cloud-boot".into()).spawn(move || {
+        let t = Instant::now();
+        let token = home.token();
+        if t.elapsed() > Duration::from_secs(1) { log(&format!("cloud: reading the session took {:.1} s", t.elapsed().as_secs_f32())) }
+        match home.device() { Ok(d) => { let _ = tx.send(Event::Boot(token, d)); } Err(e) => log(&format!("cloud: no device id: {e}")) }
+    }).ok();
 }
 
 pub fn background(name: &str, f: impl FnOnce() + Send + 'static) { let _ = std::thread::Builder::new().name(name.into()).spawn(f); }
@@ -236,6 +286,9 @@ fn watch(root: &Path, tx: Sender<Cmd>) -> Option<notify::RecommendedWatcher> {
     let mut w = notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
         let paths = match r {
             Ok(e) if e.need_rescan() => vec![],
+            // inotify (Linux, Android) also reports a file being opened or read: sync's own reads
+            // looked like edits and synced again every 1.5 s, forever. Only a write's close counts.
+            Ok(e) if matches!(e.kind, notify::EventKind::Access(k) if k != notify::event::AccessKind::Close(notify::event::AccessMode::Write)) => return,
             Ok(e) => {
                 let rel: Vec<String> = e.paths.iter().filter_map(|p| p.strip_prefix(&base).or_else(|_| p.strip_prefix(&plain)).ok()).map(|p| p.to_string_lossy().replace('\\', "/")).filter(|p| !p.is_empty() && engine::synced(p)).collect();
                 if rel.is_empty() { return }
@@ -348,14 +401,15 @@ fn sync_loop(ctx: Ctx, link: Link, rx: Receiver<Cmd>, busy: Arc<AtomicBool>, pau
         let link = ctx.home.load().link(&key).cloned().unwrap_or_else(|| link.clone());
         let last = Mutex::new(Instant::now() - Duration::from_secs(1));
         let progress = |p: Phase, done: u64, total: u64, bytes: Option<(u64, u64)>| {
-            if total == 0 || !matches!(p, Phase::FirstUpload | Phase::FirstDownload) { return }
+            // Paused: shown so at once (`desktop::pause`), not overwritten by a request finishing meanwhile.
+            if total == 0 || !matches!(p, Phase::FirstUpload | Phase::FirstDownload) || paused.load(Ordering::SeqCst) { return }
             let mut l = last.lock().unwrap();
             if l.elapsed() < Duration::from_millis(100) && done < total { return }
             *l = Instant::now();
             report(SyncState::Syncing { phase: p, done, total, bytes });
         };
         let sync = if edit { local::sync_edit } else { local::sync_folder };
-        let r = sync(&ctx.run(), &link, &|| paused.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst), &progress);
+        let r = sync(&Run { stop: Some(paused.clone()), ..ctx.run() }, &link, &|| paused.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst), &progress);
         busy.store(false, Ordering::SeqCst);
         if let Ok((_, o)) = &r {
             let t = Instant::now();
@@ -402,6 +456,23 @@ pub fn account_action(home: Home, http: Arc<dyn Http + Send + Sync>, token: Stri
             Ok(Some(e)) => { let _ = tx.send(e); }
             Ok(None) => {}
             Err(e) => { log(&format!("cloud: {name}: {e}")); let _ = tx.send(Event::Failed(e.to_string())); }
+        }
+    });
+}
+
+/// [`account_action`] for 清除历史版本 or 永久删除: the space as it is then, and again as the
+/// collection that frees it gets through (seconds to a minute).
+pub fn space_action(home: Home, http: Arc<dyn Http + Send + Sync>, token: String, tx: Sender<Event>, name: &'static str, f: impl FnOnce(&local::Api) -> Result<api::Space, Error> + Send + 'static) {
+    background(name, move || {
+        let mut api = home.api(http, local::platform());
+        api.token = Some(token);
+        match f(&api) {
+            Ok(s) => { let _ = tx.send(Event::Space(s)); }
+            Err(e) => { log(&format!("cloud: {name}: {e}")); let _ = tx.send(Event::Failed(e.to_string())); if let Ok(s) = api.space() { let _ = tx.send(Event::Space(s)); } return }
+        }
+        for wait in [4, 15, 45] {
+            std::thread::sleep(Duration::from_secs(wait));
+            if let Ok(s) = api.space() { let _ = tx.send(Event::Space(s)); }
         }
     });
 }

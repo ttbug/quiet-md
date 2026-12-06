@@ -28,7 +28,7 @@ pub(super) const META: &str = "meta";
 pub(super) const FOLDER_ITEM: &str = "_root";
 /// The fields of an item this build reads and writes; others (a newer
 /// build's) are kept as they are.
-pub(super) const KNOWN: &[&str] = &["path", "created", "modified", "pinned", "starred", "pin_order", "order", "root_order", "width", "catalogue_closed", "reading", "info", "refs_hidden", "kept", "table_widths", "folds"];
+pub(super) const KNOWN: &[&str] = &["path", "created", "modified", "pinned", "starred", "pin_order", "order", "root_order", "width", "catalogue_closed", "reading", "info", "refs_hidden", "kept", "table_widths", "folds", "wraps", "feishu"];
 
 type Fields = BTreeMap<String, (Value, u64)>;
 
@@ -886,6 +886,49 @@ impl Here {
     }
 }
 
+// ------------------------------------------------------------ Feishu sync's shared settings
+
+/// Feishu connections live in `_root` (docs/design/feishu-sync.md §4.6), the same on every device
+/// the folder syncs to: the top-level folder's in its `feishu` field, a folder inside it in
+/// `feishu:<folder id>` (one field each, so two devices connecting two folders don't clash).
+fn feishu_field(folder: Option<&str>) -> String { folder.map_or_else(|| "feishu".into(), |f| format!("feishu:{f}")) }
+
+/// Top-level folder `root`'s own Feishu connection.
+pub fn feishu_connection(root: &Path) -> Option<crate::remote::feishu::state::Connection> { feishu_connection_at(root, None) }
+
+/// The Feishu connection of folder `folder` of `root` (None: the top-level folder itself).
+pub fn feishu_connection_at(root: &Path, folder: Option<&str>) -> Option<crate::remote::feishu::state::Connection> {
+    let v = load(root, &device().id, &mut vec![]).get(FOLDER_ITEM, &feishu_field(folder)).cloned()?;
+    serde_json::from_value(v).ok()
+}
+
+/// Every Feishu connection in `root`: (the folder, None for the top-level folder; its connection).
+pub fn feishu_connections(root: &Path) -> Vec<(Option<String>, crate::remote::feishu::state::Connection)> {
+    let m = load(root, &device().id, &mut vec![]);
+    let Some(fields) = m.items.get(FOLDER_ITEM) else { return vec![] };
+    fields.iter().filter(|(_, w)| !w.v.is_null()).filter_map(|(k, w)| {
+        let folder = if k == "feishu" { None } else { Some(k.strip_prefix("feishu:")?.to_string()) };
+        Some((folder, serde_json::from_value(w.v.clone()).ok()?))
+    }).collect()
+}
+
+/// Sets (None: removes) top-level folder `root`'s own Feishu connection.
+pub fn save_feishu_connection(root: &Path, c: Option<&crate::remote::feishu::state::Connection>) -> Result<()> { save_feishu_connection_at(root, None, c) }
+
+/// Sets (None: removes) folder `folder`'s Feishu connection (None: the top-level folder's).
+pub fn save_feishu_connection_at(root: &Path, folder: Option<&str>, c: Option<&crate::remote::feishu::state::Connection>) -> Result<()> {
+    let field = feishu_field(folder);
+    let v = match c { Some(c) => serde_json::to_value(c)?, None => Value::Null };
+    if load(root, &device().id, &mut vec![]).get(FOLDER_ITEM, &field).cloned().unwrap_or(Value::Null) == v { return Ok(()) }
+    commit(root, &device(), &std::cell::Cell::new(0), vec![(FOLDER_ITEM.into(), field, v)], &mut vec![]).map(|_| ())
+}
+
+/// The device each item of top-level folder `root` first appeared on (the one that stamped its
+/// `created`): only that device makes its Feishu node (feishu-sync.md §4.6).
+pub fn origins(root: &Path) -> HashMap<String, String> {
+    load(root, &device().id, &mut vec![]).items.iter().filter_map(|(id, f)| Some((id.clone(), f.get("created")?.dev.clone()))).collect()
+}
+
 /// This computer's id, made once and kept with its other local data; the
 /// same for every top-level folder (sync.md 3.6).
 pub fn device() -> Device {
@@ -919,7 +962,7 @@ static NAME: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 /// ("Sida's MacBook Pro"), Windows' computer name, else the host name.
 fn whoami_host() -> String {
     let env = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
-    if !env.trim().is_empty() || cfg!(any(target_family = "wasm", target_os = "ios")) { return env.trim().to_string() }
+    if !env.trim().is_empty() || cfg!(any(target_family = "wasm", mobile)) { return env.trim().to_string() }
     #[cfg(target_os = "macos")]
     for args in [["--get", "ComputerName"], ["--get", "LocalHostName"]] {
         let out = std::process::Command::new("/usr/sbin/scutil").args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();

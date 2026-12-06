@@ -31,13 +31,14 @@ use web as backend;
 
 pub mod ui;
 
-/// Who vouches for the person when signing in: Google or Apple.
+/// Who vouches for the person when signing in: Google, Apple, or a code sent to their email
+/// (asked for and typed in the app, `ui::email`; the web client's own pages on app.quiet.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Provider { Google, Apple }
+pub enum Provider { Google, Apple, Email }
 
 impl Provider {
-    pub fn parse(s: &str) -> Option<Provider> { match s { "google" => Some(Provider::Google), "apple" => Some(Provider::Apple), _ => None } }
-    pub fn id(self) -> &'static str { match self { Provider::Google => "google", Provider::Apple => "apple" } }
+    pub fn parse(s: &str) -> Option<Provider> { match s { "google" => Some(Provider::Google), "apple" => Some(Provider::Apple), "email" => Some(Provider::Email), _ => None } }
+    pub fn id(self) -> &'static str { match self { Provider::Google => "google", Provider::Apple => "apple", Provider::Email => "email" } }
 }
 
 use fdl_core::remote::cloud::api::{FileVersion, Library, Usage};
@@ -74,7 +75,7 @@ pub fn init(cx: &mut App) {
 
 /// Nothing works without sync here (iOS, as the web client): the app opens on signing in, then on
 /// the account's folders (`ui::mobile`), and holds only folders from the cloud.
-pub fn sync_first() -> bool { cfg!(target_os = "ios") }
+pub fn sync_first() -> bool { cfg!(mobile) }
 
 /// The page is app.quiet.md's web client (always false on the desktop).
 pub fn web_client() -> bool {
@@ -129,6 +130,30 @@ impl Cloud {
     pub fn remove_sign_in(provider: &str, cx: &mut App) {
         if cx.global::<Cloud>().fake { let p = provider.to_string(); Self::set(cx, |s| if s.sign_ins.len() > 1 { s.sign_ins.retain(|m| m.provider != p) }); return }
         real!(cx, backend::remove_sign_in(provider, cx));
+    }
+    /// Sends a sign-in code to `email`: the seconds until another may be asked for, or why not
+    /// (`bad_email`, `rate_limited`, or words to show). The made-up states take any address.
+    pub fn email_send(email: String, cx: &mut App) -> Task<Result<u64, String>> {
+        if cx.global::<Cloud>().fake { return Task::ready(if email.contains('@') { Ok(60) } else { Err("bad_email".into()) }) }
+        #[cfg(not(target_family = "wasm"))]
+        return desktop::email_send(email, cx);
+        #[cfg(target_family = "wasm")]
+        { let _ = email; Task::ready(Err("unavailable".into())) }
+    }
+    /// The code sent to `email`: signs in (the status goes SignedIn), or with `link` adds the address
+    /// to the account signed in (as [`Cloud::add_sign_in`] does). Err: `wrong` (try again), `expired`
+    /// (send a new one), `rate_limited`, or words to show. The made-up states take 123456.
+    pub fn email_verify(email: String, code: String, link: bool, cx: &mut App) -> Task<Result<(), String>> {
+        if cx.global::<Cloud>().fake {
+            if code != "123456" { return Task::ready(Err("wrong".into())) }
+            if link { Self::set(cx, |s| if !s.sign_ins.iter().any(|m| m.provider == "email") { s.sign_ins.push(fdl_core::remote::cloud::api::SignInMethod { provider: "email".into(), email }) }) }
+            else { Self::set(cx, |s| *s = fake_status("synced")) }
+            return Task::ready(Ok(()));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        return desktop::email_verify(email, code, link, cx);
+        #[cfg(target_family = "wasm")]
+        { let _ = (email, code, link); Task::ready(Err("unavailable".into())) }
     }
     /// The runtime knows whether someone is signed in (it has read the keychain); made-up states always do.
     pub fn ready(cx: &App) -> bool {
@@ -197,6 +222,10 @@ impl Cloud {
     pub fn start_export(history: bool, cx: &mut App) { real!(cx, backend::start_export(history, cx)); }
     pub fn download_export(id: &str, cx: &mut App) { real!(cx, backend::download_export(id, cx)); }
     pub fn delete_account(cx: &mut App) { real!(cx, backend::delete_account(cx)); }
+    /// 管理空间: where the account's space goes, and letting some of it go.
+    pub fn load_space(cx: &mut App) { real!(cx, backend::load_space(cx)); }
+    pub fn clear_history(library: &str, cx: &mut App) { real!(cx, backend::clear_history(library, cx)); }
+    pub fn purge_library(library: &str, cx: &mut App) { real!(cx, backend::purge_library(library, cx)); }
     /// Removes the folder's library from the cloud (restorable for 30 days from the account page); the folder stays here.
     pub fn remove_from_cloud(key: &str, cx: &mut App) {
         if cx.global::<Cloud>().fake { return Self::set_folder(key, false, cx) }
@@ -233,6 +262,58 @@ impl Cloud {
         cx.background_spawn(async { Ok(vec![]) })
     }
 
+    // ---- a server of one's own (docs/design/cloud-self-host.md); the desktop's (the web client and phones connect with a link)
+
+    /// Shows connecting to or deploying a server of one's own (Settings › Sync › 自己的服务器); one connected before is gone back to.
+    pub fn use_own(cx: &mut App) {
+        if cx.global::<Cloud>().fake { Self::set(cx, |s| s.setup = Some(Setup::Choose)); return }
+        real!(cx, backend::use_own(cx));
+    }
+    /// Back to Quiet's service (its sign-in and folders as they were).
+    pub fn use_official(cx: &mut App) {
+        if cx.global::<Cloud>().fake { Self::set(cx, |s| { s.setup = None; s.server = None }); return }
+        real!(cx, backend::use_server(None, cx));
+    }
+    /// A connection link from outside (a scanned QR code, a `quietmd://` link): the Sync page (a phone's
+    /// sign-in screen) asks whether to connect to its server.
+    pub fn offer(link: &str, cx: &mut App) {
+        let link = link.to_string();
+        Self::set(cx, |s| s.setup = Some(Setup::Offer { link: link.clone() }));
+        real!(cx, backend::offer(link, cx));
+    }
+    /// Connects with a connection link (or address and key), as pasted.
+    pub fn connect(text: &str, cx: &mut App) {
+        if cx.global::<Cloud>().fake { Self::set(cx, |s| s.setup = Some(Setup::Connecting)); return }
+        real!(cx, backend::connect(text, cx));
+    }
+    /// Deploys the server to the Cloudflare account of `token` (on `domain` too, when given), then connects.
+    pub fn deploy(token: &str, domain: Option<String>, cx: &mut App) {
+        if cx.global::<Cloud>().fake { Self::set(cx, |s| s.setup = Some(Setup::Deploying { step: 2, of: 6 })); return }
+        #[cfg(not(target_family = "wasm"))]
+        real!(cx, backend::deploy(token, domain, cx));
+        #[cfg(target_family = "wasm")]
+        let _ = (token, domain);
+    }
+    /// A one-time link (and its QR code) to add another device.
+    pub fn pair_device(cx: &mut App) {
+        if cx.global::<Cloud>().fake { Self::set(cx, |s| s.setup = Some(Setup::Link { link: "https://quiet-sync.han.workers.dev/pair#qp_fake000000000000000000000".into(), app_link: "quietmd://open?view=sync&connect=https%3A%2F%2Fquiet-sync.han.workers.dev%2Fpair%23qp_fake000000000000000000000".into(), expires: Some(fdl_core::remote::cloud::now() + 600_000), key: false })); return }
+        real!(cx, backend::pair_device(cx));
+    }
+    /// A new server key; the old link stops working.
+    pub fn rotate_key(cx: &mut App) { real!(cx, backend::rotate_key(cx)); }
+    /// Brings the server to this version of Quiet.
+    pub fn upgrade_server(cx: &mut App) {
+        #[cfg(not(target_family = "wasm"))]
+        real!(cx, backend::upgrade_server(cx));
+        #[cfg(target_family = "wasm")]
+        let _ = cx;
+    }
+    /// Closes a link shown or a failure.
+    pub fn dismiss_setup(cx: &mut App) {
+        if cx.global::<Cloud>().fake { Self::set(cx, |s| s.setup = None); return }
+        real!(cx, backend::dismiss_setup(cx));
+    }
+
     /// One of `QUIET_CLOUD_FAKE`'s made-up states, for the 组件库 panel.
     pub fn sample(state: &str) -> CloudStatus { fake_status(state) }
 }
@@ -260,7 +341,20 @@ fn fake_status(state: &str) -> CloudStatus {
             folder("k3", "Archive", SyncState::Off, false),
         ], elsewhere, ..Default::default() },
         "offline" => CloudStatus { account, usage, folders: vec![folder("k1", "Quiet.md", SyncState::Offline, true)], elsewhere: vec![], ..Default::default() },
-        "full" => CloudStatus { account, usage: Some(Usage { current: 1900 << 20, history: 148 << 20, quota: 2 << 30 }), folders: vec![folder("k1", "Quiet.md", SyncState::Attention(Reason::QuotaFull), true)], elsewhere: vec![], ..Default::default() },
+        "full" => {
+            // 管理空间 open: a folder whose deleted pages left their pictures behind, and one removed from the cloud
+            use fdl_core::remote::cloud::api::{Amount, Kept, Kinds, LibrarySpace, Sized, Space};
+            let am = |mb: u64, files: u64| Amount { bytes: mb << 20, files };
+            let notes = LibrarySpace { id: "lib-k1".into(), name: "Quiet.md".into(), deleted: None, current: am(1900, 1331),
+                kinds: Kinds { documents: am(1, 8), attachments: am(1897, 655), trash: am(2, 602), other: Amount { bytes: 40 << 10, files: 66 } },
+                history: am(148, 37),
+                largest: vec![Sized { path: ".assets/旅行视频.mov".into(), size: 210 << 20 }, Sized { path: ".assets/IMG_2041.HEIC".into(), size: 18 << 20 }, Sized { path: ".assets/扫描件.pdf".into(), size: 12 << 20 }],
+                largest_history: vec![Kept { path: ".assets/旧封面.png".into(), bytes: 96 << 20, versions: 1, deleted: true }, Kept { path: "周报.md".into(), bytes: 2 << 20, versions: 14, deleted: false }] };
+            let old = LibrarySpace { id: "lib-old".into(), name: "Old drafts".into(), deleted: Some(now - 2 * 86_400_000), current: am(3, 214), ..Default::default() };
+            let usage = Usage { current: 1900 << 20, history: 148 << 20, quota: 2 << 30 };
+            CloudStatus { account, usage: Some(usage), folders: vec![folder("k1", "Quiet.md", SyncState::Attention(Reason::QuotaFull), true)], elsewhere: vec![],
+                space: Some(SpaceView { space: Some(Space { usage, libraries: vec![notes], deleted: vec![old] }), busy: None }), ..Default::default() }
+        }
         _ => CloudStatus { account, usage, folders: vec![
             folder("k1", "Quiet.md", SyncState::Synced { at: now - 120_000 }, true),
             folder("k2", "Notes", SyncState::Off, false),

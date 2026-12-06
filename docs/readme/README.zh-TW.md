@@ -92,7 +92,7 @@
 - [x] Markdown 檔案，就地開啟、就地編輯
 - [x] 白板：手繪風格的圖解與草圖，可以放進筆記，也可以獨立存在
 - [x] 就地開啟任何資料夾，在側邊欄裡並排顯示
-- [x] 從 Obsidian、Logseq、思源筆記、Typora、iA Writer 與任何 Markdown 資料夾匯入
+- [x] 從 Obsidian、Logseq、思源筆記（資料庫匯入為資料表）、Typora、iA Writer 與任何 Markdown 資料夾匯入
 - [x] 寫作模式：專注模式、打字機模式和段落聚焦
 - [x] 主題、深色模式與九種介面語言
 - [x] 給 AI Agent 使用的 `quiet` 命令列工具與 skill
@@ -127,6 +127,15 @@
 你也可以前往 [quiet.md](https://quiet.md/?lang=zh-Hant) 官方網站下載，所有發行版本與對應的 SHA-256 雜湊值皆公布於 [GitHub Releases](https://github.com/s1dashu/quiet-md/releases)。
 
 首次啟動會直接開啟「文件」裡的 **Quiet Notes** 資料夾（先前版本建過 `Quiet.md` 資料夾的，就沿用它），裡面附有一份 **Getting started** 入門指南，帶你在十分鐘內逛完主要功能，且絕不會覆寫任何既有筆記。其他資料夾或其他應用程式裡的筆記，隨時都能從「檔案」選單加入或匯入。
+
+## 用自己的伺服器同步
+
+不想用 Quiet 帳號？可以把 Quiet 的同步服務部署到你自己的 Cloudflare 帳號上。免費方案就夠用，不需要 Quiet 帳號，也不用 Google 登入，檔案只經過你自己的帳號。
+
+1. 在電腦上的 Quiet 裡打開 設定 › 同步 › **自己的伺服器** › 部署到 Cloudflare。點「打開 Cloudflare」，在打開的頁面裡建立權杖，權限已經填好。把權杖貼回來，點「部署」，大約 20 秒，這台電腦就連上了。
+2. 手機：在電腦上點「新增裝置」，用相機掃 QR 碼。另一台電腦：把「新增裝置」給的連結貼到同一個頁面。
+
+在中國大陸使用，部署時要填一個你託管在 Cloudflare 上的網域下的位址，因為 `workers.dev` 在大陸連不上。命令列可以用 `quiet sync deploy --token-stdin < token.txt`，再用 `quiet sync pair`。也可以用 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/s1dashu/quiet-md/tree/main/cloud/selfhost) 按鈕部署。詳細說明見 [cloud/selfhost](../../cloud/selfhost/README.md)。
 
 ## 效能表現
 

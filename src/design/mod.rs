@@ -51,6 +51,17 @@ pub use status::{Avatar, Notice, Progress, Spinner, StatusDot};
 pub use menu::{Align, MenuItem, MenuLabel, MenuSeparator, Popover, beside, menu_has_focus, beside_in, hang, room, sub_hover, sub_move, submenu_area};
 pub use toolbar::{ButtonGroup, ButtonGroupSeparator, Toggle, ToggleSize, Toolbar};
 
+/// The pointer over a control (docs/design/DESIGN_SYSTEM.md「指针」): a button, a select's trigger, a
+/// switch, a checkbox, a tab, a swatch, a card takes the pointing hand (maintainer 2026-12-05, after
+/// #538 had them all on the arrow). Rows in a menu or a list keep the arrow (Radix's items are
+/// `cursor-default`), as does anything disabled; text takes the I-beam, what drags `OpenHand`.
+pub const CONTROL_CURSOR: gpui::CursorStyle = gpui::CursorStyle::PointingHand;
+/// `cursor_control()` on anything styled: the pointer of a control (`CONTROL_CURSOR`).
+pub trait Pointer: gpui::Styled + Sized {
+    fn cursor_control(self) -> Self { self.cursor(CONTROL_CURSOR) }
+}
+impl<T: gpui::Styled> Pointer for T {}
+
 use crate::theme::{dark, rgbaf};
 use gpui::{BoxShadow, Hsla, point, px, rgb};
 
@@ -132,6 +143,11 @@ pub mod color {
     pub fn warning_foreground() -> Hsla { pick(0xbb4d00, 0xffd230) }
     /// A notice that needs the person: `warning/10`, `/15` in the dark.
     pub fn warning_soft() -> Hsla { alpha(warning(), if dark() { 0.15 } else { 0.1 }) }
+    /// Done, good to go (the header's Restart to update button): Tailwind's green-600, green-500 in
+    /// the dark (shadcn has no success colour; like `warning`, its charts and docs reach for Tailwind's).
+    pub fn success() -> Hsla { pick(0x00a63e, 0x00c950) }
+    /// Marks on `success`: white in both looks.
+    pub fn success_foreground() -> Hsla { hex(N0) }
     pub fn border() -> Hsla { if dark() { alpha(hex(N0), 0.10) } else { hex(N200) } }
     pub fn input() -> Hsla { if dark() { alpha(hex(N0), 0.15) } else { hex(N200) } }
     /// The keyboard's and the selection's mark.
@@ -325,7 +341,7 @@ pub const G: Geo = Geo {
 };
 
 /// Touch (iPhone and iPad): the HIG's 44pt targets and 17pt body text.
-pub const fn touch() -> bool { cfg!(target_os = "ios") }
+pub const fn touch() -> bool { cfg!(mobile) }
 
 /// `G` for touch: controls, fields, menu rows and tools 44pt tall, text 17pt.
 pub const T: Geo = Geo {

@@ -1,4 +1,4 @@
-//! Cloud sync on a phone or tablet (iOS): nothing works without it, as in the web client. Signed
+//! Cloud sync on a phone or tablet (iOS, Android): nothing works without it, as in the web client. Signed
 //! out, [`Workspace::render_sign_in`] fills the screen (the app's mark, one sentence, a button per
 //! provider, [`PROVIDERS`]: Sign in with Apple first, in Apple's black (white in dark mode), then Google); signed in, the app opens on a
 //! top-level folder's page, as on the desktop: there is no page above them, the sidebar (the phone's
@@ -17,32 +17,40 @@ use gpui::prelude::FluentBuilder;
 
 /// A way to sign in, shown as one button on the sign-in page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Provider { Apple, Google }
+pub enum Provider { Apple, Google, Email }
 
 /// The providers offered, in order: Sign in with Apple first (App Review 4.8 asks for it beside
 /// any other account sign-in; its sheet in `ios_apple`, its token to the service's `/v1/auth/apple`).
-pub const PROVIDERS: &[Provider] = &[Provider::Apple, Provider::Google];
+#[cfg(not(target_os = "android"))]
+pub const PROVIDERS: &[Provider] = &[Provider::Apple, Provider::Google, Provider::Email];
+/// Android: Google first (the system's account sheet); Apple after it, through the browser, for an
+/// account made on an iPhone.
+#[cfg(target_os = "android")]
+pub const PROVIDERS: &[Provider] = &[Provider::Google, Provider::Apple, Provider::Email];
 
 impl Provider {
     fn label(self) -> &'static str {
-        match self { Provider::Apple => tr("通过 Apple 登录", "Sign in with Apple"), Provider::Google => tr("用 Google 登录", "Sign in with Google") }
+        match self { Provider::Apple => tr("通过 Apple 登录", "Sign in with Apple"), Provider::Google => tr("用 Google 登录", "Sign in with Google"), Provider::Email => tr("用邮箱登录", "Sign in with Email") }
     }
-    fn id(self) -> &'static str { match self { Provider::Apple => "sign-in-apple", Provider::Google => "sign-in-google" } }
+    fn id(self) -> &'static str { match self { Provider::Apple => "sign-in-apple", Provider::Google => "sign-in-google", Provider::Email => "sign-in-email" } }
     /// Its mark, in its own colours (the providers' branding asks for them): Apple's logo in the button's text colour.
     fn mark(self, fg: Hsla) -> AnyElement {
         match self {
             Provider::Apple => svg().path("branding/apple-logo.svg").size(px(20.)).flex_none().text_color(fg).into_any_element(),
             Provider::Google => img("branding/google-g.svg").size(px(20.)).flex_none().into_any_element(),
+            Provider::Email => icon("mail", 20., fg).flex_none().into_any_element(),
         }
     }
     /// Apple's button is black on a light page and white on a dark one (its guidelines); Google's is the page's.
     fn colors(self) -> Option<(Hsla, Hsla)> {
-        match self { Provider::Apple => Some(if crate::theme::dark() { (white(), black()) } else { (black(), white()) }), Provider::Google => None }
+        match self { Provider::Apple => Some(if crate::theme::dark() { (white(), black()) } else { (black(), white()) }), Provider::Google | Provider::Email => None }
     }
     fn start(self, cx: &mut App) {
         match self {
             Provider::Apple => Cloud::sign_in_apple(cx),
             Provider::Google => Cloud::sign_in(cx),
+            // opened by the page itself (`Workspace::open_email_login`)
+            Provider::Email => {}
         }
     }
 }
@@ -89,16 +97,21 @@ impl Workspace {
             div().id(p.id()).w(px(col)).h(px(52.)).flex_none().rounded(px(14.)).flex().items_center().justify_center().gap(px(10.))
             .bg(bg).when(p.colors().is_none(), |d| d.border_1().border_color(color::border()).shadow(crate::design::shadow::frame()))
             .text_size(px(text(17.))).font_weight(FontWeight::SEMIBOLD).text_color(fg)
-            .when(!signing, |d| d.cursor_pointer().active(|s| s.opacity(0.6)).on_click(cx.listener(move |_, _, _, cx| { haptic(Haptic::Light); p.start(cx); cx.notify(); })))
+            .when(!signing, |d| d.cursor_pointer().active(|s| s.opacity(0.6)).on_click(cx.listener(move |w, _, window, cx| { haptic(Haptic::Light); if p == Provider::Email { w.open_email_login(false, window, cx) } else { p.start(cx) } cx.notify(); })))
             .when(signing, |d| d.opacity(0.5))
             .child(p.mark(fg)).child(p.label())
         };
         let mut buttons = div().flex().flex_col().items_center().gap(px(12.));
         for &p in PROVIDERS { buttons = buttons.child(button(p, cx)); }
+        // 用邮箱登录 open: its fields in the buttons' place, the page lifted over the keyboard
+        let emailing = self.email_login.is_some();
+        let email = self.email_login_inline(col, window, cx);
+        let keyboard = f32::from(insets.ime.bottom);
+        let buttons = match email { Some(e) => e, None => buttons };
         let base = fdl_core::remote::cloud::local::web_base(&fdl_core::remote::cloud::local::api_base());
         let link = |id: &'static str, label: &'static str, url: String, cx: &mut Context<Self>| div().id(id).text_color(color::foreground()).cursor_pointer()
             .on_click(cx.listener(move |_, _, _, cx| { crate::editor::open_link(cx, &url); })).child(label);
-        page.pt(px(top)).pb(px(bottom.max(16.) + 8.)).px(px(24.)).flex().flex_col().items_center()
+        page.pt(px(top)).pb(px(bottom.max(16.).max(keyboard) + 8.)).px(px(24.)).flex().flex_col().items_center()
             .child(div().flex_1().min_h(px(24.)))
             .child(img(crate::settings::about_icon()).size(px(88.)).flex_none())
             .child(div().pt(px(20.)).text_size(px(34.)).line_height(px(41.)).font_weight(FontWeight::BOLD).text_color(color::foreground()).child("Quiet"))
@@ -111,8 +124,9 @@ impl Workspace {
                 .child(if e == fdl_core::remote::cloud::api::CLOSED_BETA {
                     // Google or Apple: the account, not the provider
                     tr("Quiet 云同步正在封闭测试，这个账号还不在测试名单里。", "Quiet sync is in a closed beta, and this account isn’t on the list yet.").to_string()
-                } else { crate::localized_format!("没能登录：{}", "Couldn’t sign in: {}", e) })))
+                } else { super::page::unreachable_text(&e, false).unwrap_or_else(|| crate::localized_format!("没能登录：{}", "Couldn’t sign in: {}", e)) })))
             .child(buttons)
+            .when(!signing && !emailing, |d| d.child(own_server(col, cx)))
             .when(signing, |d| d.child(div().id("sign-in-cancel").mt(px(12.)).h(px(44.)).px(px(16.)).flex().items_center().cursor_pointer().active(|s| s.opacity(0.5))
                 .text_size(px(text(17.))).text_color(color::foreground()).child(tr("取消", "Cancel"))
                 .on_click(cx.listener(|_, _, _, cx| { Cloud::cancel_sign_in(cx); cx.notify(); }))))
@@ -221,5 +235,33 @@ impl Workspace {
         Cloud::set_folder(&key, true, cx);
         let row = crate::shared_store::top_row(&key);
         cx.defer_in(window, move |w, window, cx| { w.open_folder(&row, window, cx); });
+    }
+}
+
+/// Under the sign-in buttons: a server of one's own (cloud-self-host.md §1.2). A link that came in (the
+/// Camera's QR code from a computer's 添加设备) is asked about; else 使用自己的服务器 connects with a link
+/// copied to the clipboard, or says how to get one.
+fn own_server(col: f32, cx: &mut Context<Workspace>) -> Div {
+    let s = Cloud::status(cx).setup.clone();
+    let small = |id: &'static str, label: &'static str| div().id(id).h(px(44.)).px(px(16.)).flex().items_center().cursor_pointer().active(|s| s.opacity(0.5))
+        .text_size(px(text(15.))).text_color(color::foreground()).child(label);
+    let note = |t: String, c: Hsla| div().max_w(px(col)).text_center().text_size(px(text(15.))).line_height(px(text(20.))).text_color(c).child(t);
+    let d = div().pt(px(12.)).flex().flex_col().items_center().gap(px(4.));
+    match s {
+        Some(Setup::Offer { link }) => {
+            let host = fdl_core::remote::cloud::local::Connection::parse(&link).map(|c| super::own::host(&c.base)).unwrap_or_default();
+            d.child(note(crate::localized_format!("连接到你的服务器 {}？", "Connect to your server {}?", host), color::foreground()))
+                .child(div().flex().gap(px(8.))
+                    .child(small("sign-in-own-connect", tr("连接", "Connect")).font_weight(FontWeight::SEMIBOLD).on_click(cx.listener(move |_, _, _, cx| { haptic(Haptic::Light); Cloud::connect(&link, cx); cx.notify(); })))
+                    .child(small("sign-in-own-cancel", tr("取消", "Cancel")).on_click(cx.listener(|_, _, _, cx| { Cloud::dismiss_setup(cx); cx.notify(); }))))
+        }
+        Some(Setup::Connecting) => d.child(div().h(px(44.)).flex().items_center().gap(px(8.)).text_size(px(text(15.))).text_color(color::muted_foreground()).child(Spinner::new(16.).id("sign-in-own-spin")).child(tr("正在连接…", "Connecting…"))),
+        failed => d
+            .children(match failed { Some(Setup::Failed { message }) => Some(note(message, color::destructive())), _ => None })
+            .child(small("sign-in-own", tr("使用自己的服务器", "Use your own server")).text_color(color::muted_foreground()).on_click(cx.listener(|_, _, _, cx| {
+                let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+                Cloud::connect(&text, cx);
+                cx.notify();
+            }))),
     }
 }

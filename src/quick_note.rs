@@ -20,7 +20,8 @@ pub fn used(_: &str, _: &mut App) {}
 #[cfg(target_os = "macos")]
 pub fn open_last(cx: &mut App) {
     let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else { return };
-    let entries: Vec<_> = store.list().into_iter().filter(|e| e.meta.folder.is_none()).collect();
+    let all = store.list();
+    let entries: Vec<_> = all.iter().filter(|e| e.meta.folder.is_none()).collect();
     let id = cx.try_global::<LastDocument>().and_then(|s| s.0.clone()).filter(|id| entries.iter().any(|e| &e.id == id))
         .or_else(|| entries.iter().max_by_key(|e| e.meta.opened).map(|e| e.id.clone()));
     let Some(id) = id else { return };
@@ -217,7 +218,7 @@ pub fn hotkey_error(id: u32) -> Option<String> { HOTKEY_ERROR.lock().unwrap()[id
 /// Whether 快速笔记's went through.
 pub fn register(cx: &mut App) -> bool {
     // A phone or tablet has no system-wide shortcuts: nothing to register, nothing to report.
-    if cfg!(target_os = "ios") { return false }
+    if cfg!(mobile) { return false }
     let r = set_hotkey(&crate::shortcuts::global_key(), cx);
     if let Err(e) = &r { eprintln!("全局快捷键注册失败：{e}"); }
     if let Err(e) = set_last_hotkey(&crate::shortcuts::last_key(), cx) { eprintln!("全局快捷键注册失败：{e}"); }

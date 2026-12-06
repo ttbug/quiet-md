@@ -111,11 +111,11 @@ Checked 2026-11-24 against the official packages `nucleo-ui-outline-18` 1.5.0 an
 | `whiteboard.svg` | UI Essential Outline 18 | Shapes | identical to the package |
 | `x.svg` | UI Outline 18 | Xmark | identical to the package |
 
-The 23 project-drawn icons (`arrow-up` for the AI panel's send button and `sparkles` for the AI assistant button and avatar among them) in this folder (MIT; `chevrons-up-down`, the web account row's opener, drawn rather than taken from Nucleo to keep the license's 100-icon allowance; `diamond`, the board's diamond tool, as Nucleo has no diamond outline; `sync-ring`, the spinner of a syncing folder, as Nucleo's circular arrows read as "refresh", not as "in progress") are listed in THIRD_PARTY.md; each opens with a comment saying so.
+The 26 project-drawn icons in this folder (MIT; `arrow-up` for the AI panel's send button; `sparkles` for the AI assistant button and avatar; `mail`, 用邮箱登录's envelope, drawn to the rules above; `chevrons-up-down`, the web account row's opener, drawn rather than taken from Nucleo to keep the license's 100-icon allowance; `diamond`, the board's diamond tool, as Nucleo has no diamond outline; `sync-ring`, the spinner of a syncing folder, as Nucleo's circular arrows read as "refresh", not as "in progress"; `update-arrow`, the bold block arrow on the header's green Restart to update button, as Nucleo's outline arrows are single strokes and its filled one would count against the allowance; `view-masonry`, the folder page's 瀑布流, two columns of cards of uneven heights drawn to the rules above) are listed in THIRD_PARTY.md; each opens with a comment saying so.
 
-## `assets/editor-icons/`: 171 icons
+## `assets/editor-icons/`: 173 icons
 
-24 are Nucleo UI Outline 18 icons, the block types (the block handle, the slash menu and 转换为) and the colour pickers' `palette`, taken unchanged from `nucleo-ui-outline-18` 1.5.0 on 2026-11-25 and counted against the same licence as `assets/icons/`; with them go the project-drawn `callout`, `divider`, `board` and `doc-table`, drawn to the rules above. 57 come from [Lucide](https://lucide.dev) (ISC, see `assets/editor-icons/LICENSE-lucide`): 51 unchanged and 6 adapted or taken from an earlier Lucide version. The other 90 were drawn by the project and are distributed under MIT; most of the older ones keep Lucide's 24 px grid and 2 px stroke. Lucide checked 2026-11-24 against the shapes in `lucide-react` (several versions up to 1.70).
+25 are Nucleo UI Outline 18 icons, the block types (the block handle, the slash menu and 转换为), the colour pickers' `palette` and 评论's `comment` (taken 2026-12-06), taken unchanged from `nucleo-ui-outline-18` 1.5.0 on 2026-11-25 and counted against the same licence as `assets/icons/`; with them go the project-drawn `callout`, `divider`, `board` and `doc-table`, drawn to the rules above. 58 come from [Lucide](https://lucide.dev) (ISC, see `assets/editor-icons/LICENSE-lucide`): 52 unchanged and 6 adapted or taken from an earlier Lucide version. The other 90 were drawn by the project and are distributed under MIT; most of the older ones keep Lucide's 24 px grid and 2 px stroke. Lucide checked 2026-11-24 against the shapes in `lucide-react` (several versions up to 1.70).
 
 | File | Nucleo UI Outline 18 icon |
 |---|---|
@@ -123,6 +123,7 @@ The 23 project-drawn icons (`arrow-up` for the AI panel's send button and `spark
 | `braces.svg` | BracketsCurly |
 | `button.svg` | Button |
 | `columns-2.svg` | GridLayoutCols |
+| `comment.svg` | MsgContent |
 | `file-text.svg` | FileContent |
 | `heading-1.svg` | Heading1 |
 | `heading-2.svg` | Heading2 |
@@ -144,7 +145,7 @@ The 23 project-drawn icons (`arrow-up` for the AI panel's send button and `spark
 | `todo.svg` | CheckboxChecked |
 | `type.svg` | Text |
 
-24 files, each a different Nucleo icon, 14 of them found nowhere else in the project (AlarmClock, BracketsCurly, Button, CheckboxChecked, GridLayoutCols, Heading4, Heading5, Heading6, Link, ListTree, Paperclip, Stopwatch, Table, Text); the other ten (Palette2, FileContent, Heading1–3, Image, BulletList, OrderedList, Quote, MathFunction) are already in `assets/icons/`. With them the project uses 91 distinct Nucleo icons of the 100 its licence allows.
+25 files, each a different Nucleo icon, 15 of them found nowhere else in the project (AlarmClock, BracketsCurly, Button, CheckboxChecked, GridLayoutCols, Heading4, Heading5, Heading6, Link, ListTree, MsgContent, Paperclip, Stopwatch, Table, Text); the other ten (Palette2, FileContent, Heading1–3, Image, BulletList, OrderedList, Quote, MathFunction) are already in `assets/icons/`. With them the project uses 92 distinct Nucleo icons of the 100 its licence allows.
 
 | File | Lucide icon |
 |---|---|
@@ -196,6 +197,7 @@ The 23 project-drawn icons (`arrow-up` for the AI panel's send button and `spark
 | `square-plus.svg` | square-plus (an earlier square-plus) |
 | `star.svg` | star |
 | `text-search.svg` | text-search |
+| `thumbs-up.svg` | thumbs-up |
 | `trash-2.svg` | trash-2 |
 | `undo.svg` | undo-2 |
 | `unlink.svg` | unlink |

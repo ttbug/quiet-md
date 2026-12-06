@@ -27,7 +27,7 @@ impl Pc {
     }
     fn run(&self) -> Run<'_> {
         let c = self.home.load();
-        Run { home: &self.home, http: self.cloud.clone(), token: self.home.token().unwrap(), user: c.user.unwrap().id, device: Device { id: format!("id-{}", self.name), name: self.name.clone() }, app: app_header("test") }
+        Run { home: &self.home, http: self.cloud.clone(), token: self.home.token().unwrap(), user: c.user.unwrap().id, device: Device { id: format!("id-{}", self.name), name: self.name.clone() }, stop: None, app: app_header("test") }
     }
     fn api(&self) -> Api { self.home.api(self.cloud.clone(), "macos") }
     fn link(&self) -> Link { self.home.load().link("k").cloned().unwrap() }
@@ -314,19 +314,43 @@ fn an_edit_assumes_the_head_and_is_corrected() {
     assert_eq!(a.files().len(), 4);
 }
 
-/// The fake service seen through a network that drops on a batch request asking for any of `cut`,
-/// noting which blobs each batch request asked for.
-struct Flaky { cloud: Arc<FakeCloud>, cut: HashSet<String>, asked: std::sync::Mutex<Vec<Vec<String>>> }
+/// The fake service seen through a network that drops on any request for one of `cut`, and
+/// times out on a batch request asking for more than `slow` blobs (a slow link), noting which
+/// blobs each batch request that went through asked for.
+struct Flaky { cloud: Arc<FakeCloud>, cut: HashSet<String>, asked: std::sync::Mutex<Vec<Vec<String>>>, slow: usize }
 
 impl Http for Flaky {
     fn send(&self, req: Request) -> Result<crate::remote::Response> {
         if req.url.ends_with("/v1/objects/batch") {
             let shas: api::Shas = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
             if shas.shas.iter().any(|s| self.cut.contains(s)) { return Err(Error::Offline("cut".into())) }
+            if shas.shas.len() > self.slow { return Err(Error::Offline("timed out".into())) }
             self.asked.lock().unwrap().push(shas.shas);
-        }
+        } else if self.cut.iter().any(|s| req.url.ends_with(&format!("/v1/objects/{s}"))) { return Err(Error::Offline("cut".into())) }
         self.cloud.send(req)
     }
+}
+
+/// A link too slow for a full batch answer inside a request's time (a phone stuck at 9%, 0.2.1):
+/// the requests get smaller until they come, and the download finishes in one go.
+#[test]
+fn a_slow_link_gets_smaller_requests_and_finishes() {
+    let cloud = Arc::new(FakeCloud::new());
+    let (a, b) = (Pc::new(&cloud, "Mac"), Pc::new(&cloud, "iPhone"));
+    let pic = |i: usize| { let mut v = vec![i as u8; 40 * 1024]; v[0] = 0x89; v };
+    let f = Dir(a.root.clone());
+    for i in 0..120 { f.write(&format!(".assets/p{i:03}.png"), &pic(i)).unwrap() }
+    for i in 0..10 { a.write(&format!("文档{i:02}.md"), &format!("第 {i} 篇")) }
+    let lib = a.on(None).library;
+    assert!(synced(&a.state()), "{:?}", a.state());
+    b.write(".quiet/format.json", "{}");
+    b.home.update(|c| c.folders.push(Link { key: "k".into(), path: b.root.clone(), library: lib.clone(), merge: true, paused: false })).unwrap();
+    let slow = Arc::new(Flaky { cloud: cloud.clone(), cut: HashSet::new(), asked: Default::default(), slow: 3 });
+    let r = sync_folder(&Run { http: slow.clone(), ..b.run() }, &b.link(), &|| false, &|_, _, _, _| {});
+    assert!(synced(&folder_state(&SyncState::Off, &r)), "{r:?}");
+    assert_eq!(b.files_raw().keys().filter(|p| p.ends_with(".png")).count(), 120);
+    let asked = slow.asked.lock().unwrap();
+    assert!(!asked.is_empty() && asked.iter().all(|s| s.len() <= 3), "{}", asked.len());
 }
 
 #[test]
@@ -348,7 +372,7 @@ fn a_first_download_comes_a_batch_at_a_time_and_goes_on_after_a_cut() {
     b.home.update(|c| c.folders.push(Link { key: "k".into(), path: b.root.clone(), library: lib.clone(), merge: true, paused: false })).unwrap();
     // The network goes when the second batch of pictures is asked for.
     let cut = (200..250).map(|i| crate::remote::blob_sha(&pic(i))).collect();
-    let flaky = Arc::new(Flaky { cloud: cloud.clone(), cut, asked: Default::default() });
+    let flaky = Arc::new(Flaky { cloud: cloud.clone(), cut, asked: Default::default(), slow: usize::MAX });
     let run = |http: Arc<Flaky>| Run { http, ..b.run() };
     let seen = RefCell::new(vec![]);
     let r = sync_folder(&run(flaky.clone()), &b.link(), &|| false, &|p, d, t, _| if p == Phase::FirstDownload { seen.borrow_mut().push((d, t)) });
@@ -366,7 +390,7 @@ fn a_first_download_comes_a_batch_at_a_time_and_goes_on_after_a_cut() {
 
     // Back online: it goes on, fetching nothing it already has.
     let had: HashSet<String> = first.iter().filter(|(p, _)| *p != ".quiet/format.json").map(|(_, b)| crate::remote::blob_sha(b)).collect();
-    let again = Arc::new(Flaky { cloud: cloud.clone(), cut: HashSet::new(), asked: Default::default() });
+    let again = Arc::new(Flaky { cloud: cloud.clone(), cut: HashSet::new(), asked: Default::default(), slow: usize::MAX });
     seen.borrow_mut().clear();
     let r = sync_folder(&run(again.clone()), &b.link(), &|| false, &|p, d, t, _| if p == Phase::FirstDownload { seen.borrow_mut().push((d, t)) });
     assert!(synced(&folder_state(&SyncState::Off, &r)), "{r:?}");
@@ -425,7 +449,7 @@ fn a_batch_cut_off_before_it_settled_comes_again_and_only_it() {
     assert!(synced(&a.state()), "{:?}", a.state());
     b.write(".quiet/format.json", "{}");
     b.home.update(|c| c.folders.push(Link { key: "k".into(), path: b.root.clone(), library: lib.clone(), merge: true, paused: false })).unwrap();
-    let flaky = Arc::new(Flaky { cloud: cloud.clone(), cut: HashSet::new(), asked: Default::default() });
+    let flaky = Arc::new(Flaky { cloud: cloud.clone(), cut: HashSet::new(), asked: Default::default(), slow: usize::MAX });
     let run = Run { http: flaky.clone(), ..b.run() };
     // The first batch settles; the second is written, and the power goes before it settles.
     let cut = Cut { dir: Dir(b.root.clone()), n: 2, calls: Default::default() };
@@ -544,4 +568,308 @@ fn a_folder_of_its_own_borrows_nothing() {
     Dir(root.clone()).write("n.md", b"![](/Users/x/Quiet.md/.assets/p.png)").unwrap();
     assert!(crate::store::Store::borrowed_assets_at(&root).unwrap().is_empty());
     assert!(!root.join(".assets").exists());
+}
+
+// ------------------------------------------------------------ a server of one's own (cloud-self-host.md)
+
+#[test]
+fn connection_links_are_read_every_way_they_come() {
+    let key = "qk_abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstu";
+    let want = Connection { base: "https://quiet-sync.han.workers.dev".into(), secret: key.into() };
+    for s in [
+        format!("https://quiet-sync.han.workers.dev/pair#{key}"),
+        format!("  https://Quiet-Sync.han.workers.dev/pair/#{key}\n"),
+        format!("quiet-sync.han.workers.dev/pair#{key}"),
+        format!("https://quiet-sync.han.workers.dev {key}"),
+        want.app_link(),
+    ] { assert_eq!(Connection::parse(&s), Some(want.clone()), "{s}"); }
+    assert_eq!(Connection::parse(&want.link()), Some(want.clone()));
+    assert!(want.app_link().starts_with("quietmd://open?view=sync&connect=https%3A%2F%2F"));
+    assert_eq!(Connection::parse("http://localhost:8787/pair#qk_local_dev_key_000000").map(|c| c.base), Some("http://localhost:8787".into()));
+    for bad in ["http://evil.example/pair#qk_aaaaaaaaaaaaaaaaaaaa", "https://x.example/pair#short", "https://x.example/pair#qk_aaaaaaaa<script>aaaaaaa", "javascript:alert(1)#qk_aaaaaaaaaaaaaaaaaaaa", "https://x.example", "", "a b c"] {
+        assert_eq!(Connection::parse(bad), None, "{bad}");
+    }
+    // Never printed whole in logs.
+    assert!(!format!("{want:?}").contains(key));
+}
+
+#[test]
+fn a_device_connects_with_the_key_and_another_with_a_pairing_code() {
+    let cloud = Arc::new(FakeCloud::self_hosted("qk_the_server_key_000000000000"));
+    let data = temp("self-a");
+    let a = Home::at(&data, BASE);
+    let c = Connection::parse(&format!("{BASE}/pair#qk_the_server_key_000000000000")).unwrap();
+    let user = connect_in(&a, cloud.clone(), &c, "macos").unwrap();
+    assert_eq!(user.plan, "self");
+    assert!(a.token().is_some());
+    // A wrong key is refused and keeps nothing.
+    let b = Home::at(&temp("self-b"), BASE);
+    let wrong = Connection { base: BASE.into(), secret: "qk_not_it_0000000000000000".into() };
+    assert!(matches!(connect_in(&b, cloud.clone(), &wrong, "macos"), Err(Error::Auth(_))));
+    assert!(b.token().is_none());
+    // The first device makes a code; the second connects with it, once.
+    let code = a.api(cloud.clone(), "macos").pair_code().unwrap();
+    let pc = Connection::parse(&code.link).unwrap();
+    assert_eq!(pc.secret, code.code);
+    connect_in(&b, cloud.clone(), &Connection { base: BASE.into(), secret: code.code.clone() }, "ios").unwrap();
+    let c3 = Home::at(&temp("self-c"), BASE);
+    assert!(connect_in(&c3, cloud.clone(), &Connection { base: BASE.into(), secret: code.code }, "ios").is_err());
+    // A new key: the old link stops working, connected devices stay.
+    let k = a.api(cloud.clone(), "macos").rotate_key().unwrap();
+    assert!(connect_in(&c3, cloud.clone(), &c, "ios").is_err());
+    connect_in(&c3, cloud.clone(), &Connection { base: BASE.into(), secret: k.key }, "ios").unwrap();
+    assert!(b.api(cloud.clone(), "ios").me().is_ok());
+    // Quiet's own service isn't one to connect to with a key.
+    let official = Arc::new(FakeCloud::new());
+    assert!(connect_in(&Home::at(&temp("self-d"), BASE), official, &c, "macos").is_err());
+}
+
+#[test]
+fn two_devices_sync_through_a_server_of_their_own() {
+    let cloud = Arc::new(FakeCloud::self_hosted("qk_the_server_key_000000000000"));
+    let c = Connection { base: BASE.into(), secret: "qk_the_server_key_000000000000".into() };
+    let pc = |name: &str| {
+        let p = Pc { home: Home::at(&temp(&format!("{name}-home")), BASE), cloud: cloud.clone(), root: temp(name), name: name.into() };
+        connect_in(&p.home, cloud.clone(), &c, "macos").unwrap();
+        p
+    };
+    let (a, b) = (pc("a"), pc("b"));
+    a.write("note.md", "hello from a");
+    let lib = a.on(None).library;
+    assert!(synced(&a.state()));
+    b.on(Some(&lib));
+    assert!(synced(&b.state()));
+    assert_eq!(b.files().get("note.md").map(String::as_str), Some("hello from a"));
+    b.write("note.md", "edited on b");
+    assert!(synced(&b.state()));
+    assert!(synced(&a.state()));
+    assert_eq!(a.files().get("note.md").map(String::as_str), Some("edited on b"));
+}
+
+#[test]
+fn the_server_chosen_is_kept_per_device() {
+    let data = temp("chosen");
+    assert_eq!(selected(&data), None);
+    select(&data, Some("https://quiet-sync.han.workers.dev/")).unwrap();
+    assert_eq!(selected(&data).as_deref(), Some("https://quiet-sync.han.workers.dev"));
+    select(&data, None).unwrap();
+    select(&data, None).unwrap();
+    assert_eq!(selected(&data), None);
+    // Back on Quiet's service, the own one is remembered to go back to.
+    assert_eq!(last_own(&data).as_deref(), Some("https://quiet-sync.han.workers.dev"));
+    assert!(is_official("https://api.quiet.md") && is_official("https://staging.api.quiet.md") && !is_official("https://quiet-sync.han.workers.dev"));
+    assert!(Home::at(&data, "https://quiet-sync.han.workers.dev").self_hosted());
+}
+
+
+// ------------------------------------------------------------ live plans and pausing (0.2.4)
+
+/// A first upload's plan follows the folder (a Windows report, 0.2.3: notes removed while it
+/// went still counted in its 1,331): removed files drop out of the total, new ones are added,
+/// one changed after it went up goes again as it is now; the bar never goes back.
+#[test]
+fn a_first_upload_follows_the_folder_as_it_changes() {
+    let cloud = Arc::new(FakeCloud::new());
+    let (a, b) = (Pc::new(&cloud, "Windows"), Pc::new(&cloud, "Mac"));
+    for i in 0..150 { a.write(&format!("笔记{i:03}.md"), &format!("第 {i} 篇")) }
+    let lib = a.on(None).library;
+    let seen = RefCell::new(vec![]);
+    let changed = std::cell::Cell::new(false);
+    let r = sync_folder(&a.run(), &a.link(), &|| false, &|p, d, t, bytes| if p == Phase::FirstUpload {
+        seen.borrow_mut().push((d, t, bytes));
+        if d >= 50 && !changed.replace(true) {
+            for i in 100..110 { vfs::remove_file(a.root.join(format!("笔记{i:03}.md"))).unwrap() }
+            a.write("笔记000.md", "改过");
+            for i in 0..5 { a.write(&format!("新{i}.md"), "新") }
+        }
+    });
+    assert!(synced(&folder_state(&SyncState::Off, &r)), "{r:?}");
+    let seen = seen.into_inner();
+    assert_eq!(seen.first().map(|s| s.1), Some(150));
+    assert_eq!(seen.last().map(|s| (s.0, s.1)), Some((145, 145)), "{seen:?}");
+    let parts: Vec<f64> = seen.iter().filter_map(|(_, _, b)| b.map(|(x, y)| x as f64 / y.max(1) as f64)).collect();
+    assert!(parts.windows(2).all(|w| w[1] >= w[0]), "{parts:?}");
+    b.on(Some(&lib));
+    assert!(synced(&b.state()));
+    assert_eq!(a.files(), b.files());
+    assert_eq!(b.files().get("笔记000.md").map(String::as_str), Some("改过"));
+    assert!(!b.files().contains_key("笔记105.md") && b.files().contains_key("新4.md"));
+}
+
+/// The fake service through a network the person pauses in the middle of the `at`-th request to
+/// a route ending in `route`; noting the blobs each upload carried.
+struct Pausing { cloud: Arc<FakeCloud>, stop: Arc<std::sync::atomic::AtomicBool>, route: &'static str, at: usize, n: std::sync::atomic::AtomicUsize, uploaded: std::sync::Mutex<Vec<String>>, pressed: std::sync::Mutex<Option<std::time::Instant>> }
+
+impl Pausing {
+    fn new(cloud: &Arc<FakeCloud>, route: &'static str, at: usize) -> Arc<Pausing> {
+        Arc::new(Pausing { cloud: cloud.clone(), stop: Arc::default(), route, at, n: Default::default(), uploaded: Default::default(), pressed: Default::default() })
+    }
+}
+
+impl Http for Pausing {
+    fn send(&self, req: Request) -> Result<crate::remote::Response> { self.cloud.send(req) }
+    fn send_until(&self, req: Request, _sent: &dyn Fn(u64), stop: &Arc<std::sync::atomic::AtomicBool>) -> Result<crate::remote::Response> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if req.url.ends_with(self.route) && self.n.fetch_add(1, SeqCst) == self.at { *self.pressed.lock().unwrap() = Some(std::time::Instant::now()); self.stop.store(true, SeqCst) }
+        if stop.load(SeqCst) { return Err(Error::Offline(crate::remote::PAUSED.into())) }
+        if req.url.ends_with("/v1/objects/upload") { self.uploaded.lock().unwrap().extend(api::decode_batch(req.body.as_deref().unwrap()).unwrap().into_iter().map(|(s, _, _)| s)) }
+        self.cloud.send(req)
+    }
+}
+
+/// Pause takes hold in the middle of a request (0.2.3 waited for the whole first upload to end):
+/// paused where it was, and later (the app quit and opened again) it goes on, sending nothing again.
+#[test]
+fn pause_takes_hold_in_the_middle_of_an_upload_and_it_goes_on_from_there() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let cloud = Arc::new(FakeCloud::new());
+    let (a, b) = (Pc::new(&cloud, "Windows"), Pc::new(&cloud, "Mac"));
+    for i in 0..150 { a.write(&format!("笔记{i:03}.md"), &format!("第 {i} 篇 {}", "字".repeat(200))) }
+    let lib = a.on(None).library;
+    let http = Pausing::new(&cloud, "/v1/objects/upload", 1);
+    let stop = http.stop.clone();
+    let r = sync_folder(&Run { http: http.clone(), stop: Some(stop.clone()), ..a.run() }, &a.link(), &|| stop.load(SeqCst), &|_, _, _, _| {});
+    let t = http.pressed.lock().unwrap().expect("pressed");
+    assert!(matches!(r, Ok((Done::Paused { done: 50, total: 150 }, _))), "{r:?}");
+    assert_eq!(folder_state(&SyncState::Off, &r), SyncState::Paused { done: 50, total: 150 });
+    assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    let before: HashSet<String> = http.uploaded.lock().unwrap().iter().cloned().collect();
+    assert!(!before.is_empty());
+    let again = Pausing::new(&cloud, "/v1/objects/upload", usize::MAX);
+    let r = sync_folder(&Run { http: again.clone(), stop: Some(again.stop.clone()), ..a.run() }, &a.link(), &|| false, &|_, _, _, _| {});
+    assert!(synced(&folder_state(&SyncState::Off, &r)), "{r:?}");
+    assert!(again.uploaded.lock().unwrap().iter().all(|s| !before.contains(s)));
+    b.on(Some(&lib));
+    assert!(synced(&b.state()));
+    assert_eq!(a.files(), b.files());
+}
+
+/// A first download pauses in the middle of a batch the same way, and goes on; a file made here
+/// meanwhile is kept and goes up.
+#[test]
+fn pause_takes_hold_in_the_middle_of_a_download_and_nothing_made_meanwhile_is_lost() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let cloud = Arc::new(FakeCloud::new());
+    let (a, b) = (Pc::new(&cloud, "Mac"), Pc::new(&cloud, "iPhone"));
+    let pic = |i: usize| { let mut v = vec![i as u8; 100 * 1024]; v[0] = 0x89; v };
+    let f = Dir(a.root.clone());
+    for i in 0..200 { f.write(&format!(".assets/p{i:03}.png"), &pic(i)).unwrap() }
+    a.write("周报.md", "a");
+    let lib = a.on(None).library;
+    assert!(synced(&a.state()));
+    b.write(".quiet/format.json", "{}");
+    b.home.update(|c| c.folders.push(Link { key: "k".into(), path: b.root.clone(), library: lib.clone(), merge: true, paused: false })).unwrap();
+    let http = Pausing::new(&cloud, "/v1/objects/batch", 1);
+    let stop = http.stop.clone();
+    let r = sync_folder(&Run { http: http.clone(), stop: Some(stop.clone()), ..b.run() }, &b.link(), &|| stop.load(SeqCst), &|_, _, _, _| {});
+    assert!(matches!(r, Ok((Done::Paused { .. }, _))), "{r:?}");
+    let pics = b.files_raw().keys().filter(|p| p.ends_with(".png")).count();
+    assert!(pics < 200, "{pics}");
+    b.write("路上写的.md", "新");
+    let again = Pausing::new(&cloud, "/v1/objects/batch", usize::MAX);
+    let r = sync_folder(&Run { http: again.clone(), stop: Some(again.stop.clone()), ..b.run() }, &b.link(), &|| false, &|_, _, _, _| {});
+    assert!(synced(&folder_state(&SyncState::Off, &r)), "{r:?}");
+    assert_eq!(b.files_raw().keys().filter(|p| p.ends_with(".png")).count(), 200);
+    assert!(synced(&a.state()));
+    assert_eq!(a.files_raw().get("路上写的.md").map(|b| b.as_slice()), Some("新".as_bytes()));
+}
+
+// ------------------------------------------------------------ several devices through a bad network
+
+/// Seeded random numbers (xorshift), as the edit fuzzer's.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 { self.0 ^= self.0 >> 12; self.0 ^= self.0 << 25; self.0 ^= self.0 >> 27; self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) }
+    fn below(&mut self, n: usize) -> usize { (self.next() % n.max(1) as u64) as usize }
+}
+
+/// The fake service through a bad network, faults drawn from a seed: a request lost before it
+/// arrives, an answer lost after the service acted on it, a server error; and a pause pressed in
+/// the middle of a request. `calm` turns the faults off.
+struct Chaos { cloud: Arc<FakeCloud>, rng: std::sync::Mutex<Rng>, calm: std::sync::atomic::AtomicBool, stop: Arc<std::sync::atomic::AtomicBool> }
+
+impl Http for Chaos {
+    fn send(&self, req: Request) -> Result<crate::remote::Response> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.calm.load(SeqCst) {
+            let roll = self.rng.lock().unwrap().below(100);
+            match roll {
+                0..4 => return Err(Error::Offline("lost on the way".into())),
+                4..7 => { let _ = self.cloud.send(req); return Err(Error::Offline("answer lost".into())) }
+                7..9 => return Ok(crate::remote::Response { status: 500, headers: vec![], body: br#"{"error":{"code":"internal","message":"chaos"}}"#.to_vec() }),
+                9..11 => { self.stop.store(true, SeqCst); return Err(Error::Offline(crate::remote::PAUSED.into())) }
+                _ => {}
+            }
+        }
+        self.cloud.send(req)
+    }
+    fn send_until(&self, req: Request, _sent: &dyn Fn(u64), stop: &Arc<std::sync::atomic::AtomicBool>) -> Result<crate::remote::Response> {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err(Error::Offline(crate::remote::PAUSED.into())) }
+        self.send(req)
+    }
+}
+
+fn seeds() -> u64 { std::env::var("FDL_FUZZ_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(4) }
+
+/// Three devices edit, remove, move and add files and pictures, sync through a bad network and
+/// get paused in the middle of requests; once the network is good they all hold the same files,
+/// and what each wrote last is there. `FDL_FUZZ_SEEDS` sets how many seeds (4 by default).
+#[test]
+fn devices_converge_through_a_bad_network() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for seed in 1..=seeds() {
+        let cloud = Arc::new(FakeCloud::new());
+        let pcs = [Pc::new(&cloud, "Mac"), Pc::new(&cloud, "Windows"), Pc::new(&cloud, "iPhone")];
+        let nets: Vec<Arc<Chaos>> = (0..3).map(|i| Arc::new(Chaos { cloud: cloud.clone(), rng: std::sync::Mutex::new(Rng(seed * 7919 + i)), calm: Default::default(), stop: Arc::default() })).collect();
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        for i in 0..60 { pcs[0].write(&format!("初始{i:02}.md"), &format!("{seed}-{i}")) }
+        let lib = pcs[0].on(None).library;
+        assert!(synced(&pcs[0].state()), "seed {seed}");
+        // They joined to put their folders together with it (as a phone or the web does).
+        for p in &pcs[1..] { p.on(Some(&lib)); p.home.update(|c| if let Some(l) = c.link_mut("k") { l.merge = true }).unwrap(); }
+        let sync = |i: usize| {
+            let net = &nets[i];
+            let run = Run { http: net.clone(), stop: Some(net.stop.clone()), ..pcs[i].run() };
+            let r = sync_folder(&run, &pcs[i].link(), &|| net.stop.load(SeqCst), &|_, _, _, _| {});
+            // Paused: the person goes on later.
+            if matches!(r, Ok((Done::Paused { .. }, _))) { net.stop.store(false, SeqCst) }
+            r
+        };
+        for step in 0..80 {
+            let i = rng.below(3);
+            let p = &pcs[i];
+            let names: Vec<String> = p.files_raw().into_keys().filter(|n| !n.starts_with('.')).collect();
+            match rng.below(10) {
+                0 | 1 => p.write(&format!("新{step}-{i}.md"), &format!("{seed} {step}")),
+                2 | 3 if !names.is_empty() => { let n = &names[rng.below(names.len())]; p.write(n, &format!("改 {seed} {step} {i}")) }
+                4 if !names.is_empty() => { let n = &names[rng.below(names.len())]; let _ = vfs::remove_file(p.root.join(n)); }
+                5 if !names.is_empty() => { let n = &names[rng.below(names.len())]; let _ = vfs::rename(p.root.join(n), p.root.join(format!("移{step}-{n}"))); }
+                6 => Dir(p.root.clone()).write(&format!(".assets/图{step}.png"), &[0x89, step as u8, i as u8, rng.below(256) as u8]).unwrap(),
+                _ => { let _ = sync(i); }
+            }
+        }
+        for n in &nets { n.calm.store(true, SeqCst); n.stop.store(false, SeqCst) }
+        for (i, p) in pcs.iter().enumerate() { p.write(&format!("最后-{i}.md"), &format!("{seed} last {i}")) }
+        for _ in 0..4 { for i in 0..3 { let r = sync(i); assert!(r.is_ok(), "seed {seed}: {r:?}"); } }
+        let all = |p: &Pc| p.files_raw().into_iter().filter(|(n, _)| !n.starts_with(".quiet/")).collect::<BTreeMap<_, _>>();
+        let first = all(&pcs[0]);
+        for p in &pcs[1..] { assert_eq!(all(p), first, "seed {seed}: {} differs from Mac", p.name) }
+        for i in 0..3 { assert_eq!(first.get(&format!("最后-{i}.md")), Some(&format!("{seed} last {i}").into_bytes()), "seed {seed}") }
+    }
+}
+
+/// Signing in with an email code: asked for, a wrong one refused, the right one keeps the session; codes typed full-width or pasted with spaces read the same.
+#[test]
+fn signing_in_with_an_email_code_keeps_the_session_here() {
+    let cloud = Arc::new(FakeCloud::new());
+    let home = Home::at(&temp("email-home"), BASE);
+    let sent = home.api(cloud.clone(), "macos").email_start("e@example.com").unwrap();
+    assert_eq!((sent.resend_after, sent.expires_in), (60, 600));
+    assert!(matches!(sign_in_email(&home, cloud.clone(), "e@example.com", "000000", "macos"), Err(Error::Auth(m)) if m == api::EMAIL_CODE_WRONG));
+    assert!(home.token().is_none());
+    assert_eq!(clean_code("１２３ ４５６"), "123456");
+    assert_eq!(clean_code(" 123-456\n"), "123456");
+    let u = sign_in_email(&home, cloud.clone(), "E@example.com", &clean_code("１２３４５６"), "macos").unwrap();
+    assert_eq!(u.email, "e@example.com");
+    assert_eq!(home.api(cloud.clone(), "macos").me().unwrap().user.email, "e@example.com");
 }

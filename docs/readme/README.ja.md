@@ -92,7 +92,7 @@
 - [x] Markdown ファイルを、その場で開いてそのまま編集
 - [x] ボード：手描き風の図やスケッチを、ノートの中にも単独でも
 - [x] どのフォルダもその場のまま開き、サイドバーに並べて表示
-- [x] Obsidian、Logseq、SiYuan、Typora、iA Writer、任意の Markdown フォルダからの読み込み
+- [x] Obsidian、Logseq、SiYuan（データベースはデータテーブルに）、Typora、iA Writer、任意の Markdown フォルダからの読み込み
 - [x] 執筆モード：集中モード、タイプライターモード、段落フォーカス
 - [x] テーマ、ダークモード、9 つの言語
 - [x] AI エージェント向けの `quiet` CLI とスキル
@@ -127,6 +127,15 @@
 [quiet.md](https://quiet.md/?lang=en) からもダウンロードできます。すべてのリリースとその SHA-256 チェックサムは [GitHub Releases](https://github.com/s1dashu/quiet-md/releases) にあります。
 
 初回起動では、書類フォルダの **Quiet Notes** フォルダ（以前のバージョンが作った `Quiet.md` フォルダがあればそれ）がそのまま開き、**Getting started** ガイドが入っています。主な機能を 10 分で紹介するツアーです。既存のノートが上書きされることはありません。ほかのフォルダの追加や他のアプリからの読み込みは、いつでも「ファイル」メニューからできます。
+
+## 自分のサーバで同期する
+
+Quiet アカウントを使いたくない場合は、Quiet の同期サービスを自分の Cloudflare アカウントにデプロイできます。無料プランで足ります。Quiet アカウントも Google ログインも要らず、ファイルは自分のアカウントだけを通ります。
+
+1. パソコンの Quiet で「設定 › 同期 › **自分のサーバ** › Cloudflare にデプロイ」を開きます。「Cloudflare を開く」を押すと、必要な権限が入力済みの API トークン作成ページが開きます。トークンを貼り付けて「デプロイ」を押すと、20 秒ほどでこのパソコンがつながります。
+2. スマートフォンは、パソコンで「デバイスを追加」を押し、表示された QR コードをカメラで読み取ります。別のパソコンでは、「デバイスを追加」のリンクを同じページに貼り付けます。
+
+中国本土で使う場合は `workers.dev` にアクセスできないため、デプロイ時に Cloudflare で管理しているドメインのホスト名を入力してください。コマンドラインでは `quiet sync deploy --token-stdin < token.txt` のあとに `quiet sync pair` を実行します。[Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/s1dashu/quiet-md/tree/main/cloud/selfhost) ボタンからもデプロイできます。詳しくは [cloud/selfhost](../../cloud/selfhost/README.md) を見てください。
 
 ## パフォーマンス
 

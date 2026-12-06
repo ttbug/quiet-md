@@ -10,6 +10,7 @@ pub mod block_ref;
 pub mod board;
 pub mod changes;
 pub mod clip_html;
+pub mod comments;
 pub mod data_images;
 pub mod diff;
 pub mod doc_stats;
@@ -18,7 +19,10 @@ pub mod docxml;
 pub mod editor;
 pub mod emoji;
 pub mod file_ids;
+pub mod feishu_pages;
 pub mod find;
+#[cfg(not(target_family = "wasm"))]
+pub mod git_history;
 #[cfg(test)]
 mod format_fuzz_tests;
 pub mod guides;
@@ -31,6 +35,9 @@ pub mod natural;
 pub mod palette;
 pub mod paths;
 pub mod pins;
+pub mod proofing;
+pub mod props;
+pub mod provenance;
 pub mod paste;
 pub mod remote;
 pub mod shown;

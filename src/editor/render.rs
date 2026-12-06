@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use rustc_hash::FxHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use crate::design::Pointer;
 
 /// Per-frame render context shared by all blocks.
 pub(super) struct R<'a> {
@@ -291,6 +292,8 @@ impl R<'_> {
             line_select: visual && self.ed.vim.is_visual_line(),
             highlight: None,
             found: if self.ghost { vec![] } else { self.ed.find_hits(id) },
+            spelling: if self.ghost { vec![] } else { self.ed.spell_marks(id, text) },
+            comments: if self.ghost { vec![] } else { self.ed.comment_runs(id, text) },
             eq_counter: self.eqnos.get(&id).copied().unwrap_or(0),
             button_edit: if self.ghost { None } else { self.ed.button_preview(id) },
             scroll: None,
@@ -448,7 +451,7 @@ impl R<'_> {
                             .justify_center()
                             .text_size(px(20.))
                             .line_height(px(24.))
-                            .cursor_default()
+                            .cursor_control()
                             .hover(|s| s.bg(Theme::fill_hover()))
                             .tip_above(crate::settings::text("点击更换图标"), None)
                             .child(emoji.clone())
@@ -476,7 +479,7 @@ impl R<'_> {
             BlockKind::Table(t) => self.table(b, t, env.root, env.width, cx),
             BlockKind::Grid => self.grid(b, env, cx),
             BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
-            BlockKind::Raw { tag, .. } => div()
+            BlockKind::Raw { tag, .. } => if let Some(card) = crate::feishu::ui::raw_card(b.id.0, tag, self.ed.feishu_url.clone()) { card } else { div()
                 .px(px(12.))
                 .py(px(8.))
                 .rounded(px(5.))
@@ -485,7 +488,7 @@ impl R<'_> {
                 .line_height(px(20.))
                 .text_color(Theme::text_caption())
                 .child(crate::localized_format!("<{tag}> 本地版暂不支持编辑，已原样保留", "<{tag}> Editing is not supported; original content is preserved"))
-                .into_any_element(),
+                .into_any_element() },
         };
         let atomic_sel = !self.ghost
             && !b.kind.has_text()
@@ -589,7 +592,7 @@ impl R<'_> {
                 .w(px(16. + pad))
                 .h(px(16.))
                 .pl(px(pad))
-                .cursor_default()
+                .cursor_control()
                 .child(
                     icon("triangle-down", 16., Theme::icon())
                         .group_hover("fold-handler", |s| s.text_color(Theme::text()))
@@ -709,8 +712,7 @@ impl R<'_> {
             BlockKind::Ordered { .. } => div()
                 .id(("ordered-number", id.0))
                 .rounded(px(3.))
-                .cursor_default()
-                .hover(|s| s.bg(Theme::fill_hover()))
+                .when(!self.ed.read_only, |d| d.cursor_control().hover(|s| s.bg(Theme::fill_hover())))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if !e.read_only { e.open_ordered_number(id, env.depth, ev.position, window, cx); }
@@ -744,7 +746,7 @@ impl R<'_> {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_default()
+                    .cursor_control()
                     .when(done, |d| d.child(icon("todo-check", (box_size * 13. / 17.).round(), check)))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -866,7 +868,7 @@ impl R<'_> {
                 .text_size(px(14.))
                 .line_height(px(22.))
                 .text_color(Theme::text_caption())
-                .cursor_default()
+                .cursor_control()
                 .hover(|s| s.bg(Theme::fill_hover_strong()))
                 .active(|s| s.bg(crate::theme::adapt(rgba(0x1f232933).into())))
         };
@@ -936,7 +938,7 @@ impl R<'_> {
             .flex()
             .items_center()
             .justify_center()
-            .cursor_default()
+            .cursor_control()
             .when(!folded, |d| d.opacity(0.).group_hover(g.clone(), |s| s.opacity(1.)))
             .child(
                 div()
@@ -1212,7 +1214,7 @@ impl Editor {
         (crate::settings::title_mode(), self.title_hidden()).hash(&mut h);
         let mut keys = vec![h.finish()];
         // The space below the last block changes with 打字机模式 and the page's height.
-        let links = self.links_key() ^ (self.below_h.to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let links = self.links_key() ^ (self.below_h.to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.page_comments_key().rotate_left(17);
         // Rows whose look depends on editor state, not the document.
         let mut nonces = self.grid_overrides();
         nonces.extend(self.image_nonces(focused).into_iter().chain(self.button_nonce()).chain(self.diagram_nonce(focused)));
@@ -1350,7 +1352,8 @@ impl Editor {
                 // 外观 › 标题 隐藏 (#558): the page keeps its top margin and the icon; the title comes back with the caret.
                 if self.title_hidden() {
                     div().relative().group("doc-header").children(bars.map(|b| div().pt(px(16.)).child(b))).pt(px(if crate::theme::compact(f32::from(window.viewport_size().width)) { 20. } else if crate::settings::feishu() { 48. } else { 52. }))
-                        .children(self.header_entries(cx)).children(self.doc_icon_el(cx).map(|ic| div().pb(px(8.)).child(ic)))
+                        .children(self.header_entries(window, cx)).children(self.doc_icon_el(cx).map(|ic| div().pb(px(8.)).child(ic)))
+                        .children(self.props_el(cx))
                         .into_any_element()
                 } else {
                     div()
@@ -1360,7 +1363,7 @@ impl Editor {
                         // A phone's title sits just under the top bar.
                         .pt(px(if crate::theme::compact(f32::from(window.viewport_size().width)) { 20. } else if crate::settings::feishu() { 48. } else { 52. }))
                         .pb(px(if crate::settings::feishu() { 22. } else { 24. }))
-                        .children(self.header_entries(cx))
+                        .children(self.header_entries(window, cx))
                         .child(
                             div()
                                 .flex()
@@ -1368,6 +1371,7 @@ impl Editor {
                                 .children(self.doc_icon_el(cx))
                                 .child(div().flex_1().min_w_0().child(r.text_el(TITLE, &self.core.doc.title, spec, Align::Left, Some(crate::settings::text("请输入标题").into())))),
                         )
+                        .children(self.props_el(cx))
                         .into_any_element()
                 }
             }
@@ -1445,6 +1449,7 @@ impl Editor {
             Item::Below => div()
                 .id("below")
                 .w_full()
+                .children(self.page_comments(window, cx))
                 .children(self.refs_list(window, cx))
                 .child(div().h(px(self.below_h)).w_full())
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_click_below))
@@ -1452,6 +1457,8 @@ impl Editor {
         };
         let targets = r.targets.into_inner();
         self.handle_targets.extend(targets);
+        // the paragraphs this row asked to have checked
+        self.spell_kick(cx);
         let a = self.item_opacity(ix);
         let padded = div().w_full().pl(px(self.layout.ml)).pr(px(self.layout.mr)).when(a < 1., |d| d.opacity(a)).child(content);
         match cover {
@@ -1744,9 +1751,11 @@ impl Editor {
     fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_crop(window, cx);
         self.tick_image_ui(window, cx);
+        self.tick_props_ui(window, cx);
         // Overlays are positioned from last frame's layout, so build them
         // before the caches are reset for this frame.
         let overlays = self.render_overlays(window, cx);
+        let comments = self.comment_layer(window, cx);
         let lightbox = self.lightbox_el(window, cx);
         let board = self.board_el();
         self.sync_tables(window, cx);
@@ -2086,6 +2095,8 @@ impl Editor {
                     .on_drop(cx.listener(Self::drop_files))
                     .child(list(self.list.clone(), cx.processor(Self::render_item)).size_full()),
             )
+            // the page's scrollbar over the 评论 pane's right edge, at the window's (飞书)
+            .children(comments)
             .child(self.page_scrollbar())
             .children(file_line)
             .children(catalogue)
@@ -2297,7 +2308,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
                             .justify_center()
                             .text_size(px(20.))
                             .line_height(px(24.))
-                            .cursor_default()
+                            .cursor_control()
                             .hover(|s| s.bg(Theme::fill_hover()))
                             .tip_above(crate::settings::text("点击更换图标"), None)
                             .child(SharedString::from(emoji.clone()))
@@ -2323,7 +2334,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
             BlockKind::Table(t) => self.table(b, t, env.root, env.width, cx),
             BlockKind::Grid => self.grid(b, env, cx),
             BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
-            BlockKind::Raw { tag, .. } => div()
+            BlockKind::Raw { tag, .. } => if let Some(card) = crate::feishu::ui::raw_card(b.id.0, tag, self.ed.feishu_url.clone()) { card } else { div()
                 .px(px(12.))
                 .py(px(8.))
                 .rounded(px(8.))
@@ -2332,7 +2343,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
                 .line_height(px(22.))
                 .text_color(Theme::text_caption())
                 .child(crate::localized_format!("<{tag}> 本地版暂不支持编辑，已原样保留", "<{tag}> Editing is not supported; original content is preserved"))
-                .into_any_element(),
+                .into_any_element() },
         };
         let atomic_sel = !self.ghost
             && !b.kind.has_text()
@@ -2476,8 +2487,7 @@ fn list_item_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env: Env, 
             BlockKind::Ordered { .. } => div()
                 .id(("ordered-number", id.0))
                 .rounded(px(3.))
-                .cursor_default()
-                .hover(|s| s.bg(Theme::fill_hover()))
+                .when(!self.ed.read_only, |d| d.cursor_control().hover(|s| s.bg(Theme::fill_hover())))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if !e.read_only { e.open_ordered_number(id, env.depth, ev.position, window, cx); }
@@ -2510,7 +2520,7 @@ fn list_item_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env: Env, 
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_default()
+                    .cursor_control()
                     .when(done, |d| d.child(icon("todo-check", box_size * 0.875, check)))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2629,7 +2639,7 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
                 .text_size(px(14.))
                 .line_height(px(22.))
                 .text_color(Theme::text_caption())
-                .cursor_default()
+                .cursor_control()
                 .hover(|s| s.bg(Theme::fill_hover_strong()))
                 .active(|s| s.bg(crate::theme::adapt(rgba(0x1f232933).into())))
         };
@@ -2699,7 +2709,7 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
             .flex()
             .items_center()
             .justify_center()
-            .cursor_default()
+            .cursor_control()
             .when(!folded, |d| d.opacity(0.).group_hover(g.clone(), |s| s.opacity(1.)))
             .child(
                 div()

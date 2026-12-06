@@ -20,8 +20,9 @@ use std::sync::mpsc::Sender;
 #[cfg(target_os = "ios")]
 const WAIT: std::time::Duration = signin::WAIT;
 
-/// What came back: Google's id token, or Sign in with Apple's answer with the raw nonce.
-enum Proof { Google(String), Apple(local::Apple) }
+/// What came back: Google's id token (a phone's own sheet), the code from Google's page in the
+/// browser (for the service to trade), or Sign in with Apple's answer with the raw nonce.
+enum Proof { Google(String), GoogleCode(signin::Code), Apple(local::Apple) }
 
 type Wait = Box<dyn FnOnce(&dyn Fn() -> bool) -> Result<Proof, Error> + Send>;
 
@@ -30,6 +31,9 @@ type Wait = Box<dyn FnOnce(&dyn Fn() -> bool) -> Result<Proof, Error> + Send>;
 struct Begun { open: Option<(String, String)>, wait: Wait }
 
 fn begin(provider: Provider, home: &Home, http: &Arc<dyn Http + Send + Sync>) -> Result<Begun, String> {
+    // iOS's own sheet trades with it; the browser's code goes to the service.
+    #[cfg(not(target_os = "ios"))]
+    let _ = http;
     // The website's "you can go back to Quiet" (iOS: the sheet closes on its own scheme, `ios_auth`).
     #[cfg(target_os = "ios")]
     let signed_in = crate::ios_auth::DONE_URL.to_string();
@@ -55,14 +59,37 @@ fn begin(provider: Provider, home: &Home, http: &Arc<dyn Http + Send + Sync>) ->
                     m.finish(&*http, &callback).map(Proof::Google)
                 }) });
             }
+            // Android with Google Play services: the system's account sheet, its id token for the web client.
+            // When it has nothing to offer ("unavailable": no Google account it can use), Google's page
+            // in the browser instead, as without Play services.
+            #[cfg(target_os = "android")]
+            if crate::android::has_play_services() {
+                let (nonce, _) = signin::apple_nonce();
+                if !crate::android::google_sign_in(&nonce) { return Err("Sign in with Google isn't available on this device".into()) }
+                return Ok(Begun { open: None, wait: Box::new(move |cancelled| {
+                    let t0 = std::time::Instant::now();
+                    loop {
+                        if cancelled() { crate::android::cancel_google_sign_in(); return Err(Error::Other("cancelled".into())) }
+                        match crate::android::take_google() {
+                            Some(Err(e)) if e == "unavailable" => break,
+                            Some(r) => return r.map(Proof::Google).map_err(Error::Other),
+                            None => {}
+                        }
+                        if t0.elapsed() > signin::WAIT { crate::android::cancel_google_sign_in(); return Err(Error::Other("the sign-in took too long; try again".into())) }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    let pending = signin::begin()?;
+                    crate::android::open_url(&pending.url);
+                    pending.wait_code(&signed_in, cancelled).map(Proof::GoogleCode)
+                }) });
+            }
             let pending = signin::begin().map_err(|e| e.to_string())?;
             #[cfg(target_os = "ios")]
             let scheme = crate::ios_auth::SCHEME.to_string();
             #[cfg(not(target_os = "ios"))]
             let scheme = String::new();
             let open = Some((pending.url.clone(), scheme));
-            let http = http.clone();
-            Ok(Begun { open, wait: Box::new(move |cancelled| pending.wait(&*http, &signed_in, cancelled).map(Proof::Google)) })
+            Ok(Begun { open, wait: Box::new(move |cancelled| pending.wait_code(&signed_in, cancelled).map(Proof::GoogleCode)) })
         }
         // iOS: the system's sheet with a fresh nonce's hash (opened here, on the main thread); closing it cancels.
         #[cfg(target_os = "ios")]
@@ -81,6 +108,8 @@ fn begin(provider: Provider, home: &Home, http: &Arc<dyn Http + Send + Sync>) ->
                 Ok(Proof::Apple(local::Apple { identity_token: a.identity_token, authorization_code: a.authorization_code, nonce, name: a.name }))
             }) })
         }
+        // Typed in the app's own dialog (`ui::email`, `desktop::email_verify`), never a page to wait on.
+        Provider::Email => Err("signing in with email happens in its own dialog".into()),
         #[cfg(not(target_os = "ios"))]
         Provider::Apple => {
             let pending = signin::begin_apple(&local::web_base(&home.base)).map_err(|e| e.to_string())?;
@@ -98,11 +127,15 @@ pub fn sign_in(provider: Provider, home: Home, http: Arc<dyn Http + Send + Sync>
         let proof = (b.wait)(&|| cancelled.load(Ordering::SeqCst));
         if cancelled.load(Ordering::SeqCst) { return }
         let r = proof.and_then(|p| {
-            let user = match p { Proof::Google(t) => local::sign_in(&home, http, &t, local::platform())?, Proof::Apple(a) => local::sign_in_apple(&home, http, &a, local::platform())? };
+            let user = match p {
+                Proof::Google(t) => local::sign_in(&home, http, &t, local::platform())?,
+                Proof::GoogleCode(c) => { let h = http.clone(); local::sign_in_code(&home, http, &c.google, &|| c.exchange(&*h), local::platform())? }
+                Proof::Apple(a) => local::sign_in_apple(&home, http, &a, local::platform())?,
+            };
             Ok((user, home.token().unwrap_or_default()))
         });
-        // The closed beta's sentence alone: the page puts it in the person's language.
-        let _ = tx.send(Event::SignedIn(r.map_err(|e| match e { Error::Auth(m) if m == api::CLOSED_BETA => m, e => e.to_string() })));
+        // The closed beta's sentence alone, and which server couldn't be reached: the page says either in the person's language.
+        let _ = tx.send(Event::SignedIn(r.map_err(|e| match e { Error::Auth(m) if m == api::CLOSED_BETA => m, e => unreachable(e) })));
     });
     Ok(b.open)
 }
@@ -117,18 +150,33 @@ pub fn link(provider: Provider, home: Home, http: Arc<dyn Http + Send + Sync>, t
         let proof = (b.wait)(&|| cancelled.load(Ordering::SeqCst));
         if cancelled.load(Ordering::SeqCst) { return }
         let r = proof.and_then(|p| {
-            let mut api = home.api(http, local::platform());
+            let mut api = home.api(http.clone(), local::platform());
             api.token = Some(token);
+            let google = |id_token: String| api::LinkSignIn::Google { id_token, code: None };
             api.link(&match p {
-                Proof::Google(id_token) => api::LinkSignIn::Google { id_token },
+                Proof::Google(id_token) => google(id_token),
+                Proof::GoogleCode(c) => match api.link(&api::LinkSignIn::Google { id_token: String::new(), code: Some(c.google.clone()) }) {
+                    Err(e) if local::traded_here(&e) => google(c.exchange(&*http)?),
+                    r => return r,
+                },
                 Proof::Apple(a) => api::LinkSignIn::Apple { identity_token: a.identity_token, authorization_code: a.authorization_code, nonce: a.nonce, name: a.name },
             })
         });
         let _ = tx.send(Event::SignIns(r.map_err(|e| match e {
             Error::Auth(m) if m == api::LINK_IN_USE => "in_use".into(),
             Error::Auth(m) if m == api::LINK_HAS_ONE => "has_one".into(),
-            e => e.to_string(),
+            e => unreachable(e),
         })));
     });
     Ok(b.open)
+}
+
+/// An error to show: when a server couldn't be reached, `unreachable:google:<what was said>` or
+/// `unreachable:quiet:…` (Google's sign-in servers, or Quiet's), which the page puts in words
+/// with what to try ([`super::ui::page::unreachable_text`]); else as it is.
+fn unreachable(e: Error) -> String {
+    match e {
+        Error::Offline(m) => format!("unreachable:{}:{m}", if m.starts_with("oauth2.googleapis.com") || m.starts_with("accounts.google.com") || m.starts_with("www.googleapis.com") { "google" } else { "quiet" }),
+        e => e.to_string(),
+    }
 }

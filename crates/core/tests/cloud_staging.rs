@@ -150,6 +150,58 @@ fn a_marker_put_there_first_doesnt_stop_the_first_upload() {
     assert_eq!(web2.remote.head("main").unwrap(), None);
 }
 
+/// A slow, flaky link (the proxy at `QUIET_SLOW_PROXY`, e.g. 30 KB/s with connections cut at
+/// random): a first upload and a first download of pictures still finish, each try going on
+/// from where the last got to. Run with the proxy from the slow-link notes; takes minutes.
+#[test]
+#[ignore]
+fn a_slow_flaky_link_still_gets_there() {
+    let Ok(proxy) = std::env::var("QUIET_SLOW_PROXY") else { return };
+    let acct = sign_in(&format!("{}@test.quiet.md", unique("slow")));
+    let lib = acct.library();
+    let slow = || Arc::new(UreqHttp::new(Some(&proxy))) as Arc<dyn Http + Send + Sync>;
+    let (a, b) = (Dev::with(&acct, &lib, "Mac", slow()), Dev::with(&acct, &lib, "iPhone", slow()));
+    let pic = |i: usize| -> Vec<u8> { (0..150 * 1024).map(|j| ((i * 7919 + j * 31) % 251) as u8).collect() };
+    for i in 0..40 { a.write(&format!(".assets/p{i:02}.png"), &pic(i)) }
+    for i in 0..20 { a.write(&format!("文档{i:02}.md"), format!("第 {i} 篇").as_bytes()) }
+    let until = |d: &Dev, what: &str| {
+        let t = std::time::Instant::now();
+        for n in 1..=40 {
+            match d.sync() {
+                Ok(_) => { eprintln!("{what}: done after {n} tries, {} s", t.elapsed().as_secs()); return }
+                Err(e) => { eprintln!("{what}: try {n} failed after {} s: {e}", t.elapsed().as_secs()); std::thread::sleep(std::time::Duration::from_secs(2)) }
+            }
+        }
+        panic!("{what} never finished");
+    };
+    until(&a, "upload");
+    until(&b, "download");
+    assert_eq!(a.files().into_iter().filter(|(p, _)| !p.starts_with(".quiet/")).collect::<BTreeMap<_, _>>(), b.files().into_iter().filter(|(p, _)| !p.starts_with(".quiet/")).collect::<BTreeMap<_, _>>());
+}
+
+/// On that slow link, a pause pressed in the middle of a first upload stops it within a second
+/// (0.2.3 went on to the end), and the next try sends only what didn't get there.
+#[test]
+#[ignore]
+fn a_pause_on_a_slow_link_takes_hold_within_a_second() {
+    let Ok(proxy) = std::env::var("QUIET_SLOW_PROXY") else { return };
+    let acct = sign_in(&format!("{}@test.quiet.md", unique("pause")));
+    let lib = acct.library();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut a = Dev::with(&acct, &lib, "Windows", Arc::new(UreqHttp::new(Some(&proxy))));
+    a.remote = acct.remote(&lib, "Windows", Arc::new(UreqHttp::new(Some(&proxy)))).with_stop(Some(stop.clone()));
+    for i in 0..20 { a.write(&format!(".assets/p{i:02}.png"), &(0..150 * 1024).map(|j| ((i * 131 + j * 7) % 251) as u8).collect::<Vec<u8>>()) }
+    let pressed = Arc::new(Mutex::new(None));
+    let (s, p) = (stop.clone(), pressed.clone());
+    std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(20)); *p.lock().unwrap() = Some(std::time::Instant::now()); s.store(true, Ordering::SeqCst) });
+    let r = a.sync();
+    let after = pressed.lock().unwrap().expect("still uploading after 20 s").elapsed();
+    eprintln!("paused after {} ms: {r:?}", after.as_millis());
+    assert!(r.is_err() && after < std::time::Duration::from_secs(1), "{} ms", after.as_millis());
+    stop.store(false, Ordering::SeqCst);
+    assert!((0..20).any(|_| a.sync().is_ok()), "never finished after the pause");
+}
+
 #[test]
 #[ignore]
 fn concurrent_devices_converge() {
