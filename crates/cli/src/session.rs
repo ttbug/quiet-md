@@ -903,13 +903,31 @@ impl Session {
         };
         let fonts: Vec<Option<&str>> = fdl_core::palette::FONT_COLORS.iter().map(|(n, _)| *n).collect();
         let (bg, fg, mark) = (color("bg", &fdl_core::palette::CELL_BG_COLORS)?, color("color", &fonts)?, color("highlight", &fdl_core::palette::BG_COLORS)?);
+        // a table's 自动换行: --wrap / --nowrap COLS (numbers from 1, or all)
+        // (None inside: all of them)
+        let wrap_cols = |k: &str| -> R<Option<Option<Vec<usize>>>> {
+            let s = match a.get(k) { None => return Ok(None), Some(Value::Array(l)) => l.iter().map(crate::tables::cell_text).collect::<Vec<_>>().join(","), Some(v) => crate::tables::cell_text(v) };
+            if s.trim().eq_ignore_ascii_case("all") { return Ok(Some(None)) }
+            let cols = s.split([',', '，']).map(str::trim).filter(|x| !x.is_empty()).map(|x| x.parse::<usize>().ok().filter(|n| *n >= 1).map(|n| n - 1).ok_or_else(|| fail("bad_args", format!("--{k} {x:?}: column numbers from 1 (2,3), or all")))).collect::<R<Vec<_>>>()?;
+            if cols.is_empty() { return Err(fail("bad_args", format!("--{k} needs column numbers from 1 (2,3), or all"))) }
+            Ok(Some(Some(cols)))
+        };
+        let (wrap, nowrap) = (wrap_cols("wrap")?, wrap_cols("nowrap")?);
         let looks = align.is_some() || bg.is_some() || fg.is_some() || mark.is_some();
         if looks && self.docs[i].kind == "md" { return Err(fail("bad_kind", "a Markdown file keeps no colors or alignment").hint("convert it first: quiet convert DOC --to doc")); }
-        if text.is_none() && done.is_none() && kind.is_none() && seq_auto.is_none() && !looks { return Err(fail("bad_args", "set needs text, done, kind, seq_auto, align, bg, color or highlight")); }
+        if text.is_none() && done.is_none() && kind.is_none() && seq_auto.is_none() && !looks && wrap.is_none() && nowrap.is_none() { return Err(fail("bad_args", "set needs text, done, kind, seq_auto, align, bg, color, highlight, wrap or nowrap")); }
         if seq_auto.is_some() && self.docs[i].kind == "md" {
             return Err(fail("bad_kind", format!("{} is a Markdown page, which cannot keep heading auto-numbering", self.docs[i].path)).hint("auto-numbering is stored in DocxXML documents only"));
         }
         self.edit(i, |core| {
+            for (cols, off) in [(&wrap, false), (&nowrap, true)] {
+                let Some(cols) = cols else { continue };
+                let Some(t) = core.table(id) else { return Err(fail("bad_kind", format!("--wrap / --nowrap set a table's columns; this is a {}", blocks::kind_name(&core.block(id).unwrap().kind)))) };
+                let n = t.ncols();
+                let cols = cols.clone().unwrap_or_else(|| (0..n).collect());
+                if let Some(c) = cols.iter().find(|c| **c >= n) { return Err(fail("bad_args", format!("column {} of a table of {n}", c + 1))) }
+                for c in cols { core.table_set_nowrap(id, c..c + 1, off); }
+            }
             if let Some(al) = align { core.set_align(&[id], al); }
             if let Some(c) = &bg {
                 if !core.block(id).unwrap().kind.takes_bg() { return Err(fail("bad_kind", format!("a {} block takes no fill", blocks::kind_name(&core.block(id).unwrap().kind)))); }
@@ -1105,7 +1123,7 @@ impl Session {
             match fdl_core::git_history::decide(&r.path, &id, false) {
                 Ok(fdl_core::git_history::Decision::Record(h)) => {
                     let mine: Vec<String> = before.iter().filter(|(t, _)| *t == r.key).map(|(_, p)| p.clone()).collect();
-                    let _ = if full { h.commit("你", "Quiet 之外的改动") } else { h.commit_paths("你", "Quiet 之外的改动", &mine) };
+                    let _ = if full { h.commit("你", &fdl_core::git_history::outside_message()) } else { h.commit_paths("你", &fdl_core::git_history::outside_message(), &mine) };
                     histories.push((r.key.clone(), h));
                 }
                 Ok(fdl_core::git_history::Decision::Ask) => { let _ = fdl_core::git_history::Choices::agent_wrote(&id, &author); asked.push(r.key.clone()) }
@@ -1125,13 +1143,9 @@ impl Session {
         let wrote: Vec<((String, String), Vec<u8>)> = std::mem::take(&mut self.wrote).into_iter()
             .filter_map(|(id, bytes)| self.paths_of(&[(String::new(), id)]).pop().map(|p| (p, bytes))).collect();
         // each folder's commit names its own files, as they are in that folder
-        let message = |files: &[String]| {
-            let subject = match files { [] => "改了文档库".to_string(), [one] => format!("改了 {one}"), [first, rest @ ..] => format!("改了 {first} 等 {} 个文件", rest.len() + 1) };
-            format!("{subject}\n\n{}", files.join("\n"))
-        };
         for (key, h) in &histories {
             let mine: Vec<String> = paths.iter().filter(|(t, _)| t == key).map(|(_, p)| p.clone()).collect();
-            let message = message(&mine);
+            let message = fdl_core::git_history::edit_message(&mine);
             let written: std::collections::BTreeMap<String, Vec<u8>> = wrote.iter().filter(|((t, _), _)| t == key).map(|((_, p), b)| (p.clone(), b.clone())).collect();
             let done = if full { h.commit(&author, &message) } else { h.commit_written(&author, &message, &mine, &written) };
             match done {

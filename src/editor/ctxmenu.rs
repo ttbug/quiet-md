@@ -249,23 +249,30 @@ impl Editor {
                     .and_then(|t| t.rows.get(row).and_then(|r| r.get(col)))
                     .is_some_and(|c| !self.markdown && (c.colspan > 1 || c.rowspan > 1));
                 p = p
-                    .push(act_row(cx, "ctx-row-above", "row-add", crate::settings::text("上方插入行"), move |e, window, cx| {
+                    .push(act_row(cx, "ctx-row-above", "row-insert-above", crate::settings::text("上方插入行"), move |e, window, cx| {
                         e.core.table_insert(block, false, row);
                         e.changed(window, cx);
                     }))
-                    .push(act_row(cx, "ctx-row-below", "row-add", crate::settings::text("下方插入行"), move |e, window, cx| {
+                    .push(act_row(cx, "ctx-row-below", "row-insert-below", crate::settings::text("下方插入行"), move |e, window, cx| {
                         e.core.table_insert(block, false, row + 1);
                         e.changed(window, cx);
                     }))
-                    .push(act_row(cx, "ctx-col-left", "column-add", crate::settings::text("左侧插入列"), move |e, window, cx| {
+                    .push(act_row(cx, "ctx-col-left", "col-insert-left", crate::settings::text("左侧插入列"), move |e, window, cx| {
                         e.core.table_insert(block, true, col);
                         e.changed(window, cx);
                     }))
-                    .push(act_row(cx, "ctx-col-right", "column-add", crate::settings::text("右侧插入列"), move |e, window, cx| {
+                    .push(act_row(cx, "ctx-col-right", "col-insert-right", crate::settings::text("右侧插入列"), move |e, window, cx| {
                         e.core.table_insert(block, true, col + 1);
                         e.changed(window, cx);
                     }))
                     .rule();
+                // 自动换行: this column's, or every selected column's when it is among them
+                let cols = self.core.cell_range().filter(|(t, r)| *t == block && (r.left..=r.right).contains(&col)).map_or(col..col + 1, |(_, r)| r.left..r.right + 1);
+                let wraps = !self.core.table(block).is_some_and(|t| t.nowrap(col));
+                p = p.push(item("ctx-wrap", "wrap-text", crate::settings::text("自动换行")).switch(wraps).on_mouse_move(hover(None, cx)).on_mouse_down(MouseButton::Left, act(cx, move |e, window, cx| {
+                    if e.core.table_set_nowrap(block, cols.clone(), wraps) { e.changed(window, cx); }
+                })))
+                .rule();
                 if merge {
                     p = p.push(act_row(cx, "ctx-merge", "merge-cells", crate::settings::text("合并单元格"), move |e, window, cx| {
                         e.core.table_merge();

@@ -21,7 +21,7 @@ pub const HELP: &str = "quiet — read, search, edit and script a Quiet library
   quiet replace DOC#REF [--section] --md TEXT|-
   quiet delete DOC#REF [--section]
   quiet move DOC#REF --after|--before|--into REF [--section]
-  quiet set DOC#REF [--text TEXT] [--done|--undone] [--kind K] [--seq-auto|--no-seq-auto] [--align A] [--bg C] [--color C] [--highlight C]
+  quiet set DOC#REF [--text TEXT] [--done|--undone] [--kind K] [--seq-auto|--no-seq-auto] [--align A] [--bg C] [--color C] [--highlight C] [--wrap|--nowrap COLS]
   quiet replace-text DOC FIND WITH [--regex]   查找和替换 › 全部替换
   quiet tidy-spacing DOC                 整理本文空格
   quiet comments [DOC] [--in FOLDER] [--status open|solved|all]   评论: a page's, or every page's
@@ -178,6 +178,7 @@ The block (--section: the heading and its section) replaced by the Markdown."),
   quiet move 方案#'风险' --section --after '#2~m4qa'"),
     (&["set"], "quiet set DOC#REF [--text TEXT] [--done|--undone] [--kind text|h1…h9|bullet|ordered|todo|quote|code]
       [--seq-auto|--no-seq-auto] [--align left|center|right] [--bg COLOR] [--color COLOR] [--highlight COLOR]
+      [--wrap COLS] [--nowrap COLS]
 
 Changes one block in place: its text (inline Markdown), a todo's state, its
 kind, or that a heading numbers itself (--seq-auto, as typing \"1. \" on it
@@ -186,11 +187,14 @@ the block menu's 对齐 and 颜色 do, its alignment, its fill (--bg: light-gray
 light-purple, medium-gray, gray, red, orange, yellow, green, blue, purple),
 its text's color (--color: gray red orange yellow green blue purple) and
 highlight (--highlight, the --bg colors). none clears one. A Markdown page
-keeps no numbering, colors or alignment (bad_kind).
+keeps no numbering, colors or alignment (bad_kind). On a table, --nowrap turns
+自动换行 off for columns COLS (numbers from 1: 2,3; or all): their text keeps to
+one line, cut with an ellipsis; --wrap turns it back on. Markdown pages keep it.
 
   quiet set 发布计划#'#7~p2ka' --done
   quiet set 周报#'本周进展' --seq-auto
-  quiet set 周报#风险 --bg light-red --color red"),
+  quiet set 周报#风险 --bg light-red --color red
+  quiet set 周报#b12 --nowrap 2,3"),
     (&["replace-text", "substitute"], "quiet replace-text DOC FIND WITH [--regex]
 
 查找和替换 › 全部替换: every hit of FIND in the title and text (any case, as the
@@ -272,7 +276,7 @@ quiet table field duplicate DOC NAME   复制字段: \"NAME 副本\" after it, i
 quiet table view DOC                   the views and their settings
 quiet table view add DOC NAME [--kind grid|kanban|calendar|gantt|form]
 quiet table view set DOC NAME [--where COND]… [--any] [--sort F[:desc]]… [--group F]… [--hide A,B]
-      [--show A,B] [--order A,B…] [--stack F] [--date F] [--end F] [--stats F=sum,…] [--clear filter|sort|group|stats|hidden]
+      [--show A,B] [--nowrap A,B] [--wrap A,B] [--order A,B…] [--stack F] [--date F] [--end F] [--stats F=sum,…] [--clear filter|sort|group|stats|hidden]
 quiet table view rename DOC NAME NEW  |  quiet table view delete DOC NAME
 quiet table new DOC NAME [--fields A,B | --csv FILE|-]   another table in the file
 quiet table rename DOC NAME NEW  |  quiet table remove DOC NAME [--force]
@@ -314,14 +318,16 @@ how many could not be. --format: plain, thousands, percent, a digit
 (decimals), currency=$, stars=N, prefix=X, time, a date format (dash, cn…).
 The first field cannot be deleted; the last view and the last table cannot
 be removed; a table other tables link to needs --force (those links turn to
-text). The subcommand words come first: a document called view, new, field…
+text). A view's --nowrap fields keep their text to one line, cut with an
+ellipsis, in any row height (自动换行 off; --wrap turns it back on). The subcommand words come first: a document called view, new, field…
 is named by its file name (view.sqlite) or path.
 
   quiet table 书单 --view 在读 --where '评分 >= 9' --sort 评分:desc
   quiet table 书单 --where '读完 = this_month' --stats --as md
   quiet table update 书单 --where '状态 = 想读' --set 状态=在读
   quiet table field add 书单 作家 --type link --link 作者 --two-way
-  quiet table view set 书单 看板 --group 状态 --hide 备注"),
+  quiet table view set 书单 看板 --group 状态 --hide 备注
+  quiet table view set 书单 表格 --nowrap 简介"),
     (&["board"], "quiet board DOC[#REF] [--full]
 quiet board add DOC[#REF] --elements JSON|- [--replace]
 quiet board rm DOC[#REF] ID…
@@ -417,7 +423,8 @@ clean moves them (or the ones named) out, as the app does."),
     (&["info"], "quiet info ITEM
 
 文档信息: path, id, kind, top-level folder, created and modified, pinned, the
-file on disk; for a document 字数 and 字符数 (as the app counts), bytes, versions
+file on disk; created as the row under the app's title says it (a date in the
+front matter, created or date, first); for a document 字数 and 字符数 (as the app counts), bytes, versions
 kept and rev; for a folder how many documents and folders it holds."),
     (&["props"], "quiet props DOC [--icon EMOJI|none] [--cover FILE|none] [--cover-x N] [--cover-y N]
       [--width standard|wide|full] [--reading on|off] [--refs on|off] [--outline on|off]
@@ -584,13 +591,19 @@ what Feishu can't (the files here keep it all). Several pairs at once, or
 --batch with [{\"folder\": …, \"to\": …}]; --json gives each one's result.
 `sync` syncs every connection (or those named; a document syncs the
 folder it is in), each on its line; --watch keeps going every --interval
-seconds (60). Edits both sides made to one block are a conflict: this side's
+seconds (60), and signed in with an app of your own, sooner: Feishu's event
+feed wakes it when a synced document changes. Edits both sides made to one block are a conflict: this side's
 text stays, Feishu's is kept for you to pick in Quiet. `pull` makes a document
 from a Feishu document's link and keeps it synced (in a folder that isn't
 linked as a whole); `open` prints a synced document's Feishu address.
 `unlink` stops; both sides keep what they have.
 QUIET_FEISHU_TOKEN gives a user access token instead of signing in (scripts
-against a test tenant; QUIET_FEISHU_BRAND=lark for Lark).
+against a test tenant; QUIET_FEISHU_BRAND=lark for Lark; QUIET_FEISHU_APP_ID
+and QUIET_FEISHU_APP_SECRET give --watch its event feed); QUIET_FEISHU_TOKEN_CMD
+names a command that prints one, run again when Feishu turns it down;
+QUIET_FEISHU_TRACE prints each request to Feishu on stderr. A sync tells its
+progress on stderr (JSON Lines with --json, event progress; none
+with --quiet); stdout keeps the result.
 
   quiet feishu login
   quiet feishu link Notes https://example.feishu.cn/wiki/space/7123456789 --dry-run

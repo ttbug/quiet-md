@@ -32,12 +32,14 @@ pub trait Remote: FeishuDoc + FeishuTree + FeishuMedia {
     /// A wiki node by its token: its space and the node.
     fn wiki_node(&self, token: &str) -> fs::Result<(String, Node)>;
     fn brand(&self) -> Brand;
+    /// Whiteboards and bases (`None` in tests: 画板 and 数据表 stay as they are).
+    fn extras(&self) -> Option<&local::Extras> { None }
 }
 
-struct Real { api: Arc<Api>, doc: fs::doc::DocsAi, tree: Tree, media: fs::media::Media }
+struct Real { api: Arc<Api>, doc: fs::doc::DocsAi, tree: Tree, media: fs::media::Media, extras: std::sync::OnceLock<local::Extras>, user: String }
 
 impl Real {
-    fn new(api: Arc<Api>) -> Real { Real { doc: fs::doc::DocsAi::new(api.clone()), tree: Tree::new(api.clone()), media: fs::media::Media::new(api.clone()), api } }
+    fn new(api: Arc<Api>, user: String) -> Real { Real { doc: fs::doc::DocsAi::new(api.clone()), tree: Tree::new(api.clone()), media: fs::media::Media::new(api.clone()), api, extras: Default::default(), user } }
 }
 
 impl FeishuDoc for Real {
@@ -52,6 +54,7 @@ impl FeishuTree for Real {
     fn rename(&self, root: &Parent, node: &Node, title: &str) -> fs::Result<()> { self.tree.rename(root, node, title) }
     fn move_to(&self, root: &Parent, node: &Node, parent: &str) -> fs::Result<()> { self.tree.move_to(root, node, parent) }
     fn delete(&self, node: &Node) -> fs::Result<()> { self.tree.delete(node) }
+    fn make_folder(&self, root: &Parent, parent: &str, title: &str) -> fs::Result<Node> { self.tree.make_folder(root, parent, title) }
 }
 impl FeishuMedia for Real {
     fn download(&self, token: &str) -> fs::Result<Vec<u8>> { self.media.download(token) }
@@ -62,6 +65,7 @@ impl Remote for Real {
     fn spaces(&self) -> fs::Result<Vec<Space>> { self.tree.spaces() }
     fn wiki_node(&self, token: &str) -> fs::Result<(String, Node)> { self.tree.wiki_node(token) }
     fn brand(&self) -> Brand { self.api.brand }
+    fn extras(&self) -> Option<&local::Extras> { Some(self.extras.get_or_init(|| local::Extras::new(self.api.clone(), &self.user))) }
 }
 
 fn err(e: Error) -> Fail {
@@ -76,7 +80,7 @@ fn err(e: Error) -> Fail {
     }
 }
 
-fn real(home: &Home) -> R<Real> { Ok(Real::new(home.api(local::http()).map_err(err)?)) }
+fn real(home: &Home) -> R<Real> { Ok(Real::new(home.api(local::http()).map_err(err)?, home.account().filter(|_| Home::given_token().is_none()).map(|l| l.user_open_id).unwrap_or_default())) }
 
 // ------------------------------------------------------------ the library side
 
@@ -264,8 +268,19 @@ impl LocalDoc for One<'_> {
 
 fn token() -> String { uuid::Uuid::new_v4().to_string() }
 
+/// `go` with Feishu's whiteboards and bases when `f` has them.
+fn rich<T>(f: &dyn Remote, lib: &Lib, dir: &fdl_core::remote::feishu::state::StateDir, go: impl FnOnce(Option<engine::BoardSync<'_>>, Option<engine::TableSync<'_>>) -> T) -> T {
+    match f.extras() { Some(x) => x.with(&lib.top.path, dir, |b, t| go(Some(b), Some(t))), None => go(None, None) }
+}
+
 /// One round of `l` in `lib`; its result as JSON (written to the status file too).
-fn sync_one(home: &Home, f: &dyn Remote, lib: &Lib, l: &Linked, quiet: bool) -> R<Value> {
+/// How a sync tells its progress on stderr: `folder: 120/10135` lines, JSON Lines with --json
+/// (`{"event":"progress",…}`; stdout keeps only the result), nothing with --quiet.
+#[derive(Clone, Copy)]
+enum Tell { Lines, Json, Quiet }
+impl Tell { fn of(a: &crate::Args) -> Tell { if a.has("quiet") { Tell::Quiet } else if a.has("json") { Tell::Json } else { Tell::Lines } } }
+
+fn sync_one(home: &Home, f: &dyn Remote, lib: &Lib, l: &Linked, tell: Tell) -> R<Value> {
     let name = shown(lib, &l.rel);
     // The app takes the same lock: the two never sync it at once.
     let Some(_lock) = home.lock(&format!("{}-{}", lib.top.key, l.key), false).map_err(err)? else {
@@ -279,7 +294,7 @@ fn sync_one(home: &Home, f: &dyn Remote, lib: &Lib, l: &Linked, quiet: bool) -> 
     let r: fs::Result<Vec<conflict::Conflict>> = match (&l.lone, &l.conn) {
         (Some((id, link)), _) => {
             v["document"] = json!(name);
-            engine::sync_doc(f, &One { pages: &lib.pages, id: id.clone() }, &dir, &link.obj, &DocOptions { path: &l.rel, now, token: &token, assets: assets(), boards: None }).map(|o| {
+            rich(f, lib, &dir, |boards, tables| engine::sync_doc(f, &One { pages: &lib.pages, id: id.clone() }, &dir, &link.obj, &DocOptions { path: &l.rel, now, token: &token, assets: assets(), boards, tables })).map(|o| {
                 v["wrote"] = json!(o.wrote); v["pushed"] = json!(o.pushed); v["busy"] = json!(o.busy);
                 if !o.warnings.is_empty() { v["warnings"] = json!(o.warnings) }
                 o.conflict.into_iter().collect()
@@ -288,8 +303,11 @@ fn sync_one(home: &Home, f: &dyn Remote, lib: &Lib, l: &Linked, quiet: bool) -> 
         (None, Some(conn)) => {
             let root = local::parent_of(conn).ok_or_else(|| fail("feishu", "this connection names no place on Feishu"))?;
             let last = std::cell::Cell::new(u64::MAX);
-            let progress = |done: u64, total: u64| if !quiet && total > 20 && done != last.get() && (done.is_multiple_of(10) || done == total) { last.set(done); eprintln!("{name}: {done}/{total}") };
-            engine::sync_tree(f, f, &lib.pages, &dir, &root, &TreeOptions { now, token: &token, progress: &progress, delete_on_feishu: conn.delete_on_feishu, assets: assets(), boards: None }).map(|o| {
+            let progress = |done: u64, total: u64| if total > 20 && done != last.get() && (done.is_multiple_of(10) || done == total) {
+                last.set(done);
+                match tell { Tell::Lines => eprintln!("{name}: {done}/{total}"), Tell::Json => eprintln!("{}", json!({ "event": "progress", "folder": name, "done": done, "total": total })), Tell::Quiet => {} }
+            };
+            rich(f, lib, &dir, |boards, tables| engine::sync_tree(f, f, &lib.pages, &dir, &root, &TreeOptions { now, token: &token, progress: &progress, delete_on_feishu: conn.delete_on_feishu, assets: assets(), boards, tables })).map(|o| {
                 for (k, n) in [("pulled", o.pulled), ("pushed", o.pushed), ("renamed", o.renamed), ("moved", o.moved), ("trashed_here", o.trashed_here), ("trashed_there", o.trashed_there), ("docs", o.docs), ("waiting", o.waiting)] { v[k] = json!(n) }
                 if !o.failed.is_empty() { v["failed"] = json!(o.failed.iter().map(|(p, e)| json!({ "path": p, "error": e })).collect::<Vec<_>>()) }
                 o.conflicts
@@ -304,6 +322,25 @@ fn sync_one(home: &Home, f: &dyn Remote, lib: &Lib, l: &Linked, quiet: bool) -> 
     v["conflicts"] = json!(conflicts.len());
     v["state"] = json!(state);
     Ok(v)
+}
+
+/// The app whose event feed `--watch` listens to: the signed-in one (routes B and C), or for
+/// scripts with QUIET_FEISHU_TOKEN, QUIET_FEISHU_APP_ID with QUIET_FEISHU_APP_SECRET.
+fn feed_app(home: &Home) -> Option<App> {
+    if let (Ok(id), Ok(secret)) = (std::env::var("QUIET_FEISHU_APP_ID"), std::env::var("QUIET_FEISHU_APP_SECRET")) {
+        let brand = Home::given_token().map(|t| t.1).unwrap_or_default();
+        return Some(App { brand, id, secret });
+    }
+    if Home::given_token().is_some() { return None }
+    let l = home.account()?;
+    let (AppSource::Registered { app_id } | AppSource::Custom { app_id }) = &l.app else { return None };
+    auth::kept_app(&*home.secrets(), l.brand, app_id)
+}
+
+/// Every synced document in the folders given (document id, last modified).
+fn linked_docs(a: &Args) -> Vec<(String, u128)> {
+    let Ok(tops) = tops(a) else { return vec![] };
+    tops.iter().filter_map(|t| open(t).ok()).flat_map(|lib| lib.pages.list().unwrap_or_default()).filter(|p| !p.external && p.table.is_none()).filter_map(|p| Some((p.link?.obj, p.modified))).filter(|d| !d.0.is_empty()).collect()
 }
 
 fn sync_text(v: &Value) -> String {
@@ -492,6 +529,12 @@ pub fn run(home: &Home, f: &dyn Remote, a: &Args, out: &mut String) -> R<()> {
         "sync" | "now" => {
             let watch = a.has("watch");
             let every = a.get("interval").map(|s| s.parse::<u64>().map_err(|_| fail("bad_args", "--interval takes seconds"))).transpose()?.unwrap_or(60).max(5);
+            // Watching with an app of one's own: Feishu's event feed wakes it as soon as a synced document changes.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let feed = watch.then(|| feed_app(home)).flatten();
+            if let Some(app) = &feed { local::listen(local::http(), app.clone(), stop.clone(), move |e| { let _ = tx.send(e); }) }
+            let subscribed = local::Subscriptions::default();
             loop {
                 let (vs, errors) = sync_all(home, f, a)?;
                 for v in &vs { if json_out { *out += &format!("{v}\n") } else { *out += &sync_text(v) } }
@@ -503,7 +546,12 @@ pub fn run(home: &Home, f: &dyn Remote, a: &Args, out: &mut String) -> R<()> {
                 out.clear();
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
-                std::thread::sleep(std::time::Duration::from_secs(every));
+                if feed.is_some() && let Some(x) = f.extras() { subscribed.ask(x.api(), linked_docs(a), 500, 100); }
+                if let Ok(e) = rx.recv_timeout(std::time::Duration::from_secs(every)) {
+                    if !json_out { eprintln!("feishu: {} changed on Feishu", e.token) }
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    while rx.try_recv().is_ok() {}
+                }
             }
         }
         "status" => {
@@ -590,7 +638,7 @@ fn link(home: &Home, f: &dyn Remote, a: &Args, folder: &str, to: &str) -> R<Valu
     v["linked"] = json!(true);
     if !a.has("no-sync") {
         let l = Linked { key: lib.top.key.clone(), rel: String::new(), url: conn.url.clone(), conn: Some(conn), lone: None };
-        match sync_one(home, f, &lib, &l, a.has("json")) { Ok(s) => v["sync"] = s, Err(e) => v["sync"] = json!({ "error": e.json()["error"] }) }
+        match sync_one(home, f, &lib, &l, Tell::of(a)) { Ok(s) => v["sync"] = s, Err(e) => v["sync"] = json!({ "error": e.json()["error"] }) }
     }
     Ok(v)
 }
@@ -654,7 +702,7 @@ fn sync_all(home: &Home, f: &dyn Remote, a: &Args) -> R<(Vec<Value>, Option<Fail
     let mut out = vec![];
     let mut first_err = None;
     for (lib, l) in &todo {
-        match sync_one(home, f, lib, l, a.has("json")) {
+        match sync_one(home, f, lib, l, Tell::of(a)) {
             Ok(v) => out.push(v),
             Err(e) => { out.push(json!({ "folder": shown(lib, &l.rel), "error": e.json()["error"] })); if first_err.is_none() { first_err = Some(e) } }
         }
@@ -707,7 +755,7 @@ fn pull(home: &Home, f: &dyn Remote, a: &Args, url: &str, dest: Option<&str>) ->
     lib.store().update_meta(&id, |m| m.feishu = Some(link.clone()))?;
     let rel = lib.rel_of(&id);
     let l = Linked { key: id.clone(), rel: rel.clone(), url: web_url.clone(), conn: None, lone: Some((id, link)) };
-    let s = sync_one(home, f, &lib, &l, a.has("json"))?;
+    let s = sync_one(home, f, &lib, &l, Tell::of(a))?;
     Ok(json!({ "document": shown(&lib, &rel), "feishu": web_url, "doc": obj, "sync": s }))
 }
 

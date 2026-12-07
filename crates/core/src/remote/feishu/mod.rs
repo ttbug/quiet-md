@@ -207,6 +207,12 @@ pub trait FeishuTree {
     /// Deleted for good (the docx; its children move up a level, §8.2 #6). Sync moves to the
     /// 「从 Quiet 删除」 node instead unless the person chose real deletion.
     fn delete(&self, node: &Node) -> Result<()>;
+    /// A new folder under `parent`: in a drive folder a drive folder (a document there can't
+    /// hold others); in a wiki a docx node, as [`create`](Self::create).
+    fn make_folder(&self, root: &Parent, parent: &str, title: &str) -> Result<Node> { self.create(root, parent, title) }
+    /// A moment for Feishu to finish deletes, which it does asynchronously (deleting a node whose
+    /// children aren't gone yet lifts them instead).
+    fn settle(&self) {}
 }
 
 /// Images and attachments.

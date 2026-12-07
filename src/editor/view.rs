@@ -144,7 +144,8 @@ pub enum Menu {
     /// 编辑封面 and its 选择图片 panel (官方图库 / 本地上传).
     CoverEdit,
     CoverPick { upload: bool },
-    /// The info row's handle: 选择要展示的文档信息.
+    /// A click on the 文档信息 row: 选择要展示的文档信息, 隐藏文档信息.
+    Info,
     /// 按钮设置 of the button at `offset`.
     Button { block: BlockId, offset: usize },
     /// The 日期提醒 at `offset`.
@@ -177,6 +178,9 @@ pub struct Editor {
     pub cache: LayoutCache,
     /// Window bounds of every rendered block wrapper (last frame).
     pub block_bounds: BoundsMap,
+    /// 分栏 drawn side by side (set as each grid is laid out, before its columns): their
+    /// columns after the first take the narrow handle.
+    pub grids_across: std::cell::RefCell<std::collections::HashSet<BlockId>>,
     /// The page is virtualized: one list item per visible top-level block
     /// (plus the title header and the click area below), so only what is on
     /// screen is laid out and painted.
@@ -388,6 +392,8 @@ pub struct Editor {
     pub(super) cloud_place: CloudPlace,
     /// The 文档信息 row under the title.
     pub info: crate::store::InfoRow,
+    /// Where that row was drawn: its menu hangs off it.
+    pub(super) info_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// 阅读位置: where to put the page once this document's rows are laid out
     /// (item index, offset in item). Applied by the next render, then dropped.
     pub restore_top: Option<(usize, f32)>,
@@ -452,7 +458,7 @@ impl Editor {
             let record = bar.record.clone();
             let pick = cx.listener(move |_: &mut Editor, keep: &crate::cloud::Keep, _, cx| cx.emit(EditorEvent::CloudPick(record.clone(), *keep)));
             let fold = cx.listener(move |e: &mut Editor, _: &(), _, cx| { if !e.cloud_open.remove(&i) { e.cloud_open.insert(i); } cx.notify(); });
-            col = col.child(crate::cloud::ui::conflict::bar_el(format!("cloud-bar-{i}"), bar, self.cloud_open.contains(&i), can_edit,
+            col = col.child(crate::cloud::ui::conflict::bar_el(format!("cloud-bar-{}-{i}", cx.entity_id()), bar, self.cloud_open.contains(&i), can_edit,
                 move |keep, window, cx| pick(&keep, window, cx), move |window, cx| fold(&(), window, cx)));
         }
         Some(col.into_any_element())
@@ -571,6 +577,7 @@ impl Editor {
             focus: focus.clone(),
             cache: Default::default(),
             block_bounds: Default::default(),
+            grids_across: Default::default(),
             list: ListState::new(0, ListAlignment::Top, px(super::scrollbar::OVERDRAW)),
             items: vec![],
             item_keys: vec![],
@@ -687,6 +694,7 @@ impl Editor {
             cloud_open: Default::default(),
             cloud_place: Default::default(),
             info: Default::default(),
+            info_bounds: Default::default(),
             restore_top: None,
             cd,
             boards: Default::default(),
@@ -1321,6 +1329,7 @@ impl Editor {
             header_col: false,
             caption: None,
             rows: (0..rows).map(|_| (0..cols).map(|_| TableCell::empty()).collect()).collect(),
+            nowrap: vec![],
         };
         let first = t.rows[0][0].blocks[0].id;
         let nid = self.core.insert_block(Block::new(BlockKind::Table(t), RichText::default()));
@@ -3214,14 +3223,15 @@ impl Editor {
     }
 
     /// The block whose handle `p` would show: the smallest handle target
-    /// under it, or in the 60px left of one.
+    /// under it, or in the 60px left of one (its handle's reach, in a 分栏 column after the first).
     pub(super) fn hover_target(&self, p: Point<Pixels>) -> Option<BlockId> {
         let bb = self.block_bounds.borrow();
         let mut best: Option<(f32, BlockId)> = None;
         for id in &self.handle_targets {
             let Some(b) = bb.get(id) else { continue };
             let ext = Bounds::from_corners(point(b.left() - px(60.), b.top()), b.bottom_right());
-            if ext.contains(&p) {
+            // A narrow handle (分栏) reaches no further than its column gap.
+            if ext.contains(&p) && !(self.narrow_handle(*id) && p.x < b.left() + px(self.handle_dx(*id, false) - 2.)) {
                 let area = f32::from(b.size.width) * f32::from(b.size.height);
                 if best.is_none_or(|(a, _)| area < a) {
                     best = Some((area, *id));

@@ -425,7 +425,7 @@ fn a_session_refreshes_ahead_keeps_the_new_grant_and_survives_a_restart() {
     assert_eq!(s.access().unwrap(), "u-1");
     c.sleep(Duration::from_secs(7000));
     h.on("POST https://accounts.feishu.cn/oauth/v3/token", ok(json!({ "access_token": "u-2", "expires_in": 7200, "refresh_token": "r-2", "refresh_token_expires_in": 604800 })));
-    assert_eq!(s.access().unwrap(), "u-2", "refreshed 5 minutes ahead");
+    assert_eq!(s.access().unwrap(), "u-2", "refreshed 10 minutes ahead");
     assert!(String::from_utf8(h.sent()[0].body.clone().unwrap()).unwrap().contains("refresh_token=r-1"));
     assert_eq!(s.renew("u-1").unwrap(), "u-2", "someone else's stale token: no second refresh");
     let back = Session::resume(h.clone(), c.clone(), secrets.clone(), link()).unwrap().unwrap();
@@ -437,6 +437,38 @@ fn a_session_refreshes_ahead_keeps_the_new_grant_and_survives_a_restart() {
     secrets.delete(&auth::app_key(Brand::Feishu, "cli_x"));
     Session::start(h.clone(), c.clone(), secrets.clone(), link(), Refresher::App(app), back.grant()).unwrap();
     assert!(matches!(Session::resume(h.clone(), c, secrets, link()), Err(Error::Auth(_))));
+    h.done();
+}
+
+#[test]
+fn a_sync_longer_than_the_token_never_stops_for_it() {
+    // Two and a half hours of calls on one sign-in: renewed ahead once, and once more when
+    // Feishu turns the token down early; no call fails.
+    let (h, c) = (Arc::new(FakeHttp::default()), FakeClock::new());
+    let secrets: Arc<dyn Secrets> = Arc::new(MemorySecrets::default());
+    let app = App { brand: Brand::Feishu, id: "cli_x".into(), secret: "sec".into() };
+    let now = c.unix();
+    let g = Grant { access: "u-1".into(), expires: now + 7200, refresh: "r-1".into(), refresh_expires: now + 604800, scope: String::new() };
+    let s = Arc::new(Session::start(h.clone(), c.clone(), secrets, link(), Refresher::App(app), g).unwrap());
+    let cl: Arc<dyn Clock> = c.clone();
+    let a = Api::new(Brand::Feishu, h.clone(), s.clone(), Limiter::new(cl.clone()), cl);
+    let token = |n: u32| ok(json!({ "access_token": format!("u-{n}"), "expires_in": 7200, "refresh_token": format!("r-{n}"), "refresh_token_expires_in": 604800 }));
+    for i in 0..30 {
+        c.sleep(Duration::from_secs(300));
+        // 110 minutes in: 10 minutes left, renewed before the call.
+        if i == 21 { h.on("POST https://accounts.feishu.cn/oauth/v3/token", token(2)); }
+        if i == 25 { h.on("GET https://open.feishu.cn/open-apis/docx", status(400, json!({ "code": 99991663 }))).on("POST https://accounts.feishu.cn/oauth/v3/token", token(3)); }
+        h.on("GET https://open.feishu.cn/open-apis/docx", ok(fixture("docx_get")));
+        a.call(&Call::get("/docx/v1/documents/x", Class::Read)).unwrap_or_else(|e| panic!("call {i}: {e:?}"));
+    }
+    let sent = h.sent();
+    let bearer = |r: &Request| r.headers.iter().find(|(k, _)| k == "Authorization").map(|(_, v)| v.clone()).unwrap_or_default();
+    let used: Vec<String> = sent.iter().filter(|r| r.url.contains("/docx/")).map(bearer).collect();
+    assert_eq!(sent.iter().filter(|r| r.url.contains("/oauth/v3/token")).count(), 2);
+    assert_eq!(used.first().unwrap(), "Bearer u-1");
+    assert!(used.contains(&"Bearer u-2".to_string()));
+    assert_eq!(used.last().unwrap(), "Bearer u-3");
+    assert_eq!(s.grant().refresh, "r-3");
     h.done();
 }
 
@@ -667,7 +699,11 @@ fn online_events() {
         while start.elapsed() < Duration::from_secs(90) {
             if let Some(e) = feed.read().unwrap() {
                 eprintln!("event {:?} {} {} by {:?}", e.kind, e.token, e.file_type, e.by);
-                if e.token == doc && e.kind == Kind::Edited { return }
+                if e.token == doc && e.kind == Kind::Edited {
+                    // FEISHU_RECORD=DIR: the frame kept as tests/fixtures/feishu/event_edit.frame (ids made up after).
+                    if let (Ok(dir), Some(raw)) = (std::env::var("FEISHU_RECORD"), super::events::RAW.lock().unwrap().clone()) { std::fs::write(format!("{dir}/event_edit.frame"), raw).unwrap() }
+                    return
+                }
             }
         }
         panic!("no edit event within 90 s");
@@ -688,4 +724,61 @@ fn uploads_marked() {
     assert!(m.starts_with("<p>a</p><p>\u{2063}quiet-upload:0</p><img"));
     // An attachment is its figure: the file block inside isn't one of the document's blocks.
     assert_eq!(block_ids("<title id=\"d\">t</title><figure id=\"v\" view-type=\"Card\"><source id=\"f\" size=\"1\"/></figure><p id=\"p\">x</p>"), vec!["d", "v", "p"]);
+}
+
+// ------------------------------------------------------------ L9: whiteboards and events, recorded
+
+#[test]
+fn a_whiteboard_as_feishu_answers_comes_down_and_edits_go_back() {
+    use super::board::{self, Boards, FeishuBoard};
+    let (h, _, api) = setup();
+    let wb = Boards { api };
+    h.on("GET https://open.feishu.cn/open-apis/board/v1/whiteboards/WB/nodes", ok(fixture("board_nodes")));
+    let local = crate::whiteboard::Board::default();
+    let s = board::sync(&wb, &local, &board::State::new("WB"), &board::Options { user: "ou_test", assets: None, now: 1, token: "t" }).unwrap();
+    assert!(s.changed && s.pushed == 0, "{:?}", s.losses);
+    let (texts, scene) = (s.board.plain_text(), s.board.scene_json());
+    for t in ["方框", "文字", "便签"] { assert!(texts.contains(t), "{t} in {texts}") }
+    assert!(scene.contains("\"type\":\"arrow\""), "the connector is an arrow");
+    // Writes: Feishu's ids in order, a merged PUT, and a delete the test app may not do.
+    h.on("POST https://open.feishu.cn/open-apis/board/v1/whiteboards/WB/nodes?client_token=quiet-x", ok(fixture("board_create")));
+    assert_eq!(wb.create("WB", &[json!({}), json!({}), json!({}), json!({})], false, "x").unwrap(), ["o1:1", "a1:1", "c1:1", "w1:1"]);
+    h.on("POST", ok(fixture("board_create")));
+    assert!(wb.create("WB", &[json!({})], false, "y").is_err(), "fewer ids than nodes is an error");
+    h.on("PUT https://open.feishu.cn/open-apis/board/v1/whiteboards/WB/nodes/o1%3A1", ok(fixture("board_update")));
+    wb.update("WB", "o1:1", &json!({ "node": { "type": "composite_shape", "x": 50 } })).unwrap();
+    h.on("DELETE", status(400, fixture("board_delete_denied")));
+    assert!(matches!(wb.delete("WB", &["o1:1".into()]), Err(Error::Auth(_))));
+    h.done();
+    // In the document the board is a token Quiet keeps as it is.
+    let xml = fixture("board_docs_ai_fetch")["data"]["document"]["content"].as_str().unwrap().to_string();
+    assert!(xml.contains("<whiteboard") && super::lens::from_feishu(&xml).is_ok(), "{xml}");
+}
+
+#[test]
+fn an_edit_event_as_feishu_sends_it() {
+    let raw = std::fs::read(format!("{}/tests/fixtures/feishu/event_edit.frame", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let f = Frame::decode(&raw).unwrap();
+    assert_eq!((f.method, f.header("type"), f.header("sum")), (1, Some("event"), Some("1")));
+    let e = parse_event(&f.payload).unwrap();
+    assert_eq!((e.kind, e.token.as_str(), e.file_type.as_str()), (Kind::Edited, "XO9AdlvAso8G3MxWMPVc21EPnje", "docx"));
+    assert_eq!(e.by, ["ou_test"]);
+    assert!(e.at > 1_700_000_000);
+    // Written again it reads the same (what the feed answers is this frame with its code).
+    assert_eq!(Frame::decode(&f.encode()).unwrap().payload, f.payload);
+    // The address of the feed, and how often to ping it.
+    let h = Arc::new(FakeHttp::default());
+    h.on("POST https://open.feishu.cn/callback/ws/endpoint", ok(fixture("event_endpoint")));
+    let (url, every) = super::events::endpoint(&*h, &App { brand: Brand::Feishu, id: "cli_x".into(), secret: "s".into() }).unwrap();
+    assert!(url.starts_with("wss://") && url.contains("service_id=33554678"), "{url}");
+    assert_eq!(every, Duration::from_secs(90));
+    assert_eq!(h.body(0)["AppID"], "cli_x");
+}
+
+#[test]
+fn a_wiki_node_with_2000_children_says_so() {
+    let (h, _c, a) = setup();
+    h.on("POST", status(400, json!({ "code": 131003, "msg": "out of limit: The number of single-layer nodes in space has reached the upper limit" })));
+    let e = a.call(&Call::new("POST", "/wiki/v2/spaces/1/nodes", Class::Wiki)).unwrap_err();
+    assert!(matches!(&e, Error::Other(m) if m.starts_with("Feishu 131003:") && m.contains("2,000")), "{e:?}");
 }

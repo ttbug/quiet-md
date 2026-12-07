@@ -174,12 +174,18 @@ const MISSING: &[i64] = &[1770002, 1770003, 3380002, 1061007, 1061003, 1061041, 
 /// Busy for a moment: wiki locks, drive conflicts, the token endpoint (lark-cli's errclass).
 const BUSY: &[i64] = &[1061045, 131009, 20050, 1770005];
 const RATE: i64 = 99991400;
+/// A wiki node already has as many children as Feishu allows (2,000).
+pub const CROWDED: i64 = 131003;
 
 /// `code` and `msg` of Feishu's JSON answer (0 and "" when not JSON).
 fn code_of(body: &[u8]) -> (i64, String) {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     (v["code"].as_i64().unwrap_or(0), v["msg"].as_str().unwrap_or_default().to_string())
 }
+
+/// `QUIET_FEISHU_TRACE` set: each request on stderr (method, path, HTTP status and Feishu's code,
+/// time), no token or query; for measuring a sync against the rate limits.
+fn trace() -> bool { static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *T.get_or_init(|| std::env::var_os("QUIET_FEISHU_TRACE").is_some()) }
 
 /// What went wrong with an answer, if anything: Feishu answers most errors with HTTP 200 or 400 and a `code`.
 pub fn error_of(r: &Response, unix: u64) -> Option<Error> {
@@ -194,6 +200,8 @@ pub fn error_of(r: &Response, unix: u64) -> Option<Error> {
         Error::Auth(say("no permission"))
     } else if MISSING.contains(&code) || (r.status == 404 && code == 0) {
         Error::NotFound(say("not found"))
+    } else if code == CROWDED {
+        Error::Other(format!("Feishu {CROWDED}: too many pages in this place on Feishu (at most 2,000)"))
     } else if r.status >= 500 && code == 0 {
         Error::Offline(format!("Feishu answered HTTP {}", r.status))
     } else {
@@ -256,7 +264,9 @@ impl Api {
                 Body::Json(v) => { headers.push(("Content-Type".into(), "application/json; charset=utf-8".into())); Some(serde_json::to_vec(v).expect("json encodes")) }
                 Body::Raw { content_type, bytes } => { headers.push(("Content-Type".into(), content_type.clone())); Some(bytes.clone()) }
             };
+            let started = std::time::Instant::now();
             let got = self.http.send(Request { method: c.method.into(), url: self.url(c), headers, body });
+            if trace() { eprintln!("feishu-trace {} {} {} {}ms", c.method, c.path, got.as_ref().map_or_else(|e| format!("error: {e}"), |r| format!("{} {}", r.status, code_of(&r.body).0)), started.elapsed().as_millis()) }
             let (err, resp) = match got {
                 Ok(r) => match error_of(&r, self.clock.unix()) { None => return Ok(r), Some(e) => (e, Some(r)) },
                 Err(e) => (e, None),

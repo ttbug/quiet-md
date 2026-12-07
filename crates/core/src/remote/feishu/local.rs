@@ -70,15 +70,19 @@ impl Home {
         crate::store::write_atomic(&p, &serde_json::to_vec_pretty(&m).expect("encodes")).map_err(|e| local(&p, e))
     }
 
-    /// The access token a scripted run gives (`QUIET_FEISHU_TOKEN`) and its brand.
+    /// The access token a scripted run gives (`QUIET_FEISHU_TOKEN`, or what `QUIET_FEISHU_TOKEN_CMD`
+    /// prints) and its brand.
     pub fn given_token() -> Option<(String, Brand)> {
-        let t = std::env::var("QUIET_FEISHU_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())?;
+        let t = std::env::var("QUIET_FEISHU_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).or_else(|| token_cmd().and_then(|c| run_token_cmd(&c).ok()))?;
         Some((t, if std::env::var("QUIET_FEISHU_BRAND").is_ok_and(|b| b.eq_ignore_ascii_case("lark")) { Brand::Lark } else { Brand::Feishu }))
     }
 
     /// The signed-in account's tokens, refreshed as needed; or a given token.
     pub fn tokens(&self, http: Arc<dyn Http + Send + Sync>) -> Result<(Arc<dyn Tokens>, Brand)> {
-        if let Some((t, b)) = Home::given_token() { return Ok((Arc::new(Fixed(t)), b)) }
+        if let Some((t, b)) = Home::given_token() {
+            if std::env::var_os("QUIET_FEISHU_TOKEN").is_none() && let Some(cmd) = token_cmd() { return Ok((Arc::new(Commanded { cmd, token: Mutex::new(t) }), b)) }
+            return Ok((Arc::new(Fixed(t)), b))
+        }
         let link = self.account().ok_or_else(|| Error::Auth("not connected to Feishu".into()))?;
         let brand = link.brand;
         let s = Session::resume(http, Arc::new(SystemClock::default()), self.secrets(), link)?.ok_or_else(|| Error::Auth("connect Feishu again".into()))?;
@@ -206,3 +210,109 @@ pub fn loss_text(l: super::lens::Loss) -> &'static str {
 
 /// Where a connection's per-device state goes (`key`: the top-level folder's key, or a lone document's id).
 pub fn state_dir(store: &Store, key: &str) -> StateDir { StateDir::new(store.top_dir(), &crate::store::device().id, key) }
+
+// ------------------------------------------------------------ boards and bases
+
+/// Whiteboards and bases over one account's API, for a round's `DocOptions` / `TreeOptions`
+/// (`boards`, `tables`): the app and the CLI both hand them to the engine, so 画板 and 数据表 go
+/// both ways from either (docs/design/feishu-sync.md §5.3).
+pub struct Extras { api: Arc<Api>, boards: super::board::Boards, bases: super::bitable::Bitable, user: String }
+
+impl Extras {
+    /// `user`: the signed-in person's open_id (Feishu puts it on sticky notes); empty asks Feishu.
+    pub fn new(api: Arc<Api>, user: &str) -> Extras {
+        let user = if user.is_empty() { api.call(&super::api::Call::get("/authen/v1/user_info", super::api::Class::Read)).ok().map(|v| super::api::s(&v, "open_id")).unwrap_or_default() } else { user.to_string() };
+        Extras { boards: super::board::Boards { api: api.clone() }, bases: super::bitable::Bitable { api: api.clone() }, api, user }
+    }
+
+    /// `f` with the boards and the bases of a folder at `root` whose sync state is in `dir`.
+    pub fn with<T>(&self, root: &Path, dir: &StateDir, f: impl FnOnce(super::engine::BoardSync<'_>, super::engine::TableSync<'_>) -> T) -> T {
+        let embed = |doc: &str| super::bitable::embed(&self.api, doc, doc, -1);
+        let create = |r: &Parent, p: &str, t: &str| super::engine::create_base_node(&self.api, r, p, t);
+        let tables = super::engine::TableSync { feishu: &self.bases, root, dir: &dir.0, embed: &embed, create: &create, options: super::table_sync::Options::default() };
+        f(super::engine::BoardSync { feishu: &self.boards, user: &self.user }, tables)
+    }
+}
+
+impl Extras {
+    /// The API these go through.
+    pub fn api(&self) -> &Arc<Api> { &self.api }
+}
+
+// ------------------------------------------------------------ events
+
+/// Which documents this device has asked Feishu for events of (`events::subscribe`). Feishu sends
+/// a document's edits to the app's long connection only once someone subscribed it, and only an
+/// owner or a manager can: the latest edited are asked, a bounded number, and the rest are found by
+/// the tree's polling (§6.3).
+#[derive(Default)]
+pub struct Subscriptions { asked: Mutex<std::collections::HashSet<String>> }
+
+impl Subscriptions {
+    /// Asks for up to `most` of `docs` (document id, last modified), the latest first, at most
+    /// `now` of them new this call; how many were asked. One Feishu refuses (not the owner) isn't
+    /// asked again; the network or the rate limit stops it, to go on next time.
+    pub fn ask(&self, api: &Api, mut docs: Vec<(String, u128)>, most: usize, now: usize) -> usize {
+        docs.sort_by_key(|d| std::cmp::Reverse(d.1));
+        let todo: Vec<String> = { let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner()); docs.into_iter().take(most).map(|d| d.0).filter(|d| !asked.contains(d)).take(now).collect() };
+        let mut n = 0;
+        for d in todo {
+            match super::events::subscribe(api, &d, "docx") {
+                Err(Error::Offline(_) | Error::RateLimited { .. } | Error::Auth(_)) => break,
+                r => { n += r.is_ok() as usize; self.asked.lock().unwrap_or_else(|e| e.into_inner()).insert(d); }
+            }
+        }
+        n
+    }
+}
+
+/// `app`'s long connection on a thread of its own until `stop`: each event to `on`; gone, it
+/// connects again (backing off to 5 minutes); an app Feishu refuses ends it.
+pub fn listen(http: Arc<dyn Http + Send + Sync>, app: auth::App, stop: Arc<std::sync::atomic::AtomicBool>, on: impl Fn(super::events::Event) + Send + 'static) {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let _ = std::thread::Builder::new().name("feishu-feed".into()).spawn(move || {
+        let mut backoff = Duration::from_secs(2);
+        while !stop.load(Ordering::SeqCst) {
+            match super::events::connect(&*http, &app) {
+                Ok(mut feed) => {
+                    backoff = Duration::from_secs(2);
+                    loop {
+                        if stop.load(Ordering::SeqCst) { feed.close(); return }
+                        match feed.read() { Ok(Some(e)) => on(e), Ok(None) => {} Err(_) => break }
+                    }
+                }
+                Err(Error::Auth(_)) => return,
+                Err(_) => {}
+            }
+            let until = Instant::now() + backoff;
+            while Instant::now() < until && !stop.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(250)) }
+            backoff = (backoff * 2).min(Duration::from_secs(300));
+        }
+    });
+}
+
+fn token_cmd() -> Option<String> { std::env::var("QUIET_FEISHU_TOKEN_CMD").ok().filter(|c| !c.trim().is_empty()) }
+
+fn run_token_cmd(cmd: &str) -> Result<String> {
+    let o = std::process::Command::new("/bin/sh").arg("-c").arg(cmd).stderr(std::process::Stdio::null()).output().map_err(|e| Error::Auth(format!("QUIET_FEISHU_TOKEN_CMD: {e}")))?;
+    let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    if !o.status.success() || t.is_empty() { return Err(Error::Auth("QUIET_FEISHU_TOKEN_CMD gave no token".into())) }
+    Ok(t)
+}
+
+/// Tokens a scripted run's command hands out (`QUIET_FEISHU_TOKEN_CMD`, e.g. a helper that keeps
+/// a test account's grant): asked again when Feishu turns the current one down, so a long run
+/// renews as a signed-in one does.
+struct Commanded { cmd: String, token: Mutex<String> }
+impl Tokens for Commanded {
+    fn access(&self) -> Result<String> { Ok(self.token.lock().unwrap_or_else(|e| e.into_inner()).clone()) }
+    fn renew(&self, stale: &str) -> Result<String> {
+        let mut t = self.token.lock().unwrap_or_else(|e| e.into_inner());
+        if *t != stale { return Ok(t.clone()) }
+        let fresh = run_token_cmd(&self.cmd)?;
+        if fresh == stale { return Err(Error::Auth("the Feishu sign-in expired".into())) }
+        *t = fresh;
+        Ok(t.clone())
+    }
+}
