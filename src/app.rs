@@ -298,6 +298,7 @@ pub fn quit(cx: &mut App) {
         .map(|w| w.update(cx, |ws, _, cx| { ws.save_tabs(); ws.save_before(cx, |_, _, cx| cx.defer(quit)) }).unwrap_or(false))
         .fold(true, |ready, saved| ready & saved);
     if ready {
+        crate::usage::quitting();
         cx.quit();
     }
 }
@@ -376,8 +377,6 @@ pub enum Confirm {
     ClearBrowser(Vec<String>),
     /// Settings › Sync's 注销账号 (the account's email): everything in the cloud is deleted.
     DeleteAccount(String),
-    /// Settings › Sync's 更换密钥 for a server of one's own: the old link stops working.
-    RotateKey,
     /// 转换为 Markdown / 转换为 Quiet 文档 when the other format drops something.
     Convert { id: String, markdown: bool, losses: Vec<crate::markdown::Loss> },
     /// Dropped on the sidebar from outside: import it into the library there?
@@ -453,7 +452,7 @@ pub struct Workspace {
     /// 设置 › 快速笔记's 子文件夹 and 名称格式, saved as they are typed.
     pub quick_path_field: Entity<TextField>,
     pub quick_name_field: Entity<TextField>,
-    /// 设置 › 同步 › 网络代理, saved as typed once it reads as a proxy's address.
+    /// 设置 › 网络与隐私 › 网络代理, saved as typed once it reads as a proxy's address.
     pub sync_proxy_field: Entity<TextField>,
     /// 设置 › 编辑 › 评论署名.
     pub comment_author_field: Entity<TextField>,
@@ -543,8 +542,6 @@ pub struct Workspace {
     pub timeline: crate::timeline::State,
     /// 用邮箱登录 under way (`cloud::ui::email`).
     pub email_login: Option<crate::cloud::ui::email::EmailLogin>,
-    /// Feishu's dialogs (`feishu::ui`).
-    pub feishu: crate::feishu::ui::State,
     /// 版本历史 drawer, open for `HistoryView::id`.
     pub history: Option<crate::history::HistoryView>,
     /// A snapshot is on screen: the editor state to put back, and which one.
@@ -896,7 +893,6 @@ impl Workspace {
             comments_page: None,
             timeline: Default::default(),
             email_login: None,
-            feishu: Default::default(),
             history: None,
             preview: None,
             version_rename: None,
@@ -2159,7 +2155,7 @@ impl Workspace {
             // A folder with a 正文 is mentioned as that document (#357).
             .filter(|(e, twin)| e.note.is_none() && !**twin)
             .map(|(e, _)| e)
-            .map(|e| crate::editor::links::DocRef { id: e.id.clone(), title: e.title.clone(), icon: e.icon.clone(), folder: e.meta.folder.is_some(), modified: e.meta.modified, opened: e.meta.opened })
+            .map(|e| crate::editor::links::DocRef { id: e.id.clone(), title: e.title.clone(), icon: e.icon.clone(), folder: e.meta.folder.is_some(), glyph: e.meta.named_by_file().then(|| crate::search::file_glyph(&e.meta)), modified: e.meta.modified, opened: e.meta.opened })
             .collect();
         let backlinks = self
             .entries
@@ -2356,8 +2352,11 @@ impl Workspace {
         }
         let record_more = self.more_btn_bounds.clone();
         let doc_open = self.doc_menu;
+        // the 评论 column's edge carried up through the bar to the plane's top (the bar's buttons stay over it)
+        let column_edge = self.current.is_some() && self.editor.as_ref().is_some_and(|e| e.read(cx).comment_column());
         div()
             .id("top-bar").relative()
+            .when(column_edge, |d| d.child(div().absolute().top_0().bottom_0().right(px(crate::editor::comments::COLUMN - 1.)).w(px(1.)).bg(crate::design::color::border())))
             // A phone: a tap on the bar puts the keyboard away, as a drag down the page does.
             .when(compact, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|w, _, window, cx| {
                 if let Some(e) = w.editor.clone() { e.update(cx, |e, cx| e.step_aside(window, cx)); }
@@ -2650,7 +2649,6 @@ impl Render for Workspace {
         let (sidebar, drawer_el) = if drawer { (None, sidebar.map(|s| self.render_drawer(s, window, cx))) } else { (sidebar, None) };
         let mut row_menu = self.render_row_menu(window, cx);
         row_menu.extend(self.render_cloud_pop(cx));
-        row_menu.extend(self.render_feishu(window, cx));
         if cx.has_global::<crate::cloud::Cloud>() { self.sync_conflicts(cx); }
         let phone_held = self.render_phone_held(window, cx);
         let resize = (self.sidebar_open && !drawer).then(|| self.render_resize_handle(window, cx));

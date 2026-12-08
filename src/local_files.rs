@@ -90,8 +90,8 @@ impl Workspace {
                 // This window is being updated: the others are looked through once it is done.
                 let mut opener = self.local_opener(window);
                 // Never shown, this window has no size to lend (Windows places a window only when it
-                // shows): the file's window takes the main window's remembered one.
-                if unseen && let Some(o) = &mut opener { let s = crate::quick_note::main_window_size(cx); o.size = [f32::from(s.width), f32::from(s.height)]; }
+                // shows): the file's window takes the one such a window last had, else the main window's (#572).
+                if unseen && let Some(o) = &mut opener { let s = crate::quick_note::document_window_size(cx); o.size = [f32::from(s.width), f32::from(s.height)]; }
                 cx.defer(move |cx| {
                     // The unseen window may show this page itself (the last one read, reopened):
                     // it is going, so the page gets a window of its own regardless.
@@ -156,11 +156,6 @@ impl Workspace {
                 self.open_folder(&id, window, cx);
             }
             Ok(Target::Trash) => self.show_view(crate::app::View::Trash, cx),
-            // A connection link (a QR code scanned): Settings › Sync asks before connecting.
-            Ok(Target::Sync { connect }) => {
-                if let Some(link) = connect { crate::cloud::Cloud::offer(&link, cx) }
-                if !crate::cloud::sync_first() { self.open_settings(crate::settings::Page::Sync, cx) }
-            }
             // The system brought the app forward to hand it over: that was all.
             Ok(Target::App) => {}
         }

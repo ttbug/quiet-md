@@ -21,7 +21,6 @@ mod changelog;
 mod guides;
 mod clipboard;
 mod cloud;
-mod feishu;
 #[cfg(feature = "devtools")]
 mod devtools;
 /// Without the `devtools` feature (release builds) nothing reads FDL_SCRIPT;
@@ -245,7 +244,6 @@ fn start(existed: bool, scripted: bool, opening: impl FnOnce() -> fdl_core::top_
     app::set_menus(cx);
     update::init(cx);
     cloud::init(cx);
-    feishu::init(cx);
     usage::init(cx);
     devtools::before_windows();
     // Started to open Markdown files: they may all be outside the library, each in a window of its own (#523).

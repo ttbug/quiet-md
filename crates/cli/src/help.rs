@@ -53,11 +53,7 @@ pub const HELP: &str = "quiet — read, search, edit and script a Quiet library
   quiet folders [add PATH | remove NAME | rename NAME NEW | order NAME…]   the sidebar's top-level folders
   quiet open DOC[#REF] | --folder F | --trash   show it in Quiet, at that block
   quiet sync login [--email]|logout|status|check|devices|on F|off F|now [F]|list-remote|clone LIB DEST|history DOC|restore DOC V|export DEST
-  quiet sync deploy|connect LINK|server [official|ADDR]|pair|rotate-key|upgrade-server
                                          Quiet's cloud sync (`quiet help sync`)
-  quiet feishu login [--lark] [--app ID]|logout|whoami|spaces|tree PLACE|link FOLDER PLACE|unlink F
-  quiet feishu sync [F…|--all] [--watch]|status|pull DOC-URL [FOLDER]|open DOC
-                                         two-way sync with Feishu/Lark docs and wiki (`quiet help feishu`)
 
   quiet run [FILE|-] [-e CODE]           a JavaScript script, as one transaction
   quiet call OP [JSON]                   any operation by name (what run's lib calls)
@@ -511,8 +507,6 @@ Quiet shows the change within a few seconds. --dry-run checks, writes nothing.
 quiet sync devices [--json] | devices sign-out ID
 quiet sync on FOLDER [--join LIBRARY] | off FOLDER | now [FOLDER] [--merge]
 quiet sync list-remote | clone LIBRARY DEST | history DOC | restore DOC VERSION | export DEST
-quiet sync deploy [--token-stdin] [--name N] [--domain HOST] [--storage auto|do|r2] [--region R] [--quota-gb N]
-quiet sync connect LINK | connect ADDR KEY | connect - | server [official|ADDR] | pair | rotate-key | upgrade-server [--name N]
 
 Quiet's cloud sync. This computer's CLI and app are one device: one sign-in
 (kept in the system keychain), one set of synced folders. `login` opens the
@@ -537,77 +531,8 @@ set, else the system's (Windows's and macOS's proxy settings, an automatic
 PAC setup too); each proxy is tried in turn, then a direct connection.
 QUIET_CLOUD_API picks the service (default https://api.quiet.md).
 
-A server of your own: `deploy` puts Quiet's sync server on your Cloudflare
-account (the free plan is enough; no Quiet account, no Google sign-in) and
-connects this computer to it. It needs a Cloudflare API token, piped in with
---token-stdin or in CLOUDFLARE_API_TOKEN; with neither it prints the page that
-makes one with the right permissions. --domain HOST also serves it on a
-hostname of a domain in the account (workers.dev isn't reachable from
-mainland China); --region picks where the data lives (enam, wnam, sam, weur,
-eeur, apac, oc, afr, me; default: near this computer). It prints a link that
-connects any device: `connect LINK` on another computer (`connect -` reads it
-from stdin), or `pair` for a one-time code and a QR code to scan with a phone.
-`rotate-key` makes a new key (the old link stops working; connected devices
-stay). `upgrade-server` brings the server to this version. `server` says which
-server this computer syncs with; `server official` goes back to Quiet's, and
-`server ADDR` to an own one connected before. Each keeps its own sign-in and
-folders. `devices` lists and signs out devices of your server too.
-
-  quiet sync deploy --token-stdin < token.txt
   quiet sync on Notes
   quiet sync history Notes/周报.xml && quiet sync restore Notes/周报.xml 2"),
-    (&["feishu", "lark"], "quiet feishu login [--lark] [--app ID [--secret-stdin] [--device-code]] | logout | whoami | status [--json]
-quiet feishu spaces | tree PLACE [--depth N | -r]
-quiet feishu link FOLDER PLACE [FOLDER PLACE …] [--dry-run] [--no-sync] [--delete-on-feishu] | link --batch JSON|-
-quiet feishu unlink FOLDER|DOC… [--dry-run] | sync [FOLDER|DOC…|--all] [--watch [--interval S]]
-quiet feishu pull DOC-URL [FOLDER] | open DOC… [--browser]
-
-Two-way sync with Feishu (飞书) and Lark docs and wiki, as 设置 › 同步 › 飞书 in
-the app: the CLI and the app on this computer share one Feishu account (its
-secrets in the system keychain), the same connections (kept in the folder's
-metadata, so they reach your other devices) and a lock per folder.
-
-`login` connects an account: by default Feishu makes a personal app for you
-(scan the first code with the Feishu app, or open its link), then asks you to
-allow Quiet into your docs (a second code); --lark for Lark (international).
---app ID uses an app you or your admin made (its App Secret piped in with
---secret-stdin, or typed), signing in through the browser (the app must list
-http://127.0.0.1:47823/callback as a redirect URL) or, --device-code, a code.
-With --json the codes come as JSON lines on stderr ({\"event\":\"confirm\",…}).
-`logout` forgets the sign-in here; `whoami` says who Feishu says you are.
-
-PLACE is a wiki space, a wiki node or a drive folder: its link (…/wiki/space/7…,
-…/wiki/TOKEN, …/drive/folder/TOKEN), or space:ID, node:TOKEN, folder:TOKEN,
-my-space. `spaces` lists the wiki spaces you can see; `tree` what is in a place.
-
-`link` pairs a top-level folder (one in `quiet folders`) with a place on
-Feishu and syncs it once: documents both ways, sub-pages as child documents,
-folders as pages, renames, moves;
-something removed on one side goes to the other's trash (Quiet's, or the
-「从 Quiet 删除」 page on Feishu; --delete-on-feishu deletes there instead).
-Sheets, mind maps and the like come as read-only links. --dry-run says what
-would happen: how many documents go down and up, and which documents hold
-what Feishu can't (the files here keep it all). Several pairs at once, or
---batch with [{\"folder\": …, \"to\": …}]; --json gives each one's result.
-`sync` syncs every connection (or those named; a document syncs the
-folder it is in), each on its line; --watch keeps going every --interval
-seconds (60), and signed in with an app of your own, sooner: Feishu's event
-feed wakes it when a synced document changes. Edits both sides made to one block are a conflict: this side's
-text stays, Feishu's is kept for you to pick in Quiet. `pull` makes a document
-from a Feishu document's link and keeps it synced (in a folder that isn't
-linked as a whole); `open` prints a synced document's Feishu address.
-`unlink` stops; both sides keep what they have.
-QUIET_FEISHU_TOKEN gives a user access token instead of signing in (scripts
-against a test tenant; QUIET_FEISHU_BRAND=lark for Lark; QUIET_FEISHU_APP_ID
-and QUIET_FEISHU_APP_SECRET give --watch its event feed); QUIET_FEISHU_TOKEN_CMD
-names a command that prints one, run again when Feishu turns it down;
-QUIET_FEISHU_TRACE prints each request to Feishu on stderr. A sync tells its
-progress on stderr (JSON Lines with --json, event progress; none
-with --quiet); stdout keeps the result.
-
-  quiet feishu login
-  quiet feishu link Notes https://example.feishu.cn/wiki/space/7123456789 --dry-run
-  quiet feishu pull https://example.feishu.cn/docx/AbCd… Inbox && quiet feishu sync --watch"),
     (&["open"], "quiet open DOC[#REF] [--dry-run] | quiet open --folder FOLDER | quiet open --trash
 
 Shows the document in Quiet, scrolled to the block REF names and with that

@@ -519,6 +519,14 @@ fn item(li: &Handle, ctx: &Ctx, ordered: bool, seq: Option<u32>) -> Block {
     };
     let mut kids = vec![];
     container(li, ctx, &mut kids);
+    // An item that is a heading (Feishu's numbered heading, `<li><h3>…</h3></li>`, #594): the
+    // heading itself, numbered in an ordered list, not an empty item over it.
+    if let Some(BlockKind::Heading { level, .. }) = kids.first().map(|b| b.kind.clone()) && !matches!(kind, BlockKind::Todo { .. }) {
+        let mut h = kids.remove(0);
+        h.kind = BlockKind::Heading { level, seq_auto: ordered };
+        h.children.extend(kids);
+        return h;
+    }
     let text = match kids.first() {
         Some(b) if matches!(b.kind, BlockKind::Text) && b.children.is_empty() => kids.remove(0).text,
         _ => RichText::default(),
@@ -1389,6 +1397,68 @@ fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
     Some((Block::new(BlockKind::Table(t), RichText::default()), n))
 }
 
+/// What another app's copy pastes as, `html` its HTML read as blocks: those blocks, unless they are
+/// only the picture beside them (a picture copied from a web page pastes as the picture). A
+/// spreadsheet's copy (WPS, Excel, Numbers) also holds a picture of its cells; when its HTML gives
+/// nothing better, the tab-separated text is the table, not the picture (飞书's). `None`: the
+/// picture, or the text, pastes instead.
+pub fn rich_paste(html: Option<Vec<Block>>, text: Option<&str>, has_image: bool) -> Option<Vec<Block>> {
+    let pictures = |b: &[Block]| b.iter().all(|b| matches!(b.kind, BlockKind::Image { .. }));
+    match html {
+        Some(b) if !b.is_empty() && !(has_image && pictures(&b)) => Some(b),
+        _ if has_image => text.and_then(tsv_table).map(|t| vec![t]),
+        _ => None,
+    }
+}
+
+/// Cells copied from a spreadsheet: rows on lines, cells split by tabs, a cell with a line break or
+/// a quote in `"…"` (`""` a quote), as Excel and WPS write them. At least two columns.
+pub fn tsv_table(text: &str) -> Option<Block> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    if !text.contains('\t') {
+        return None;
+    }
+    let (mut rows, mut row, mut cell) = (vec![], vec![], String::new());
+    let mut chars = text.chars().peekable();
+    let mut start = true;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if start => {
+                // A quoted cell, up to its closing quote.
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' if chars.peek() == Some(&'"') => { chars.next(); cell.push('"'); }
+                        '"' => break,
+                        c => cell.push(c),
+                    }
+                }
+                start = false;
+            }
+            '\t' => { row.push(std::mem::take(&mut cell)); start = true; }
+            '\n' => { row.push(std::mem::take(&mut cell)); rows.push(std::mem::take(&mut row)); start = true; }
+            c => { cell.push(c); start = false; }
+        }
+    }
+    row.push(cell);
+    rows.push(row);
+    let ncols = rows.iter().map(Vec::len).max()?;
+    if ncols < 2 {
+        return None;
+    }
+    let rows: Vec<Vec<TableCell>> = rows
+        .into_iter()
+        .map(|r| (0..ncols).map(|c| {
+            let lines = r.get(c).map_or("", String::as_str).split('\n').map(|l| Block::new(BlockKind::Text, RichText::plain(l))).collect();
+            TableCell { blocks: lines, ..TableCell::empty() }
+        }).collect())
+        .collect();
+    let col_widths = pipe_table_widths(&rows, ncols);
+    let mut t = Table { col_widths, header_rows: 0, header_col: false, caption: None, rows, nowrap: vec![] };
+    t.repair();
+    Some(Block::new(BlockKind::Table(t), RichText::default()))
+}
+
 /// Initial Markdown widths; saved DocxXML widths and manual resizing stay intact.
 pub(crate) fn pipe_table_widths(rows: &[Vec<TableCell>], ncols: usize) -> Vec<f32> {
     use unicode_width::UnicodeWidthStr;
@@ -1879,6 +1949,51 @@ fn cjk_link_at(s: &str) -> Option<(&str, &str, usize)> {
 mod tests {
     use super::html_to_blocks;
 
+    fn table_of(b: &[super::Block]) -> Option<&super::Table> {
+        match b { [one] => match &one.kind { super::BlockKind::Table(t) => Some(t), _ => None }, _ => None }
+    }
+
+    fn cell_text(t: &super::Table, r: usize, c: usize) -> String {
+        t.rows[r][c].blocks.iter().map(|b| b.text.text.clone()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn wps_sheet_page_is_a_table() {
+        // WPS 表格's HTML Format: the whole page, Office conditional comments and styles in the head,
+        // the fragment markers inside the row.
+        let page = "<html xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\" xmlns=\"http://www.w3.org/TR/REC-html40\">\r\n<head>\r\n<meta http-equiv=Content-Type content=\"text/html; charset=utf-8\">\r\n<meta name=ProgId content=Excel.Sheet>\r\n<meta name=Generator content=\"WPS Office ET\">\r\n<!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets><x:ExcelWorksheet><x:Name>Sheet1</x:Name></x:ExcelWorksheet></x:ExcelWorksheets></x:ExcelWorkbook></xml><![endif]-->\r\n<style>\r\n<!--\r\n@page {margin:1in 0.75in;}\r\ntd {mso-number-format:General;}\r\n.et2 {font-weight:700;}\r\n-->\r\n</style>\r\n</head>\r\n<body link=\"blue\" vlink=\"purple\">\r\n<table width=\"144\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" style='width:108pt;border-collapse:collapse;table-layout:fixed;'>\r\n<col width=\"72\" span=\"2\" style='width:54pt;'/>\r\n<tr height=\"19\" style='height:14.25pt;'>\r\n<!--StartFragment-->\r\n<td class=\"et2\" height=\"19\" width=\"72\" style='height:14.25pt;width:54pt;' x:str>能力</td>\r\n<td class=\"et2\" width=\"72\" style='width:54pt;' x:str>常用中间件</td>\r\n</tr>\r\n<tr height=\"19\" style='height:14.25pt;'>\r\n<td height=\"19\" style='height:14.25pt;' x:str>CI/CD</td>\r\n<td x:num>12</td>\r\n<!--EndFragment-->\r\n</tr>\r\n</table>\r\n</body>\r\n</html>";
+        let b = html_to_blocks(page);
+        let t = table_of(&b).unwrap_or_else(|| panic!("{b:?}"));
+        assert_eq!((t.rows.len(), t.rows[0].len()), (2, 2));
+        assert_eq!((cell_text(t, 0, 1), cell_text(t, 1, 1)), ("常用中间件".into(), "12".into()));
+    }
+
+    #[test]
+    fn sheet_with_its_picture_pastes_as_a_table() {
+        let html = Some(html_to_blocks("<table><tr><td>a</td><td>b</td></tr></table>"));
+        let b = super::rich_paste(html, Some("a\tb\n"), true).expect("the table");
+        assert!(table_of(&b).is_some(), "{b:?}");
+        // No HTML (or none of use): the tab-separated text, not the picture.
+        let tsv = "能力\t常用中间件\r\nCI/CD\t\"Jenkins\nGitLab \"\"CI\"\"\"\r\n";
+        for html in [None, Some(vec![]), Some(html_to_blocks("<img src=\"cells.png\">"))] {
+            let b = super::rich_paste(html, Some(tsv), true).expect("the table");
+            let t = table_of(&b).unwrap();
+            assert_eq!((t.rows.len(), t.rows[0].len(), t.header_rows), (2, 2, 0));
+            assert_eq!(cell_text(t, 1, 1), "Jenkins\nGitLab \"CI\"");
+        }
+    }
+
+    #[test]
+    fn a_picture_alone_pastes_as_the_picture() {
+        // A screenshot (its text a file name), a picture copied from a web page (HTML of the image).
+        assert!(super::rich_paste(None, None, true).is_none());
+        assert!(super::rich_paste(None, Some("Screenshot 2026-12-08.png"), true).is_none());
+        assert!(super::rich_paste(Some(html_to_blocks("<img src=\"https://x.y/a.png\">")), Some("https://x.y/a.png"), true).is_none());
+        // Tab-separated text without a picture stays text, as before.
+        assert!(super::rich_paste(None, Some("a\tb"), false).is_none());
+        assert!(super::tsv_table("one column\nonly").is_none());
+    }
+
     #[test]
     fn divider_as_before() {
         // The rule `divider` had when it built a string per line.
@@ -1925,6 +2040,15 @@ mod tests {
              <div class=\"callout-block\" style=\"background-color:rgb(255,245,235);border-color:rgb(254,212,164);\"><div>c</div></div></div></div>");
         assert!(x.contains("<checkbox done=\"true\">t</checkbox>"), "{x}");
         assert!(x.contains("<callout emoji=\"🌰\" background-color=\"light-orange\" border-color=\"orange\">"), "{x}");
+    }
+
+    #[test]
+    fn feishu_numbered_heading_is_one_heading() {
+        // Feishu's H3 with 标题自动编号 is a heading in a list item (#594): one numbered heading, not
+        // an empty item and the heading on a line of its own; the list's items around it stay items.
+        let x = xml("<ol><li><h3>一H3标题加序号</h3></li><li><div>有序列表</div></li><li><h3>二H3标题加序号</h3></li></ol><ul><li><h2>要点</h2></li></ul>");
+        assert!(x.contains("<h3 seq=\"auto\">一H3标题加序号</h3>\n<ol>\n  <li>有序列表</li>\n</ol>\n<h3 seq=\"auto\">二H3标题加序号</h3>"), "{x}");
+        assert!(x.contains("<h2>要点</h2>") && !x.contains("<li></li>"), "{x}");
     }
 
     #[test]

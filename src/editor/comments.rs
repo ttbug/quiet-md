@@ -36,6 +36,10 @@ const CARD_H: f32 = 96.;
 /// A pane narrower than this (a split pane, a narrow window) has no column: its marks in the margin,
 /// a thread picked opening in the sheet at the bottom; a phone always uses the sheet.
 pub const COLUMN_MIN_PANE: f32 = 600.;
+/// A line's box to type in, and the room each card keeps for its 回复 line.
+const REPLY_H: f32 = 32.;
+/// The @ panel's tallest, scrolling past it.
+const AT_MAX_H: f32 = 320.;
 
 pub struct CommentUi {
     /// The pane folded (>>): marks in the margin instead (it opens on its own for a new comment).
@@ -80,6 +84,8 @@ pub struct CommentUi {
     picked: Vec<(String, String)>,
     /// The focused box's bounds, for the @ panel to hang from.
     at_box: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where a reply's tools were last drawn, for 回应 and 更多 to hang off.
+    tools_box: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The cards' anchors last frame (`comment_layer`).
     anchors_seen: RefCell<Vec<i32>>,
 }
@@ -147,7 +153,7 @@ impl CommentUi {
         (CommentUi {
             hidden: false, active: None, hover: None, draft: None, page_open: false, page_field, page_box: 1, history: false, reacting: None, new_field, reply_field, editing: None, edit_field, menu: None,
             heights: Rc::default(), sel_seen: None, spans: Rc::default(), live: Rc::default(), generation: None, sheet: false,
-            at: None, picked: vec![], at_box: Rc::default(), anchors_seen: RefCell::default(),
+            at: None, picked: vec![], at_box: Rc::default(), tools_box: Rc::default(), anchors_seen: RefCell::default(),
         }, subs)
     }
 }
@@ -270,7 +276,7 @@ impl Editor {
     }
 
     /// The pane shows: the page has room for it and there is something to show.
-    pub(super) fn comment_column(&self) -> bool {
+    pub fn comment_column(&self) -> bool {
         !self.cm.hidden && self.wide() && (self.cm.draft.as_ref().is_some_and(|d| !d.page) || !self.pane_threads().is_empty())
     }
 
@@ -565,7 +571,7 @@ impl Editor {
             let first = ids[0].clone();
             div().id(SharedString::from(format!("cm-mark-{first}"))).absolute().left(px(x)).top(px(y + 1.)).h(px(18.)).min_w(px(22.)).px(px(5.))
                 .flex().items_center().justify_center().gap(px(2.)).rounded(px(4.)).rounded_bl(px(1.))
-                .bg(crate::theme::Theme::comment_line()).text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(crate::theme::rgbaf(0, 0, 0, 0.85))
+                .bg(crate::editor_theme::Theme::comment_line()).text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color({ let l = crate::editor_theme::Theme::comment_line(); if l.l > 0.6 && l.h > 0.1 && l.h < 0.2 { crate::theme::rgbaf(0, 0, 0, 0.85) } else { gpui::white() } })
                 .cursor_pointer().hover(|s| s.opacity(0.85))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |e, _, _, cx| e.show_comment(&first, cx)))
@@ -600,7 +606,7 @@ impl Editor {
             let Some(r) = self.block_rect(s.block) else { continue };
             let o = self.rel(r.origin);
             out.push(div().absolute().left(px(x)).top(o.y).w(px(3.)).h(r.size.height).rounded(px(1.5))
-                .bg(if active { crate::theme::Theme::comment_line() } else { crate::theme::Theme::comment_bg_active() }).into_any_element());
+                .bg(if active { crate::editor_theme::Theme::comment_line() } else { crate::editor_theme::Theme::comment_bg_active() }).into_any_element());
         }
         out
     }
@@ -680,8 +686,8 @@ impl Editor {
         out
     }
 
-    /// A thread's card: flat with an edge; under the pointer its tools and 回复...; picked, lifted
-    /// with a yellow bar on top and the 回复 box.
+    /// A thread's card: flat with an edge; under the pointer its tools and the 回复 line; picked,
+    /// lifted with a yellow bar on top and the 回复 box in that line's room.
     fn thread_card(&mut self, t: &Thread, sheet: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active = self.cm.active.as_ref() == Some(&t.id);
         let hovered = self.cm.hover.as_ref() == Some(&t.id);
@@ -691,7 +697,7 @@ impl Editor {
         let quote = comments::anchor_texts(&self.core.doc).get(&t.id).cloned().unwrap_or_else(|| t.quote.clone());
         let head = div().relative().h(px(18.)).child(self.quote_line(&quote))
             .when(active || hovered || sheet, |d| d.child(div().absolute().top(px(-5.)).right_0().child(self.card_tools(&tid, cx))));
-        let mut c = card(SharedString::from(format!("cm-{}", t.id)), active || sheet).child(head);
+        let mut c = card(SharedString::from(format!("cm-{}", t.id)), active || sheet).children(crate::devtools::anchor_probe(format!("card {}", t.quote))).child(head);
         for r in &shown { c = c.child(self.reply_row(t, r, active || sheet, window, cx)); }
         if many {
             let id = tid.clone();
@@ -705,8 +711,11 @@ impl Editor {
             let empty = f.read(cx).text.trim().is_empty();
             c = c.child(self.typed_box(Which::Reply, "cm-reply-box", &f, focused, cx))
                 .when(!empty, |c| c.child(send_row("cm-reply", cx.listener(|e, _, _, cx| { e.cm.reply_field.update(cx, |f, cx| f.set_text("", cx)); }), cx.listener(|e, _, window, cx| e.send_reply(window, cx)), tr("发送", "Send"))));
-        } else if hovered {
-            c = c.child(div().pl(px(36.)).text_size(px(12.)).text_color(color::muted_foreground()).child(tr("回复...", "Reply...")));
+        } else {
+            // 飞书's 回复 line keeps its room on every card: shown under the pointer, else empty, the card
+            // as tall either way and the cards below it where they were
+            c = c.child(div().h(px(REPLY_H)).pl(px(36.)).flex().items_center().text_size(px(12.)).text_color(color::muted_foreground())
+                .when(hovered, |d| d.child(tr("回复...", "Reply..."))));
         }
         let (id, hid) = (tid.clone(), tid.clone());
         c.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -778,7 +787,7 @@ impl Editor {
             let mine = who.iter().any(|w| *w == author());
             let (t2, r2, e2) = (tid.clone(), rid.clone(), emoji.clone());
             chips = chips.child(div().id(SharedString::from(format!("cm-re-{}-{emoji}", r.id))).h(px(22.)).px(px(6.)).flex().items_center().gap(px(4.)).rounded(px(11.))
-                .bg(if mine { crate::theme::Theme::comment_bg() } else { color::muted() }).text_size(px(12.)).text_color(color::muted_foreground()).cursor_pointer()
+                .bg(if mine { crate::editor_theme::Theme::comment_bg() } else { color::muted() }).text_size(px(12.)).text_color(color::muted_foreground()).cursor_pointer()
                 .hover(|s| s.bg(color::accent()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |e, _, window, cx| e.react(&t2, &r2, &e2, window, cx)))
@@ -812,6 +821,7 @@ impl Editor {
                     e.cm.menu = if e.cm.menu.as_ref() == Some(&k) { None } else { Some(k) };
                     cx.notify()
                 }})))
+            .when(menu_open || picking, |d| d.child(watch(&self.cm.tools_box, true, cx.entity_id())))
             .when(menu_open, |d| d.child(self.card_menu(&tid, &rid, cx)))
             .when(picking, |d| d.child(self.reaction_picker(&tid, &rid, cx)));
         let _ = open;
@@ -841,7 +851,17 @@ impl Editor {
         let p = Popover::new("cm-react-menu").p(px(6.)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|e, _, _, cx| { if e.cm.reacting.take().is_some() { cx.notify() } }))
             .child(grid);
-        div().absolute().top_full().right_0().mt(px(4.)).child(deferred(p).with_priority(3)).into_any_element()
+        self.hang_off_tools(2. * 32. + 2. + 12., p, 3)
+    }
+
+    /// A popover `p` off a reply's tools (its 回应, its 更多), `h` tall: Radix's, below them 4 off and
+    /// right-aligned, above when it doesn't fit there, scrolling inside where neither side holds it.
+    fn hang_off_tools(&self, h: f32, p: Popover, priority: usize) -> AnyElement {
+        let Some(b) = self.cm.tools_box.get() else { return div().into_any_element() };
+        let (pos, corner) = crate::design::hang(b, crate::design::Align::End, Some(h));
+        let m = px(crate::design::menu::EDGE);
+        deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(Edges { top: px(0.), bottom: px(0.), left: m, right: m })
+            .child(p.fit(crate::design::room(pos, corner)))).with_priority(priority).into_any_element()
     }
 
     /// A reply's 更多: 编辑, 删除 (the first reply's 删除 takes the whole thread, as 飞书's does, without asking).
@@ -864,7 +884,7 @@ impl Editor {
         let (t3, r3) = (t.clone(), r.clone());
         p = p.child(MenuItem::new("cm-delete").label(tr("删除", "Delete"))
             .on_click(cx.listener(move |e, _, window, cx| { cx.stop_propagation(); e.delete_thread(&t3, if first { None } else { Some(r3.as_str()) }, window, cx) })));
-        div().absolute().top_full().right_0().mt(px(4.)).child(deferred(p).with_priority(3)).into_any_element()
+        self.hang_off_tools(2. * crate::design::menu::PAD + 2. * crate::design::menu::ROW_H, p, 3)
     }
 
     // ---- 历史评论
@@ -1059,7 +1079,8 @@ impl Editor {
     fn typed_box(&self, w: Which, id: &'static str, f: &Entity<TextField>, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let keep = self.cm.at_box.clone();
         let mut d = div().relative().child(input_box(id, f, focused, cx));
-        if focused { d = d.child(canvas(move |b, _, _| keep.set(Some(b)), |_, _, _, _| {}).absolute().inset_0()) }
+        // the @ panel hangs off the box: drawn again when the box moves or grows as it is typed in
+        if focused { d = d.child(watch(&keep, self.cm.at.is_some(), cx.entity_id())) }
         if focused && self.cm.at.is_some_and(|a| a.field == w) { d = d.children(self.at_panel(cx)) }
         d.into_any_element()
     }
@@ -1069,7 +1090,12 @@ impl Editor {
         let a = self.cm.at?;
         let b = self.cm.at_box.get()?;
         let docs = self.doc_matches(&self.at_query(cx));
-        let mut p = Popover::new("cm-at").menu().w(px(280.)).max_h(px(320.))
+        // Radix's Popover off the box: below it 4 off, above when it doesn't fit there, never over it;
+        // where neither side holds it, as tall as the side with more room, scrolling inside
+        let rows: f32 = docs.iter().take(8).map(|d| if !d.folder && d.modified > 0 { 12. + crate::design::text::SM_LINE + crate::design::text::XS_LINE } else { crate::design::menu::ROW_H }).sum();
+        let h = 2. * crate::design::menu::PAD + if docs.is_empty() { 24. + crate::design::text::SM_LINE } else { rows };
+        let (pos, corner) = crate::design::hang(b, crate::design::Align::Start, Some(h.min(AT_MAX_H)));
+        let mut p = Popover::new("cm-at").menu().w(px(280.)).fit(crate::design::room(pos, corner).min(AT_MAX_H))
             .on_mouse_down_out(cx.listener(|e, _, _, cx| { if e.cm.at.take().is_some() { cx.notify() } }));
         if docs.is_empty() {
             p = p.child(div().p(px(12.)).text_size(px(13.)).text_color(color::muted_foreground()).child(crate::settings::text("没有匹配结果，换个关键词试试吧")));
@@ -1083,8 +1109,9 @@ impl Editor {
                 .on_mouse_move(cx.listener(move |e, _: &MouseMoveEvent, _, cx| { if let Some(a) = &mut e.cm.at && a.selected != k { a.selected = k; cx.notify() } }))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |e, _: &MouseDownEvent, window, cx| { cx.stop_propagation(); e.pick_at(pick.clone(), window, cx); cx.notify() })));
         }
-        let (pos, corner) = crate::design::hang(b, crate::design::Align::Start, None);
-        Some(deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(px(crate::design::menu::EDGE)).child(p)).with_priority(4).into_any_element())
+        // kept inside the window across only: up and down `fit` has it in its room already
+        let m = px(crate::design::menu::EDGE);
+        Some(deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(Edges { top: px(0.), bottom: px(0.), left: m, right: m }).child(p)).with_priority(4).into_any_element())
     }
 
     // ---- 全文评论 at the page's end
@@ -1124,18 +1151,29 @@ impl Editor {
     }
 }
 
+/// Notes where its parent is drawn in `keep`; when it moves or changes size (a box growing as it is
+/// typed in) and a popover hangs off it (`open`), the editor `me` is drawn again for the popover to follow.
+fn watch(keep: &Rc<Cell<Option<Bounds<Pixels>>>>, open: bool, me: EntityId) -> impl IntoElement {
+    let keep = keep.clone();
+    canvas(move |b, window, cx| { if keep.replace(Some(b)) != Some(b) && open { cx.defer(move |cx| cx.notify(me)); window.refresh(); } }, |_, _, _, _| {}).absolute().inset_0()
+}
+
 /// A card of the pane: flat with an edge; picked, lifted with 飞书's yellow bar along its top.
 fn card(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     let r = crate::design::R - 4.;
     div().id(id).relative().flex().flex_col().gap(px(10.)).px(px(12.)).pt(px(14.)).pb(px(12.)).rounded(px(r))
         .text_color(color::foreground()).cursor_default()
-        .map(|d| if active { d.bg(color::popover()).shadow(crate::design::shadow::popover()) } else { d.bg(color::background()).border_1().border_color(color::border()) })
-        .when(active, |d| d.child(div().absolute().top_0().left_0().right_0().h(px(4.)).rounded_t(px(r)).bg(crate::theme::Theme::comment_line())))
+        // the edge stays when picked, unseen, for the card to keep its height; the bar lies over it,
+        // flush with the card's outer edge and corners
+        .border_1().map(|d| if active { d.bg(color::popover()).border_color(gpui::transparent_black()).shadow(crate::design::shadow::popover()) } else { d.bg(color::background()).border_color(color::border()) })
+        .when(active, |d| d.child(div().absolute().top(px(-1.)).left(px(-1.)).right(px(-1.)).h(px(4.)).overflow_hidden()
+            // as round as the card: a block its corners' height, cut to the bar (a 4-high box can't hold an r radius)
+            .child(div().h(px(2. * r)).rounded_t(px(r)).bg(crate::editor_theme::Theme::comment_line()))))
 }
 
 /// The box a comment or reply is typed in: a line high, growing with what is typed.
 fn input_box(id: &'static str, f: &Entity<TextField>, focused: bool, cx: &App) -> impl IntoElement {
-    let b = div().id(id).min_h(px(32.)).px(px(10.)).py(px(4.)).flex().items_center().rounded(px(crate::design::R - 6.)).bg(color::field()).border_1()
+    let b = div().id(id).min_h(px(REPLY_H)).px(px(10.)).py(px(4.)).flex().items_center().rounded(px(crate::design::R - 6.)).bg(color::field()).border_1()
                 // 飞书: typing, the edge takes the emphasis colour; ours is every field's focus ring (design::field)
         .map(|d| if focused { d.border_color(color::ring()).shadow(vec![crate::design::shadow::ring(color::focus_ring(), 3.)]) } else { d.border_color(color::input()) });
     crate::gallery::text_in(f, b, cx)
