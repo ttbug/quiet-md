@@ -21,6 +21,10 @@ main.rs — window
             └─ editor::Core (core.rs) — document, selection and undo stack [core]
 ```
 
+## Memos import sync
+
+Desktop Memos import is independent of Quiet cloud sync. `crates/core/src/memos.rs` reads the authenticated account's top-level normal and archived memos through the current `/api` protocol, downloads assets and uses `Store` for Markdown creation and updates. Per-instance/account/destination state and file fingerprints live under local application data; the PAT is in the system credential store. Only complete, successful pagination advances the overlapping timestamp cursor. Local changes and missing notes are preserved. `src/memos.rs` provides the manually triggered settings card and background task; open document ids are excluded. See [the protocol and data rules](design/memos-sync.md).
+
 ## Local Agent panel
 
 `src/agent.rs` owns the collapsible GPUI panel with independent per-backend conversation sessions; `src/agent/backend.rs` defines the shared control/event transport and backend dispatch; `src/agent/codex.rs` manages the Codex App Server subprocess and stdio JSON protocol; and `src/agent/claude.rs` manages the Claude Code CLI subprocess (`-p --input-format stream-json --output-format stream-json`). The document engine remains independent of Agent protocols.

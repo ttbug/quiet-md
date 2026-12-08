@@ -57,6 +57,8 @@ mod folder_page;
 mod masonry;
 mod html;
 mod input;
+#[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+mod memos;
 mod logging;
 mod modes;
 mod spelling;

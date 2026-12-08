@@ -411,7 +411,15 @@ impl Workspace {
             if l.rows.len() > s.folders.len() { s.folders.extend(tops[s.folders.len()..].iter().map(|t| FolderSync { key: t.0.clone(), name: t.1.clone(), library: None, state: SyncState::Off, conflicts: 0 })); }
             return page(&s, &on, local).into_any_element();
         }
-        page(Cloud::status(cx), &on, local).into_any_element()
+        let body = page(Cloud::status(cx), &on, local);
+        #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+        let body = {
+            let folders = self.store.top_folders().into_iter().filter(|f| f.3.is_none()).map(|f| (f.1, f.2)).collect();
+            let blocked = self.current.iter().cloned().chain(self.tabs.parked_pages()).collect();
+            self.memos.update(cx, |p, _| { p.folders = folders; p.blocked = blocked; });
+            body.child(self.memos.clone())
+        };
+        body.into_any_element()
     }
 
     /// 网络代理 typed: kept, and used from the next request on, once empty or an address.

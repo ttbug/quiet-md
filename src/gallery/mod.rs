@@ -83,6 +83,8 @@ impl Inputs {
 }
 
 pub struct Gallery {
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    pub(crate) memos: Entity<crate::memos::Panel>,
     focus: FocusHandle,
     page: usize,
     /// 浅深对照: the page light and dark side by side.
@@ -122,7 +124,10 @@ impl Gallery {
         let pick = [(("seg", 0), 0), (("seg", 1), 1), (("sw-c", 0), 2), (("type", 0), 1), (("type", 1), 1), (("opt", 0), 1), (("op", 0), 2), (("day", 0), 12), (("month", 0), 10),
             (("es", 0), 0), (("pk", 0), 2), (("rec", 0), 1), (("pf-f", 0), 2), (("pf-f", 1), 3), (("pf-o", 1), 1), (("ps-f", 1), 1), (("ps-s", 0), 1), (("fld", 0), 2), (("mode", 0), 0), (("sld", 0), 6)].into_iter().collect();
         let rows = [("filter", vec![0, 1]), ("sort", vec![0, 1]), ("opts", vec![9, 0]), ("chips", vec![0, 1, 2]), ("grid", vec![0, 1, 2, 3])].into_iter().collect();
-        Gallery { focus: cx.focus_handle(), page: 0, pair: false, clicks: 0, toast: None, on, pick, open: None, dialog: None, inputs, cell: (1, 0), anchor: (1, 1), rows }
+        Gallery {
+            #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+            memos: cx.new(crate::memos::Panel::sample),
+            focus: cx.focus_handle(), page: 0, pair: false, clicks: 0, toast: None, on, pick, open: None, dialog: None, inputs, cell: (1, 0), anchor: (1, 1), rows }
     }
 
     /// Show `msg` at the bottom for a moment (what a click did).

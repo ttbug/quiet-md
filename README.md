@@ -92,6 +92,7 @@ The `quiet` command line tool lets an AI agent (Claude Code, Codex and others) r
 - **Your look**: four built-in styles — Craft, Feishu, Notion and Obsidian — each with a dark look worked out from its colours, or your own CSS ([docs/THEMES.md](docs/THEMES.md)). Choose the interface and document fonts.
 - **Your keys**: press `⌘ /` to see every shortcut, and rebind or clear any of them. On Windows and Linux, Ctrl stands in for ⌘ and Alt for ⌥.
 - **Your language**: English, Simplified Chinese, Traditional Chinese, Japanese, Korean, Spanish, French, Arabic and Turkish. Arabic text joins its letters and runs right to left.
+- **Memos import sync (desktop)**: At the bottom of Settings › Sync, enter your Memos HTTPS address, copy a personal access token and choose **Set token from clipboard and connect**, select an open destination folder, then **Sync Memos now**. The first run downloads your memos, including archived ones; later runs process remote additions and updates. Images and attachments are saved locally. Requires the current `/api` protocol; the token stays in the system credential store. Local edits are never uploaded and remote deletions never remove local notes. Open, edited or deleted local notes are skipped; close destination notes before retrying.
 - **Housekeeping**: Each folder’s ⋯ in Settings › Sync finds images and files no note uses any more and moves them out once you confirm.
 - **Updates**: new versions install from inside the app after their signature is verified. Automatic checks can be turned off.
 

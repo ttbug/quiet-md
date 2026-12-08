@@ -454,6 +454,8 @@ pub struct Workspace {
     pub quick_name_field: Entity<TextField>,
     /// 设置 › 网络与隐私 › 网络代理, saved as typed once it reads as a proxy's address.
     pub sync_proxy_field: Entity<TextField>,
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    pub memos: Entity<crate::memos::Panel>,
     /// 设置 › 编辑 › 评论署名.
     pub comment_author_field: Entity<TextField>,
     native_sidebar: crate::native_header::NativeSidebar,
@@ -704,6 +706,8 @@ impl Workspace {
         let p = crate::settings::prefs();
         let (quick_path_field, quick_name_field) = (quick_field("YYYY/MM", &p.quick_note_path, cx), quick_field("YYYYMMDD", &p.quick_note_name, cx));
         let sync_proxy_field = quick_field(crate::settings::tr("跟随系统", "System"), &p.sync_proxy, cx);
+        #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+        let memos = cx.new(crate::memos::Panel::new);
         let comment_author_field = quick_field(Box::leak(fdl_core::comments::system_author().into_boxed_str()), &p.comment_author, cx);
         // #497: the disk is looked at again at once when a window can be seen again (`disk_poll`).
         let subs = vec![
@@ -846,6 +850,8 @@ impl Workspace {
             quick_path_field,
             quick_name_field,
             sync_proxy_field,
+            #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+            memos,
             comment_author_field,
             store,
             entries: entries.into(),

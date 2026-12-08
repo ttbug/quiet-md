@@ -45,6 +45,8 @@ pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
     }
     let live = div().flex().flex_col().gap(px(16.)).child(seg)
         .child(div().w(px(640.)).child(page::page(&sample(STATES[picked].0), &on, None)));
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    let live = live.child(div().w(px(640.)).child(g.memos.clone()));
 
     // every sync state of a folder's row
     let states = vec![
