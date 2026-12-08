@@ -114,10 +114,12 @@ fn save_json(p: &Path, v: &impl Serialize) -> Result<()> {
 }
 
 /// `blocked` contains documents with open, unsaved editor buffers.
-pub fn sync(client: &Client<'_>, target: &Path, blocked: &HashSet<String>) -> Result<Report> {
+pub fn sync(client: &Client<'_>, library: &Path, target: &Path, blocked: &HashSet<String>) -> Result<Report> {
     let started = crate::time::now();
     let user = client.check()?;
     let target = target.canonicalize().context("目标文件夹不存在")?;
+    let library = library.canonicalize().context("笔记库不存在")?;
+    ensure!(target.starts_with(&library), "目标文件夹不在笔记库内");
     let key = blob_sha(format!("{}\n{user}\n{}", client.base, target.display()).as_bytes());
     let dir = crate::store::local_data_dir().join("memos").join(key);
     std::fs::create_dir_all(&dir)?;
@@ -125,8 +127,12 @@ pub fn sync(client: &Client<'_>, target: &Path, blocked: &HashSet<String>) -> Re
     lock.try_lock().context("这个 Memos 目标正在同步，请稍后重试")?;
     let path = dir.join("state.json");
     let mut state: State = read_or_default(&path)?;
-    let mut store = Store::open_for_tools(target)?;
-    store.list();
+    let mut store = Store::open_for_tools(library.clone())?;
+    let rows = store.list();
+    let parent = if target == library { None } else {
+        Some(rows.iter().find(|e| e.meta.folder.is_some() && store.folder_dir(Some(&e.id)).and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == target))
+            .context("目标子文件夹不在笔记库索引中")?.id.clone())
+    };
     let mut report = Report::default();
     let mut newest = state.since;
     for status in ["NORMAL", "ARCHIVED"] {
@@ -138,7 +144,7 @@ pub fn sync(client: &Client<'_>, target: &Path, blocked: &HashSet<String>) -> Re
                 ensure!(memo.creator == user && memo.parent.is_empty(), "Memos 返回了不属于当前账号的笔记或评论，已停止同步");
                 let stamp = crate::time::parse_date(&memo.update_time).context("Memos 更新时间无效")?;
                 newest = newest.max(stamp.min(started));
-                match apply(client, &mut store, &memo, &mut state, blocked) {
+                match apply(client, &mut store, &memo, &mut state, blocked, parent.as_deref()) {
                     Ok(Change::Added) => report.added += 1,
                     Ok(Change::Updated) => report.updated += 1,
                     Ok(Change::Skipped) => report.skipped += 1,
@@ -158,7 +164,7 @@ pub fn sync(client: &Client<'_>, target: &Path, blocked: &HashSet<String>) -> Re
 
 enum Change { Added, Updated, Skipped, Unchanged }
 
-fn apply(client: &Client<'_>, store: &mut Store, memo: &Memo, state: &mut State, blocked: &HashSet<String>) -> Result<Change> {
+fn apply(client: &Client<'_>, store: &mut Store, memo: &Memo, state: &mut State, blocked: &HashSet<String>, parent: Option<&str>) -> Result<Change> {
     ensure!(memo.name.starts_with("memos/") && memo.name.len() > 6, "Memo 标识无效");
     let fingerprint = blob_sha(&serde_json::to_vec(memo)?);
     if let Some(r) = state.records.get(&memo.name) {
@@ -170,7 +176,8 @@ fn apply(client: &Client<'_>, store: &mut Store, memo: &Memo, state: &mut State,
     if !state.records.contains_key(&memo.name) {
         // A crash between the note write and state write must not create a second note.
         let marker = format!("memos_source: {}", serde_json::to_string(&source)?);
-        if store.paths().keys().any(|id| store.file_path(id).and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|s| crate::markdown::front_matter(&s).0.lines().any(|l| l == marker))) {
+        let dir = store.folder_dir(parent).context("目标文件夹不存在")?;
+        if store.paths().keys().any(|id| store.file_path(id).filter(|p| p.parent() == Some(dir.as_path())).and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|s| crate::markdown::front_matter(&s).0.lines().any(|l| l == marker))) {
             return Ok(Change::Skipped)
         }
     }
@@ -219,7 +226,7 @@ fn apply(client: &Client<'_>, store: &mut Store, memo: &Memo, state: &mut State,
             store.save(&r.id, &doc)?;
             (r.id.clone(), Change::Updated)
         } else {
-            (store.create_markdown(&doc, &front)?, Change::Added)
+            (store.create_markdown_in(&doc, &front, parent)?, Change::Added)
         };
         let file = store.file_path(&id).context("找不到已写入的 Memo")?;
         let local = blob_sha(&std::fs::read(file)?);
@@ -252,6 +259,31 @@ mod tests {
     fn run(p: &Path, content: &str) -> Report {
         let http = Fake::new(vec![json!({"user":{"name":"users/1"}}), json!({"memos":[memo(content)]}), json!({})]);
         sync(&Client { http: &http, base:"https://memos.test".into(), token:"test-only".into() }, p, &HashSet::new()).unwrap()
+    }
+    fn sync(client: &Client<'_>, target: &Path, blocked: &HashSet<String>) -> Result<Report> {
+        super::sync(client, target, target, blocked)
+    }
+    #[test]
+    fn subfolder_uses_library_index_and_independent_destination_state() {
+        let root = lib();
+        let mut store = Store::open_for_tools(root.clone()).unwrap();
+        let parent = store.create_folder("Inbox", None).unwrap();
+        let child = store.create_folder("Memos", Some(&parent)).unwrap();
+        let target = store.folder_dir(Some(&child)).unwrap();
+        assert_eq!(run(&root, "first").added, 1);
+        for (text, expected) in [("first", (1, 0, 0)), ("first", (0, 0, 1)), ("updated", (0, 1, 0))] {
+            let http = Fake::new(vec![json!({"user":{"name":"users/1"}}), json!({"memos":[memo(text)]}), json!({})]);
+            let r = super::sync(&Client { http:&http, base:"https://memos.test".into(), token:"test".into() }, &root, &target, &HashSet::new()).unwrap();
+            assert_eq!((r.added, r.updated, r.unchanged), expected);
+        }
+        let rows = store.list();
+        let notes: Vec<_> = rows.iter().filter(|e| e.meta.folder.is_none()).collect();
+        assert_eq!(notes.len(), 2);
+        let note = notes.iter().find(|e| store.file_path(&e.id).unwrap().parent() == Some(target.as_path())).unwrap();
+        assert!(std::fs::read_to_string(store.file_path(&note.id).unwrap()).unwrap().contains("updated"));
+        assert!(!target.join(".quiet").exists(), "a subfolder must not become a library");
+        let http = Fake::new(vec![json!({"user":{"name":"users/1"}})]);
+        assert!(super::sync(&Client { http:&http, base:"https://memos.test".into(), token:"test".into() }, &root, &lib(), &HashSet::new()).is_err());
     }
     #[test]
     fn incremental_update_deduplicates_and_preserves_local_edits() {
@@ -321,7 +353,7 @@ mod tests {
         let http = Fake::new(vec![json!({"user":{"name":"users/1"}}), json!({"memos":[memo("second")]}), json!({})]);
         assert_eq!(sync(&Client { http:&http, base:"https://memos.test".into(), token:"test-only".into() }, &p, &HashSet::from([rows[0].id.clone()])).unwrap().skipped, 1);
         let client = Client { http:&http, base:"https://memos.test".into(), token:"test-only".into() };
-        assert!(matches!(apply(&client, &mut s, &serde_json::from_value(memo("second")).unwrap(), &mut State::default(), &HashSet::new()).unwrap(), Change::Skipped));
+        assert!(matches!(apply(&client, &mut s, &serde_json::from_value(memo("second")).unwrap(), &mut State::default(), &HashSet::new(), None).unwrap(), Change::Skipped));
         assert_eq!(s.list().len(), 1);
     }
     #[test]

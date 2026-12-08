@@ -666,6 +666,11 @@ pub fn start(window: &mut Window, cx: &mut App) {
                 cx.update(crate::app::check_markdown_refresh);
                 continue;
             }
+            #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+            if cmd == "check-memos-windows" {
+                cx.update(crate::memos::check_windows);
+                continue;
+            }
             if cmd == "check-agent-references" {
                 cx.update(|cx| crate::agent::check_references(rest.trim(), cx));
                 continue;

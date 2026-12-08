@@ -1,5 +1,6 @@
 //! Desktop Settings › Sync: manual Memos download, with work off the UI thread.
 use gpui::*;
+use anyhow::Context as _;
 use crate::design::{Button, Card, Field, Item, color, geo};
 use crate::input::TextField;
 use crate::settings::tr;
@@ -10,7 +11,7 @@ use std::path::PathBuf;
 pub struct Panel {
     base: Entity<TextField>,
     config: Config,
-    pub folders: Vec<(String, PathBuf)>,
+    pub folders: Vec<(String, PathBuf, PathBuf)>,
     pub blocked: HashSet<String>,
     busy: bool,
     message: String,
@@ -29,10 +30,34 @@ impl Panel {
     pub fn sample(cx: &mut Context<Self>) -> Self {
         let base = cx.new(|cx| TextField::new("https://memos.example.com", cx));
         let target = PathBuf::from("Memos");
-        Self { base, config: Config { base: String::new(), target: target.clone() }, folders: vec![("Memos".into(), target)], blocked: HashSet::new(), busy: false, message: String::new(), sample: true }
+        Self { base, config: Config { base: String::new(), target: target.clone() }, folders: vec![("Memos".into(), target.clone(), target.clone()), ("Memos / Inbox".into(), target.join("Inbox"), target)], blocked: HashSet::new(), busy: false, message: String::new(), sample: true }
     }
 
-    fn run(&mut self, check: bool, pasted: Option<String>, cx: &mut Context<Self>) {
+    fn select_target(&mut self, target: &std::path::Path, cx: &mut Context<Self>) {
+        if self.busy || !self.folders.iter().any(|f| f.1 == target) { return }
+        let config = Config { base: self.base.read(cx).text.clone(), target: target.to_path_buf() };
+        match if self.sample { Ok(()) } else { memos::save_config(&config) } {
+            Ok(()) => { self.config = config; self.message.clear(); }
+            Err(e) => self.message = format!("{}：{e}", tr("保存目标文件夹失败", "Could not save destination folder")),
+        }
+        cx.notify();
+    }
+
+    fn blocked_pages(&self, window: &Window, cx: &App) -> HashSet<String> {
+        let mut blocked = self.blocked.clone();
+        // The current window is on GPUI's stack during a button callback.
+        let current = window.root::<crate::app::Workspace>().flatten();
+        let others = cx.windows().into_iter().filter(|h| h.window_id() != window.window_handle().window_id())
+            .filter_map(|h| h.downcast::<crate::app::Workspace>()?.entity(cx).ok());
+        for entity in current.into_iter().chain(others) {
+            let w = entity.read(cx);
+            blocked.extend(w.current.iter().cloned());
+            blocked.extend(w.tabs.parked_pages());
+        }
+        blocked
+    }
+
+    fn run(&mut self, check: bool, pasted: Option<String>, window: &Window, cx: &mut Context<Self>) {
         if self.busy { return }
         if self.sample { self.message = tr("组件预览：不会连接或写入文件", "Component preview: no connection or files written").into(); cx.notify(); return }
         let base = match memos::base_url(&self.base.read(cx).text) { Ok(b) => b, Err(e) => { self.message = e.to_string(); cx.notify(); return } };
@@ -41,14 +66,8 @@ impl Panel {
         }
         self.config.base = base.clone();
         let config = self.config.clone();
-        let mut blocked = self.blocked.clone();
-        for h in cx.windows().into_iter().filter_map(|h| h.downcast::<crate::app::Workspace>()) {
-            if let Ok(entity) = h.entity(cx) {
-                let w = entity.read(cx);
-                blocked.extend(w.current.iter().cloned());
-                blocked.extend(w.tabs.parked_pages());
-            }
-        }
+        let library = self.folders.iter().find(|f| f.1 == config.target).map(|f| f.2.clone());
+        let blocked = self.blocked_pages(window, cx);
         self.busy = true;
         self.message = tr("正在连接 Memos…", "Connecting to Memos…").into();
         cx.notify();
@@ -60,7 +79,7 @@ impl Panel {
             let user = client.check()?;
             memos::save_config(&config)?;
             if check { return Ok(format!("{}：{user}", tr("连接成功", "Connected"))) }
-            let report = memos::sync(&client, &config.target, &blocked)?;
+            let report = memos::sync(&client, &library.context("请选择目标文件夹 / Choose a destination folder")?, &config.target, &blocked)?;
             let mut message = format!("{} {} · {} {} · {} {} · {} {}", tr("新增", "Added"), report.added, tr("更新", "Updated"), report.updated, tr("跳过", "Skipped"), report.skipped, tr("失败", "Failed"), report.errors.len());
             if report.skipped > 0 { message.push_str(tr("。已打开、修改或删除的本地笔记已跳过。", ". Open, edited or deleted local notes were skipped.")); }
             if let Some(e) = report.errors.first() { message.push_str(&format!("\n{e}")); }
@@ -77,23 +96,66 @@ impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let g = geo();
         let mut targets = div().flex().flex_wrap().gap(px(8.));
-        for (i, (name, path)) in self.folders.iter().enumerate() {
+        for (i, (name, path, _)) in self.folders.iter().enumerate() {
             let path = path.clone();
             targets = targets.child(Button::outline(("memos-target", i)).label(name.clone()).selected(self.config.target == path).disabled(self.busy)
-                .on_click(cx.listener(move |p, _, _, cx| { p.config.target = path.clone(); cx.notify(); })));
+                .on_click(cx.listener(move |p, _, _, cx| p.select_target(&path, cx))));
         }
         Card::new("memos-sync").child(Item::new("Memos").description(Some(tr("手动下载远端新增和更新的笔记；保留本地修改，不同步删除。同步时请关闭目标笔记。", "Manually download new and updated memos. Local edits and deletions are preserved. Close destination notes before syncing."))))
             .child(div().px(px(g.item_px)).pb(px(g.item_py)).flex().flex_col().gap(px(12.))
                 .child(Field::new("memos-address").child(self.base.clone()))
                 .child(div().flex().flex_wrap().gap(px(8.))
-                    .child(Button::outline("memos-token").label(tr("从剪贴板设置令牌并连接", "Set token from clipboard and connect")).disabled(self.busy).on_click(cx.listener(|p, _, _, cx| {
+                    .child(Button::outline("memos-token").label(tr("从剪贴板设置令牌并连接", "Set token from clipboard and connect")).disabled(self.busy).on_click(cx.listener(|p, _, window, cx| {
                         let t = cx.read_from_clipboard().and_then(|c| c.text()).filter(|s| !s.trim().is_empty());
-                        if let Some(t) = t { p.run(true, Some(t), cx); } else { p.message = tr("剪贴板中没有访问令牌", "No access token in the clipboard").into(); cx.notify(); }
+                        if let Some(t) = t { p.run(true, Some(t), window, cx); } else { p.message = tr("剪贴板中没有访问令牌", "No access token in the clipboard").into(); cx.notify(); }
                     })))
-                    .child(Button::outline("memos-check").label(tr("测试连接", "Test connection")).disabled(self.busy).on_click(cx.listener(|p, _, _, cx| p.run(true, None, cx)))))
+                    .child(Button::outline("memos-check").label(tr("测试连接", "Test connection")).disabled(self.busy).on_click(cx.listener(|p, _, window, cx| p.run(true, None, window, cx)))))
                 .child(div().text_color(color::muted_foreground()).child(tr("目标文件夹", "Destination folder")))
                 .child(targets)
-                .child(Button::primary("memos-download").label(if self.busy { tr("同步中…", "Syncing…") } else { tr("立即同步 Memos", "Sync Memos now") }).disabled(self.busy).on_click(cx.listener(|p, _, _, cx| p.run(false, None, cx))))
+                .child(Button::primary("memos-download").label(if self.busy { tr("同步中…", "Syncing…") } else { tr("立即同步 Memos", "Sync Memos now") }).disabled(self.busy).on_click(cx.listener(|p, _, window, cx| p.run(false, None, window, cx))))
                 .child(div().text_color(color::muted_foreground()).child(self.message.clone())))
     }
+}
+
+#[cfg(feature = "devtools")]
+pub(crate) fn check_windows(cx: &mut App) {
+    let mut windows = vec![];
+    for _ in 0..2 {
+        windows.push(cx.open_window(WindowOptions { focus: false, ..Default::default() }, |window, cx| {
+            cx.new(|cx| crate::app::Workspace::new_document_window(None, None, window, cx))
+        }).unwrap());
+    }
+    for (i, handle) in windows.iter().enumerate() {
+        handle.update(cx, |ws, _, _| ws.current = Some(format!("memos-window-{i}"))).unwrap();
+    }
+    cx.update_window(windows[0].into(), |root, window, cx| {
+        let panel = root.downcast::<crate::app::Workspace>().unwrap().read(cx).memos.clone();
+        panel.update(cx, |p, cx| {
+            p.blocked.insert("parked-page".into());
+            let blocked = p.blocked_pages(window, cx);
+            for id in ["memos-window-0", "memos-window-1", "parked-page"] { assert!(blocked.contains(id), "missing {id}"); }
+        });
+    }).unwrap();
+    let panel = cx.new(Panel::new);
+    let target = fdl_core::store::local_data_dir().join("selection-test");
+    panel.update(cx, |p, cx| {
+        p.folders = vec![("Inbox / Memos".into(), target.clone(), target.clone())];
+        p.select_target(&target, cx);
+        assert_eq!(memos::load_config().unwrap().target, target);
+        assert!(p.message.is_empty());
+    });
+    let restored = cx.new(Panel::new);
+    assert_eq!(restored.read(cx).config.target, target);
+    let config = fdl_core::store::local_data_dir().join("memos/config.json");
+    std::fs::rename(&config, config.with_extension("saved")).unwrap();
+    std::fs::create_dir(&config).unwrap();
+    restored.update(cx, |p, cx| {
+        let next = target.join("other");
+        p.folders.push(("Other".into(), next.clone(), target.clone()));
+        p.select_target(&next, cx);
+        assert_eq!(p.config.target, target);
+        assert!(!p.message.is_empty());
+    });
+    for handle in windows { handle.update(cx, |ws, window, _| { ws.current = None; window.remove_window(); }).unwrap(); }
+    eprintln!("memos-windows: PASS; borrowed windows, protected pages, immediate save, reload and save failure");
 }

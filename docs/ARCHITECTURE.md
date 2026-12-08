@@ -23,7 +23,7 @@ main.rs — window
 
 ## Memos import sync
 
-Desktop Memos import is independent of Quiet cloud sync. `crates/core/src/memos.rs` reads the authenticated account's top-level normal and archived memos through the current `/api` protocol, downloads assets and uses `Store` for Markdown creation and updates. Per-instance/account/destination state and file fingerprints live under local application data; the PAT is in the system credential store. Only complete, successful pagination advances the overlapping timestamp cursor. Local changes and missing notes are preserved. `src/memos.rs` provides the manually triggered settings card and background task; open document ids are excluded. See [the protocol and data rules](design/memos-sync.md).
+Desktop Memos import is independent of Quiet cloud sync. `crates/core/src/memos.rs` reads the authenticated account's top-level normal and archived memos through the current `/api` protocol, downloads assets and uses `Store` for Markdown creation and updates. Per-instance/account/destination state and file fingerprints live under local application data; the PAT is in the system credential store. Only complete, successful pagination advances the overlapping timestamp cursor. Local changes and missing notes are preserved. `src/memos.rs` provides the manually triggered settings card and background task; open document ids are excluded. Destinations include open libraries and indexed subfolders, with immediate configuration persistence on selection. Subfolder imports use the owning library Store and its assets, creating Markdown through `create_markdown_in` without opening a nested library. See [the protocol and data rules](design/memos-sync.md).
 
 ## Local Agent panel
 

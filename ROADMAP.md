@@ -6,6 +6,10 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 
 ## 已完成
 
+- 2026-12-09 Memos 支持库内子文件夹目标：设置按库名／相对路径列出顶层库及子目录，切换立即保存本机配置，无需连接成功；保存失败提示错误并保留原选择。引擎使用所属顶层库的 Store、锁和资源目录，通过 `create_markdown_in` 写入子目录，状态按目标路径隔离，不创建嵌套库元数据。中英文 README、架构、设计说明及回归文档已更新；9 项核心测试、Release devtools 构建、零警告 Clippy 和配置／双窗口图形回归通过，未重建 DMG。
+
+- 2026-12-09 修复 Memos 按钮点击崩溃：`src/memos.rs` 从当前 `Window` 直接获取 Workspace，只通过句柄读取其他窗口，避免 `attempted to read a window that is already on the stack`；三个操作按钮共用修复路径，保留当前窗口、其他窗口及原有笔记保护列表。Release devtools 构建、零警告 Clippy 与临时库双窗口图形回归通过；未重建 DMG。
+
 - 2026-12-08 Memos 手动单向增量导入：设置 › 同步新增实例地址、系统凭据库令牌、目标顶层文件夹、测试连接及立即同步；通过当前 `/api` 协议下载当前账号的普通及归档 Memo，一条一篇 Markdown，附件和内嵌图片落盘。按实例／账号／目录保存映射、远端指纹、本地基线及重叠水位；分页完整成功才推进水位，失败可重试，重复同步不重复创建，本地已打开、修改或缺失的笔记跳过，远端删除不影响本地。沿用 Store 锁与保存机制，组件库同步页加入不联网的可操作预览；中英文 README、架构与协议设计文档已补齐。8 项核心回归、workspace 编译、普通和 devtools 全目标 Clippy、设置页与组件库深浅色截图及空地址错误提示回放通过；未连接真实 Memos，未提交或发布。
 
 - 2026-12-07 解决 main（`1db094b2`）合并冲突：保留 Agent 面板自动引用当前文档的订阅，接入窗口恢复可见时的统一磁盘轮询；图标文档保留双方新增内容，并按实际文件统一为 177 个编辑器图标（29 个 Nucleo、58 个 Lucide、90 个自绘）。workspace 编译、Agent Release 测试（28 项通过、2 项忽略）及暂存内容空白检查通过；未进行桌面回放，未创建合并提交。
@@ -75,6 +79,10 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 - 指南重拍脚本的桌面捕获返回 `CGWindowListCreateImage returned null`，且系统返回的壁纸路径已失效；需要可用的系统屏幕捕获环境。面板本身已使用应用内部截图回放验证。
 
 ## 最近验证
+
+- 2026-12-09 Memos 子目录与即时保存：`cargo test --release --locked -p fdl_core memos::tests` 9 项通过；覆盖子目录写入所属库索引、目标状态隔离、重复同步、更新和越界目标拒绝。Release devtools 构建与主程序 Clippy（`gpui_platform/runtime_shaders,devtools`，`-D warnings`）通过；沙箱外临时库 `memos_windows.py` 验证即时保存、新面板恢复、保存失败保留原选择及双窗口保护，进程正常退出。未联网或访问真实笔记库／凭据；空白检查通过。
+
+- 2026-12-09 Memos 窗口读取回归：`cargo build --release --locked --features gpui_platform/runtime_shaders,devtools`、对应主程序 Clippy（`-D warnings`）及 `python3 tools/harness/memos_windows.py` 通过。图形回归沙箱内启动超时，沙箱外通过，覆盖当前窗口在回调栈中、其他窗口及已有保护列表；使用临时笔记库，不联网、不访问凭据，测试进程正常退出。
 
 - 2026-12-08 Memos：临时 `QUIET_MD_HOME` 下 `cargo test -p fdl_core --lib memos::tests --offline` 8 项通过，覆盖分页、账号隔离、时间类型筛选与一秒重叠、去重更新、本地修改／打开保护、附件失败重试、内嵌图片、空格目录、外部附件不带令牌、重复分页拒绝及状态丢失去重。workspace `cargo check` 与普通／devtools 的 `cargo clippy --workspace --all-targets -- -D warnings` 通过，均启用 `gpui_platform/runtime_shaders`；devtools Debug 构建通过，链接器提示 `__eh_frame` 超过 compact unwind 编码上限。设置页深浅色及空地址错误提示、组件库可操作预览及深色切换已截图检查，产物位于 `/private/tmp/quiet-memos-ui-zkpu5mfc`。真实实例和真实凭据库写入未测，未运行提交前完整 Release 检查。
 
