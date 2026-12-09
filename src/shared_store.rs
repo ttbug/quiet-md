@@ -180,6 +180,7 @@ impl SharedStore {
     /// 重命名 a top-level folder: its folder on disk (2.11). Ids and the key stay.
     pub fn rename_folder_top(&self, key: &str, name: &str) -> std::result::Result<PathBuf, RenameError> {
         let mut sh = self.0.borrow_mut();
+        if let Some(r) = sh.tops.folder(key) { crate::disk_watch::let_go(&r.path); }
         let r = sh.tops.rename(key, name);
         // Writing `folders.json` points `active_dir` at the first top-level folder; the one in front stays in front.
         let front = sh.active.clone().and_then(|k| sh.tops.folder(&k).filter(|r| r.store.is_some()).map(|r| r.path.clone())).or_else(|| sh.tops.first().map(|r| r.path.clone()));
@@ -805,7 +806,7 @@ mod tests {
     fn a_page_typed_into_through_both_keeps_everything() { alternate("Note.xml", "<title>Note</title>\n<p>first</p>\n"); }
 
     /// Without `saved` the second library's save of the same DocxXML text finds a file it did not load:
-    /// it merges the two rather than writing over it (docs/design/agent-safety-net.md).
+    /// it merges the two rather than writing over it.
     #[test]
     fn without_following_the_save_the_other_merges() {
         let (mut s, _) = nested("Note.xml", "<title>Note</title>\n<p>first</p>\n");

@@ -585,7 +585,7 @@ pub(crate) fn watch_themes(cx: &mut Context<Workspace>) {
 // ---- the view
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Page { #[default] General, Appearance, Editing, Shortcuts, Sync, Privacy, Agents, Changes, About }
+pub enum Page { #[default] General, Appearance, Editing, Shortcuts, Sync, Privacy, Agents, About }
 
 impl Page {
     fn title(self) -> &'static str {
@@ -597,7 +597,6 @@ impl Page {
             Page::Sync => tr("同步", "Sync"),
             Page::Privacy => tr("网络与隐私", "Network & Privacy"),
             Page::Agents => tr("Agent", "Agent"),
-            Page::Changes => tr("改动记录", "Changes"),
             Page::About => tr("关于", "About"),
         }
     }
@@ -610,16 +609,14 @@ impl Page {
             Page::Sync => "cloud",
             Page::Privacy => "lock",
             Page::Agents => "code",
-            Page::Changes => "restore",
             Page::About => "info",
         }
     }
 }
 
-/// The sidebar list, one evenly spaced run (ten rows need no unlabelled
-/// groups); `None` is 回收站 (its own view, shown with this sidebar). 改动记录 only
-/// once some folder has a history (docs/design/agent-safety-net.md).
-const NAV: [Option<Page>; 10] = [Some(Page::General), Some(Page::Appearance), Some(Page::Editing), Some(Page::Agents), Some(Page::Shortcuts), Some(Page::Sync), Some(Page::Privacy), Some(Page::Changes), None, Some(Page::About)];
+/// The sidebar list, one evenly spaced run (nine rows need no unlabelled
+/// groups); `None` is 回收站 (its own view, shown with this sidebar).
+const NAV: [Option<Page>; 9] = [Some(Page::General), Some(Page::Appearance), Some(Page::Editing), Some(Page::Agents), Some(Page::Shortcuts), Some(Page::Sync), Some(Page::Privacy), None, Some(Page::About)];
 
 // ---- controls (switch on the accent, 30pt buttons, grouped rows)
 
@@ -669,6 +666,14 @@ pub struct PrefMenu {
     selected: usize,
     focused: usize,
     on: std::rc::Rc<dyn Fn(&mut Workspace, usize, &mut Context<Workspace>)>,
+}
+
+impl PrefMenu {
+    /// A list of actions (a ⋯), `danger` in red; `on` gets the index picked.
+    pub(crate) fn actions(id: SharedString, labels: Vec<SharedString>, danger: Option<usize>, on: std::rc::Rc<dyn Fn(&mut Workspace, usize, &mut Context<Workspace>)>) -> Self {
+        PrefMenu { id, labels, actions: Some(danger), selected: usize::MAX, focused: 0, on }
+    }
+    pub(crate) fn id(&self) -> &SharedString { &self.id }
 }
 
 /// Which family a font list picks: the note's text, its code (#495) or the interface's.
@@ -1210,25 +1215,6 @@ impl Workspace {
             }))
     }
 
-    /// A ⋯ button whose menu lists actions, the menu hung off it like a [`Self::select`]'s; `danger`
-    /// is the one drawn in red.
-    pub(crate) fn action_menu<L: Into<SharedString>>(&self, id: SharedString, labels: Vec<L>, danger: Option<usize>, on: impl Fn(&mut Workspace, usize, &mut Context<Workspace>) + 'static, cx: &mut Context<Self>) -> AnyElement {
-        let labels: Vec<SharedString> = labels.into_iter().map(Into::into).collect();
-        let open = self.pref_menu.as_ref().is_some_and(|m| m.id == id);
-        let anchors = self.pref_anchors.clone();
-        let on: std::rc::Rc<dyn Fn(&mut Workspace, usize, &mut Context<Workspace>)> = std::rc::Rc::new(on);
-        let key = id.clone();
-        div().relative().flex_none()
-            .child(Button::ghost(id.clone()).icon("ellipsis").has_popup().selected(open).tip(tr("更多", "More"), None)
-                .on_click(cx.listener(move |w, _, _, cx| {
-                    w.lang_menu = None;
-                    w.pref_menu = (!open).then(|| PrefMenu { id: id.clone(), labels: labels.clone(), actions: Some(danger), selected: usize::MAX, focused: 0, on: on.clone() });
-                    cx.notify();
-                })))
-            .child(canvas(move |b, _, _| { anchors.borrow_mut().insert(key.clone(), b); }, |_, _, _, _| {}).absolute().inset_0())
-            .into_any_element()
-    }
-
     pub(crate) fn render_pref_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.pref_menu.as_ref()?;
         if self.view != View::Settings || !matches!(self.settings_page, Page::General | Page::Editing | Page::Sync) { return None }
@@ -1675,9 +1661,9 @@ impl Workspace {
         // Coming into 设置 opens a phone's on its list (`show_view`); a page asked for opens on that page.
         if self.view != View::Settings { self.show_view(View::Settings, cx); }
         self.settings_page = page;
-        self.history_look();
-        if page == Page::Changes { self.load_changes(cx); }
         self.settings_index = false;
+        // 同步 opens on its home, not on the page it was left on
+        if page == Page::Sync { crate::cloud::Cloud::set_view(cx, |v| v.sub = None); }
         self.theme_menu = None;
         self.lang_menu = None;
         self.pref_menu = None;
@@ -1712,7 +1698,7 @@ impl Workspace {
             .child(div().px(px(sb::SB_X)).flex().flex_col().gap(px(sb::ROW_GAP))
                 .child(div().h(px(sb::ROW_H)).flex().items_center().pl(px(4.))
                     .child(div().px(px(4.)).text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::sidebar_section()).child(tr("设置", "Settings"))))
-                .child(crate::design::focus::Roving::new("settings-nav", div().flex().flex_col().gap(px(sb::ROW_GAP)).children(NAV.iter().filter(|p| **p != Some(Page::Changes) || self.timeline.any).map(|p| nav_row(*p, cx)).collect::<Vec<_>>())).picks()))
+                .child(crate::design::focus::Roving::new("settings-nav", div().flex().flex_col().gap(px(sb::ROW_GAP)).children(NAV.iter().map(|p| nav_row(*p, cx)).collect::<Vec<_>>())).picks()))
             .into_any_element()
     }
 
@@ -1733,6 +1719,12 @@ impl Workspace {
     /// Back to where 设置 was opened from: the document, a folder's page or
     /// the default page (that one too when what it was is gone).
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        // One of 同步's own pages (Esc, a phone's 返回): back to its home first.
+        if self.view == View::Settings && self.settings_page == Page::Sync && crate::cloud::Cloud::view(cx).sub.is_some() {
+            crate::cloud::Cloud::set_view(cx, |v| v.sub = None);
+            self.pref_menu = None;
+            return cx.notify();
+        }
         // 回收站 opened from a phone's 设置 list: back to that list.
         if self.view == View::Trash && self.trash_from_settings { self.trash_from_settings = false; self.settings_index = true; return self.show_view(View::Settings, cx) }
         // A phone's page: back to 设置's list first.
@@ -1794,6 +1786,7 @@ impl Workspace {
         self.settings_phone.set(phone);
         if phone && self.settings_index { return self.render_settings_index(cx) }
         let page = self.settings_page;
+        let sync_sub = if page == Page::Sync { crate::cloud::Cloud::view(cx).sub } else { None };
         let body = match page {
             Page::General => self.general_page(cx),
             Page::Appearance => self.appearance_page(cx),
@@ -1802,7 +1795,6 @@ impl Workspace {
             Page::Shortcuts => self.shortcut_settings(cx),
             Page::Sync => self.sync_page(cx),
             Page::Agents => crate::agent_connect::page(cx),
-            Page::Changes => self.changes_page(cx),
             Page::About => self.about_page(cx),
         };
         div().flex_1().min_w_0().h_full().flex().flex_col().bg(Theme::bg_body()).text_color(Theme::text()).font_family(theme::ui_family())
@@ -1816,7 +1808,12 @@ impl Workspace {
                 .child(div().w_full().flex().flex_col().items_center().px(px(if phone { 16. } else { 32. })).pb(px(64.))
                     .child(div().w_full().max_w(px(COLUMN_W)).flex().flex_col().gap(px(28.))
                         .child(div().flex().items_center().gap(px(16.))
-                            .child(div().flex_1().min_w_0().px(px(4.)).text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
+                            // one of 同步's own pages: 返回 to its home, then its title
+                            .child(div().flex_1().min_w_0().flex().items_center().gap(px(4.))
+                                .when_some(sync_sub, |d, _| d.child(div().ml(px(-6.)).child(crate::design::Button::ghost("sync-back").icon("arrow-left").tip(tr("返回", "Back"), Some("Esc"))
+                                    .relative().child(self.folder_page.track("sync-back"))
+                                    .on_click(cx.listener(|w, _, window, cx| w.cloud_act(crate::cloud::ui::Act::Go(None), window, cx))))))
+                                .child(div().flex_1().min_w_0().px(px(if sync_sub.is_some() { 0. } else { 4. })).text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child(sync_sub.map_or(page.title(), |s| s.title()))))
                             .when(page == Page::Shortcuts, |d| d.child(self.shortcut_actions(cx))))
                         .child(body))))
             .into_any_element()
@@ -2105,34 +2102,39 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 设置 › 同步's part that only this computer has: each top-level folder's place and its ⋯
-    /// (在访达中显示, 检查未使用资源, 移除…), and 添加文件夹. Every top-level folder alike, each with
+    /// 设置 › 同步's part that only this computer has: each top-level folder's place and 添加文件夹. Every top-level folder alike, each with
     /// its own 回收站 and history.
     pub(crate) fn local_folders(&self, cx: &mut Context<Self>) -> crate::cloud::ui::page::Local {
-        let reveal = crate::local_folders::show_in_files();
         let short = |root: &std::path::Path| if cfg!(target_os = "windows") { root.display().to_string() } else {
             dirs::home_dir().and_then(|h| root.strip_prefix(h).ok().map(|r| format!("~/{}", r.display()))).unwrap_or_else(|| root.display().to_string())
         };
-        // A test run's one top-level folder (`QUIET_MD_HOME`) is fixed.
-        let removable = std::env::var_os("QUIET_MD_HOME").is_none() || std::env::var_os("QUIET_MD_FOLDERS").is_some();
         let mut drives = std::collections::HashMap::new();
-        let rows = self.store.top_folders().into_iter().map(|(key, name, path, error)| {
+        let rows = self.store.top_folders().into_iter().map(|(key, _, path, error)| {
             if let Some(d) = fdl_core::store::sync_drive(&path) { drives.insert(key.clone(), d); }
             let place = match &error { Some(e) => format!("{} · {}", short(&path), diagnostic(e)), None => short(&path) };
-            let mut labels = vec![reveal, tr("检查未使用资源", "Check for Unused Assets")];
-            if removable { labels.push(tr("移除…", "Remove…")); }
-            let (k, n) = (key.clone(), name);
-            let menu = self.action_menu(SharedString::from(format!("folder-more-{key}")), labels, removable.then_some(2), move |w, i, cx| match i {
-                0 => cx.reveal_path(&path),
-                1 => w.check_unused(path.clone(), cx),
-                _ => { w.confirm = Some(crate::app::Confirm::RemoveFolder(k.clone(), n.clone())); cx.notify(); }
-            }, cx);
-            (key, (place, menu))
+            (key, place)
         }).collect();
         // A new folder is made in the system's own open panel (its 新建文件夹 button), not here.
-        let add = row(tr("添加文件夹", "Add a folder"), Some(tr("原位使用电脑上的文件夹，直接编辑里面的文件，显示在侧栏里；要新的文件夹，在选择窗口里新建。", "Uses a folder on your computer where it is, editing its files directly, and shows it in the sidebar; for a new one, make it in the picker.").into()),
-            button("open-folder", tr("添加…", "Add…")).on_click(cx.listener(|w, _, window, cx| w.open_folder_dialog(window, cx)))).into_any_element();
-        crate::cloud::ui::page::Local { rows, add, drives }
+        // one light row at the list's foot; what it does is its hover text
+        let g = crate::design::geo();
+        let add = div().w_full().px(px(g.item_px - 8.)).py(px(g.item_py - 6.)).flex()
+            .child(Button::ghost("open-folder").icon("plus").label(tr("添加文件夹", "Add a folder"))
+                .tip(tr("原位使用电脑上的文件夹，直接编辑里面的文件，显示在侧栏里；要新的文件夹，在选择窗口里新建。", "Uses a folder on your computer where it is, editing its files directly, and shows it in the sidebar; for a new one, make it in the picker."), None)
+                .on_click(cx.listener(|w, _, window, cx| w.open_folder_dialog(window, cx))))
+            .into_any_element();
+        #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+        let under = self.mirror_rows(cx);
+        #[cfg(any(target_family = "wasm", target_os = "ios", target_os = "android"))]
+        let under = Default::default();
+        crate::cloud::ui::page::Local { rows, add, drives, under }
+    }
+
+    /// A synced folder's ⋯ › 镜像到 Git 仓库… in Settings › Sync (`Act::Mirror`).
+    pub(crate) fn open_mirror(&mut self, key: &str, cx: &mut Context<Self>) {
+        #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+        self.open_mirror_form(key, cx);
+        #[cfg(any(target_family = "wasm", target_os = "ios", target_os = "android"))]
+        let _ = (key, cx);
     }
 
     /// #237: the files in `root`'s asset folder no document (the Trash included) mentions; any, and

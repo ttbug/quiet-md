@@ -6,9 +6,10 @@
 // without walking the tree.
 
 import { DurableObject } from "cloudflare:workers";
-import { P, type Head, type Live, type LogEntry } from "../../shared/api";
+import { CAPS_CHANGES, CAPS_PEERS, P, type Fed, type Head, type Live, type LogEntry } from "../../shared/api";
 import type { Env } from "./env";
 import type { PathChange } from "./account";
+import { pull } from "./pull";
 
 export type Moved =
   | { ok: true; head: Head; entry: LogEntry; changes: PathChange[]; bytes: number; files: number }
@@ -21,6 +22,9 @@ export type Moved =
  * before `since`; `seq` the head's.
  */
 export interface Thinned { head: string | null; retained: string[]; recent: string[]; seq: number; removed: number[] }
+
+/** Contents sent along with a head on the live feed, and the most a message may be (a WebSocket message is at most 1 MiB). */
+const LIVE_INLINE_BYTES = 256 * 1024, LIVE_MAX_BYTES = 1000 * 1024;
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 
@@ -100,12 +104,26 @@ export class Library extends DurableObject<Env> {
     this.sql.exec("INSERT INTO log (seq, commit_sha, parent, time, device_name, message, device, at, bytes, files) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       seq, commit, v.parent, v.time, v.device_name, v.message, device, Date.now(), bytes, files);
     const moved: Head = { commit, seq };
-    const msg: Live = { type: "head", ...moved };
+    const msg = JSON.stringify({ type: "head", ...moved } satisfies Live), fed: WebSocket[] = [];
     for (const ws of this.ctx.getWebSockets()) {
-      if (this.ctx.getTags(ws).includes(`device:${device}`)) continue;
-      try { ws.send(JSON.stringify(msg)); } catch { /* closing */ }
+      const tags = this.ctx.getTags(ws);
+      if (tags.includes(`device:${device}`)) continue;
+      if (tags.includes(`caps:${CAPS_CHANGES}`)) { fed.push(ws); continue; }
+      try { ws.send(msg); } catch { /* closing */ }
     }
+    // After answering: the pushing device isn't kept waiting for the others' contents.
+    if (fed.length) this.ctx.waitUntil(this.feed(fed, account, user, moved, v.parent, msg));
     return { ok: true, head: moved, entry: { seq, commit, parent: v.parent, time: v.time, device_name: v.device_name, message: v.message }, changes: v.changes, bytes, files };
+  }
+
+  /** Sends `moved` to devices that take it with its changes ([`Fed`]); the plain head when that can't be. */
+  private async feed(to: WebSocket[], account: DurableObjectStub<import("./account").Account>, user: string, moved: Head, from: string | null, plain: string) {
+    let out: Uint8Array | string = plain;
+    try {
+      const b = await pull(this.env, user, account, moved, from, moved.commit, LIVE_INLINE_BYTES, { from } satisfies Partial<Fed>);
+      if (b.length <= LIVE_MAX_BYTES) out = b;
+    } catch { /* the plain head: the device pulls as before */ }
+    for (const ws of to) try { ws.send(out); } catch { /* closing */ }
   }
 
   /**
@@ -154,16 +172,31 @@ export class Library extends DurableObject<Env> {
   }
 
   /**
-   * 清除历史版本: every commit but the head leaves the log, so only the head's files are kept
-   * (the next collection removes the rest). The seqs removed, for the history index.
+   * 清除历史版本: every commit but the head leaves the log (`before`: only those that came before then, on the
+   * server's clock), so only the files those left have are kept (the next collection removes the rest). The
+   * seqs removed, and the first seq kept after them, for the history index.
    */
-  clearHistory(user: string): { head: string | null; removed: number[] } {
-    if (this.gone || !this.owns(user)) return { head: null, removed: [] };
+  clearHistory(user: string, before?: number): { head: string | null; removed: number[]; kept: number } {
+    if (this.gone || !this.owns(user)) return { head: null, removed: [], kept: 0 };
     const top = this.sql.exec("SELECT seq, commit_sha FROM log ORDER BY seq DESC LIMIT 1").toArray()[0];
-    if (!top) return { head: null, removed: [] };
-    const removed = this.sql.exec("SELECT seq FROM log WHERE seq < ?", top.seq).toArray().map((r) => r.seq as number);
-    this.sql.exec("DELETE FROM log WHERE seq < ?", top.seq);
-    return { head: top.commit_sha as string, removed };
+    if (!top) return { head: null, removed: [], kept: 0 };
+    const cut = before ?? Number.MAX_SAFE_INTEGER;
+    const removed = this.sql.exec("SELECT seq FROM log WHERE seq < ? AND at < ?", top.seq, cut).toArray().map((r) => r.seq as number);
+    this.sql.exec("DELETE FROM log WHERE seq < ? AND at < ?", top.seq, cut);
+    const last = removed.length ? Math.max(...removed) : 0;
+    const kept = (this.sql.exec("SELECT MIN(seq) AS s FROM log WHERE seq > ?", last).one().s as number | null) ?? (top.seq as number);
+    return { head: top.commit_sha as string, removed, kept };
+  }
+
+  /** For each time, where clearing the history before it would cut: the last seq it removes (0: none) and the first it keeps. */
+  cuts(times: number[]): { b: number; r: number }[] {
+    if (this.gone) return times.map(() => ({ b: 0, r: 0 }));
+    const top = (this.sql.exec("SELECT MAX(seq) AS s FROM log").one().s as number | null) ?? 0;
+    return times.map((t) => {
+      const b = (this.sql.exec("SELECT MAX(seq) AS s FROM log WHERE seq < ? AND at < ?", top, t).one().s as number | null) ?? 0;
+      const r = (this.sql.exec("SELECT MIN(seq) AS s FROM log WHERE seq > ?", b).one().s as number | null) ?? top;
+      return { b, r };
+    });
   }
 
   /** Removes everything: the library was deleted for good, or its account was. */
@@ -189,8 +222,10 @@ export class Library extends DurableObject<Env> {
     if (req.headers.get("Upgrade") !== "websocket") return new Response("expected a WebSocket", { status: 426 });
     const q = new URL(req.url).searchParams;
     const [client, server] = Object.values(new WebSocketPair());
-    this.ctx.acceptWebSocket(server, [`device:${q.get("device") ?? ""}`, `session:${q.get("session") ?? ""}`]);
+    const caps = (q.get("caps") ?? "").split(",").filter((c) => c === CAPS_CHANGES || c === CAPS_PEERS).map((c) => `caps:${c}`);
+    this.ctx.acceptWebSocket(server, [`device:${q.get("device") ?? ""}`, `session:${q.get("session") ?? ""}`, ...caps]);
     server.send(JSON.stringify({ type: "head", ...this.head() } satisfies Live));
+    this.peers();
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -198,5 +233,17 @@ export class Library extends DurableObject<Env> {
     if (m === JSON.stringify({ type: "ping" })) ws.send(JSON.stringify({ type: "pong" }));
   }
 
-  async webSocketClose(ws: WebSocket, code: number) { try { ws.close(code, "bye"); } catch { /* already */ } }
+  async webSocketClose(ws: WebSocket, code: number) { try { ws.close(code, "bye"); } catch { /* already */ } this.peers(ws); }
+
+  /** Tells each feed that asked (`caps:peers`) how many other devices have one open (`gone`: closing, not counted). */
+  private peers(gone?: WebSocket) {
+    const open = this.ctx.getWebSockets().filter((ws) => ws !== gone && ws.readyState !== WebSocket.CLOSING && ws.readyState !== WebSocket.CLOSED);
+    const device = (ws: WebSocket) => this.ctx.getTags(ws).find((t) => t.startsWith("device:")) ?? "";
+    const all = new Set(open.map(device));
+    for (const ws of open) {
+      if (!this.ctx.getTags(ws).includes(`caps:${CAPS_PEERS}`)) continue;
+      const devices = all.size - (all.has(device(ws)) ? 1 : 0);
+      try { ws.send(JSON.stringify({ type: "peers", devices } satisfies Live)); } catch { /* closing */ }
+    }
+  }
 }

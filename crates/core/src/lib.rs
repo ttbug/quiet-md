@@ -6,6 +6,7 @@
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
 pub mod app_url;
+pub mod asset_users;
 pub mod block_ref;
 pub mod board;
 pub mod changes;
@@ -19,9 +20,14 @@ pub mod docxml;
 pub mod editor;
 pub mod emoji;
 pub mod file_ids;
+pub mod file_diff;
 pub mod find;
 #[cfg(not(target_family = "wasm"))]
-pub mod git_history;
+pub mod git_export;
+#[cfg(not(target_family = "wasm"))]
+pub mod history_ops;
+#[cfg(not(target_family = "wasm"))]
+pub mod git_push;
 #[cfg(test)]
 mod format_fuzz_tests;
 pub mod guides;
@@ -31,6 +37,8 @@ pub mod markdown;
 pub mod memos;
 pub mod merge;
 pub mod merge_file;
+#[cfg(not(target_family = "wasm"))]
+pub mod mirror;
 pub mod model;
 pub mod natural;
 pub mod palette;
@@ -51,5 +59,6 @@ pub mod table;
 pub mod time;
 pub mod versions;
 pub mod vfs;
+pub mod writers;
 pub mod whiteboard;
 pub mod top_folders;

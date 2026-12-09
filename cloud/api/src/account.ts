@@ -35,6 +35,12 @@ export const GRACE = 7 * DAY;
 /** A commit taking this much away has the split between current files and history worked out again soon. */
 export const BIG_REMOVAL = 8 * 1024 * 1024;
 
+/**
+ * Blobs up to this size (most notes) are kept in the account's SQLite rather than R2: a row
+ * written instead of an R2 write, and no R2 read to send them (docs/design/history-and-sync.md §1.3).
+ */
+export const INLINE_BLOB = 64 * 1024;
+
 export class Account extends DurableObject<Env> {
   sql: SqlStorage;
   /** Set once the account's storage was wiped (deletion): nothing more happens here. */
@@ -49,7 +55,7 @@ export class Account extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS objects (
         sha TEXT PRIMARY KEY, kind TEXT NOT NULL, size INTEGER NOT NULL,
         state INTEGER NOT NULL,          -- 0 being uploaded, 1 stored
-        bytes BLOB,                      -- trees, commits and chunk lists
+        bytes BLOB,                      -- trees, commits, chunk lists, and blobs up to INLINE_BLOB (the rest are in R2)
         created INTEGER NOT NULL);       -- written, or last confirmed present to a client
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v);
       CREATE TABLE IF NOT EXISTS jobs (name TEXT PRIMARY KEY, due INTEGER NOT NULL, state TEXT NOT NULL);`);
@@ -129,6 +135,7 @@ export class Account extends DurableObject<Env> {
    * caller must now put in R2 and confirm with `storedMany`.
    */
   accept(objs: { sha: string; kind: Kind; size: number; bytes?: ArrayBuffer }[]): { ok: boolean; put: string[] } {
+    // A small blob comes with its bytes (`inlined`): kept here, not in R2.
     const have = new Map<string, number>();
     for (let i = 0; i < objs.length; i += 90) {
       const part = objs.slice(i, i + 90).map((o) => o.sha);
@@ -139,12 +146,14 @@ export class Account extends DurableObject<Env> {
     if (adding && this.used() + adding > this.quota()) return { ok: false, put: [] };
     const t = Date.now();
     for (const o of fresh) {
-      if (o.kind === "blob") this.sql.exec("INSERT INTO objects (sha, kind, size, state, created) VALUES (?, 'blob', ?, 0, ?)", o.sha, o.size, t);
+      if (o.kind === "blob" && !o.bytes) this.sql.exec("INSERT INTO objects (sha, kind, size, state, created) VALUES (?, 'blob', ?, 0, ?)", o.sha, o.size, t);
       else this.sql.exec("INSERT INTO objects (sha, kind, size, state, bytes, created) VALUES (?, ?, ?, 1, ?, ?)", o.sha, o.kind, o.size, o.bytes!, t);
     }
+    // A small blob reserved before but never confirmed (an upload cut short) is kept here now.
+    for (const o of objs) if (o.kind === "blob" && o.bytes && have.get(o.sha) === 0) this.sql.exec("UPDATE objects SET state = 1, bytes = ? WHERE sha = ?", o.bytes, o.sha);
     this.touch([...have.keys()]);
-    // Blobs reserved before but never confirmed (an upload cut short) are put again.
-    return { ok: true, put: objs.filter((o) => o.kind === "blob" && have.get(o.sha) !== 1).map((o) => o.sha) };
+    // Blobs for R2 reserved before but never confirmed are put again.
+    return { ok: true, put: objs.filter((o) => o.kind === "blob" && !o.bytes && have.get(o.sha) !== 1).map((o) => o.sha) };
   }
 
   storedMany(shas: string[]) { for (const s of shas) this.stored(s); }
@@ -171,7 +180,7 @@ export class Account extends DurableObject<Env> {
   }
 
   small(sha: string, kind: Kind): Uint8Array | null {
-    const r = this.sql.exec("SELECT bytes FROM objects WHERE sha = ? AND kind = ? AND state = 1", sha, kind).toArray()[0];
+    const r = this.sql.exec("SELECT bytes FROM objects WHERE sha = ? AND kind = ? AND state = 1 AND bytes IS NOT NULL", sha, kind).toArray()[0];
     return r ? new Uint8Array(r.bytes as ArrayBuffer) : null;
   }
 
@@ -219,7 +228,7 @@ export class Account extends DurableObject<Env> {
       const changes = d.map(([path, , after]) => ({ path, sha: after?.sha ?? null, size: after?.size ?? 0 }));
       let bytes = 0, files = 0;
       for (const [, before, after] of d) { bytes += (after?.size ?? 0) - (before?.size ?? 0); files += (after ? 1 : 0) - (before ? 1 : 0); }
-      this.set("dirty", 1);
+      if (this.get("dirty") !== 1) this.set("dirty", 1);   // a read, not a row written, on every commit after the first
       // A lot removed (a folder's pictures, the 回收站 emptied): current files and history show it within minutes.
       if (user && bytes < -BIG_REMOVAL) await this.scheduleGc(user, 10 * 60_000);
       return { ok: true, time: c.time, device_name: c.device_name, message: c.message, parent: c.parent, changes, bytes, files };
@@ -304,17 +313,27 @@ export class Account extends DurableObject<Env> {
 
   /**
    * A token bucket per account: holds `capacity`, refills `capacity` every
-   * `periodMs`. False when `name` is spent for now.
+   * `periodMs`. False when `name` is spent for now. Kept in memory and written to `meta` at most
+   * once a minute: every request takes from one, and a row per request was the most a commit
+   * wrote (history-and-sync.md §1.3). An object put away after a quiet spell picks up the
+   * written state, so a restart gives back at most a minute's worth.
    */
   take(name: string, cost: number, capacity: number, periodMs: number): boolean {
     const t = Date.now();
-    const b = (this.get(`bucket:${name}`) as string | null)?.split(":").map(Number) ?? [capacity, t];
-    let [tokens, at] = b;
-    tokens = Math.min(capacity, tokens + ((t - at) / periodMs) * capacity);
-    if (tokens < cost) { this.set(`bucket:${name}`, `${tokens}:${t}`); return false; }
-    this.set(`bucket:${name}`, `${tokens - cost}:${t}`);
-    return true;
+    let b = this.buckets.get(name);
+    if (!b) {
+      const [tokens, at] = (this.get(`bucket:${name}`) as string | null)?.split(":").map(Number) ?? [capacity, t];
+      b = { tokens, at, saved: t };
+      this.buckets.set(name, b);
+    }
+    b.tokens = Math.min(capacity, b.tokens + ((t - b.at) / periodMs) * capacity);
+    b.at = t;
+    const ok = b.tokens >= cost;
+    if (ok) b.tokens -= cost;
+    if (t - b.saved >= 60_000) { this.set(`bucket:${name}`, `${b.tokens}:${t}`); b.saved = t; }
+    return ok;
   }
+  private buckets = new Map<string, { tokens: number; at: number; saved: number }>();
 
   // ---- Jobs: one alarm, several kinds of work, one step per alarm. ----
 
@@ -340,7 +359,11 @@ export class Account extends DurableObject<Env> {
     if (this.gone) return;
     const r = this.sql.exec("SELECT MIN(due) AS due FROM jobs").one().due as number | null;
     if (r === null) await this.ctx.storage.deleteAlarm();
-    else await this.ctx.storage.setAlarm(Math.max(r, Date.now()));
+    else {
+      // Every commit of a new account asks (the first older version's collection): the alarm is written only when it moves.
+      const at = Math.max(r, Date.now());
+      if ((await this.ctx.storage.getAlarm()) !== at || r < Date.now()) await this.ctx.storage.setAlarm(at);
+    }
   }
 
   /**
@@ -359,6 +382,13 @@ export class Account extends DurableObject<Env> {
     if (!j) this.putJob("gc", due, { phase: "start" });
     else if (j.state.phase === "start" && j.due > due) this.putJob("gc", due, j.state);
     await this.schedule();
+  }
+
+  /** Versions of files in library `lib` whose history was cleared by file: collections pass over them in older commits. */
+  forget(lib: string, entries: { path: string; sha: string }[]) {
+    if (this.gone) return;
+    const t = Date.now();
+    for (const e of entries) this.sql.exec("INSERT OR REPLACE INTO gc_forget (lib, path, sha, at) VALUES (?, ?, ?, ?)", lib, e.path, e.sha, t);
   }
 
   /** Deleting the account (§5.5): everything else stops; idempotent. */

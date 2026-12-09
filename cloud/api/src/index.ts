@@ -6,12 +6,14 @@
 // accounts' Durable Objects; the `Internal` entrypoint serves the web Worker.
 
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { P, decodeBatch, decodeFramed, encodeBatch, encodeFramed, type Changes, type ChangesFrom, type DeleteAccount, type Head, type HistoryOf, type LinkSignIn, type MoveHead, type NewExport, type NewLibrary, type Push, type RenameLibrary, type Restore, type Shas } from "../../shared/api";
+import { P, decodeBatch, decodeFramed, encodeBatch, encodeFramed, type ChangesFrom, type DeleteAccount, type Head, type HistoryOf, type LinkSignIn, type MoveHead, type NewExport, type NewLibrary, type Push, type RenameLibrary, type Restore, type Shas, type ClearHistory } from "../../shared/api";
 import { isKind, isSha, objectSha, type Kind } from "../../shared/objects";
 import { authenticate, emailStart, link, signIn, signInApple, signInEmail, unlink, type Who } from "./auth";
 import type { Env } from "./env";
 import { ApiError, body, errorResponse, fail, json, newId, now } from "./http";
+import { INLINE_BLOB } from "./account";
 import { blobKey } from "./jobs";
+import { pull } from "./pull";
 import type { Moved } from "./library";
 import * as ops from "./ops";
 import { zoneOf, type Zone } from "./zip";
@@ -143,6 +145,13 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   return fail("not_found", `no route ${m} ${url.pathname}`);
 }
 
+/** A body some callers leave out (older apps' 清除历史版本): empty is `{}`. */
+async function optionalBody<T extends object>(req: Request): Promise<T> {
+  const text = await req.text();
+  if (!text.trim()) return {} as T;
+  try { return JSON.parse(text) as T; } catch { return fail("bad_request", "the body isn't JSON"); }
+}
+
 function checkShas(shas: unknown): string[] {
   if (!Array.isArray(shas) || shas.length > P.max_shas_per_request || !shas.every(isSha)) fail("bad_request", `shas: up to ${P.max_shas_per_request} ids`);
   return shas as string[];
@@ -165,7 +174,8 @@ async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who
     return json(ops.library({ ...row, name }));
   }
   if (m === "DELETE" && r === "") { await ops.deleteLibrary(env, who.user, id); return json({}); }
-  if (m === "POST" && r === "history/clear") return json(await ops.clearHistory(env, who.user, id));
+  if (m === "POST" && r === "history/clear") return json(await ops.clearHistory(env, who.user, id, await optionalBody<ClearHistory>(req)));
+  if (m === "GET" && r === "space/files") return json(await ops.spaceFiles(env, id, url.searchParams));
   if (m === "GET" && r === "head") return json(await lib.head());
   if (m === "POST" && r === "head") {
     const b = await body<MoveHead>(req);
@@ -244,7 +254,7 @@ async function putObject(req: Request, env: Env, who: Who, account: AccountStub,
   if (bytes.length > P.max_request_bytes) fail("too_large", "an object is at most 32 MB");
   if ((await objectSha(kind as Kind, bytes)) !== sha) fail("bad_object", "the object doesn't match its id");
   if (!(await account.take("upload", bytes.length, P.upload_bytes_per_hour, 3_600_000))) fail("rate_limited", "uploading too much at once", { retry_after: 60 });
-  if (kind === "blob") {
+  if (kind === "blob" && bytes.length > INLINE_BLOB) {
     if (!(await account.reserve(sha, bytes.length))) fail("quota_exceeded", "the account's space is full");
     try { await env.OBJECTS.put(blobKey(who.user, sha), bytes); }
     catch (e) { await account.release(sha); throw e; }
@@ -259,11 +269,9 @@ async function putObject(req: Request, env: Env, who: Who, account: AccountStub,
 
 async function getObject(req: Request, env: Env, who: Who, account: AccountStub, sha: string): Promise<Response> {
   if (!isSha(sha)) fail("bad_request", "an object id");
-  const hint = req.headers.get(P.headers.object);
-  if (hint !== "blob") {
-    const [hit] = await account.getSmall([sha]);
-    if (hit) return new Response(hit.bytes, { headers: { [P.headers.object]: hit.kind, "Content-Type": "application/octet-stream", "Cache-Control": "private, max-age=31536000, immutable" } });
-  }
+  // Trees, commits, chunk lists and small blobs are in the account; bigger blobs in R2.
+  const [hit] = await account.getSmall([sha]);
+  if (hit) return new Response(hit.bytes, { headers: { [P.headers.object]: hit.kind, "Content-Type": "application/octet-stream", "Cache-Control": "private, max-age=31536000, immutable" } });
   const o = await env.OBJECTS.get(blobKey(who.user, sha));
   if (!o) fail("not_found", "no such object");
   return new Response(o!.body, { headers: { [P.headers.object]: "blob", "Content-Type": "application/octet-stream", "Cache-Control": "private, max-age=31536000, immutable" } });
@@ -331,7 +339,7 @@ async function store(env: Env, who: Who, account: AccountStub, objs: [string, Ki
   }
   if (!objs.length) return;
   if (!(await account.take("upload", size, P.upload_bytes_per_hour, 3_600_000))) fail("rate_limited", "uploading too much at once", { retry_after: 60 });
-  const r = await account.accept(objs.map(([sha, kind, b]) => ({ sha, kind, size: b.length, ...(kind === "blob" ? {} : { bytes: b.slice().buffer as ArrayBuffer }) })));
+  const r = await account.accept(objs.map(([sha, kind, b]) => ({ sha, kind, size: b.length, ...(kind === "blob" && b.length > INLINE_BLOB ? {} : { bytes: b.slice().buffer as ArrayBuffer }) })));
   if (!r.ok) fail("quota_exceeded", "the account's space is full");
   const blobs = new Map(objs.map(([s, , b]) => [s, b]));
   await Promise.all(r.put.map((s) => env.OBJECTS.put(blobKey(who.user, s), blobs.get(s)!)));
@@ -346,24 +354,5 @@ async function store(env: Env, who: Who, account: AccountStub, objs: [string, Ki
  * Chunked files are never inlined.
  */
 async function changes(env: Env, who: Who, account: AccountStub, head: Head, from: string | null, to: string | null | undefined, budget: number): Promise<Response> {
-  const target = to === undefined ? head.commit : to;
-  const got = from === target ? { changes: [], objects: [] } : await account.changes(from, target);
-  const list = got.changes;
-  // The new commit and its new trees first, then contents.
-  const out: [string, Kind, Uint8Array][] = got.objects.map((o) => [o.sha, o.kind, new Uint8Array(o.bytes)]);
-  if (list) {
-    const want = new Map<string, number>();
-    for (const c of list) if (c.sha && !c.chunks && c.size <= budget) want.set(c.sha, c.size);
-    let size = 0, reads = 0;
-    for (const [sha, n] of [...want].sort((a, b) => a[1] - b[1])) {
-      if (size + n > budget || ++reads > 32) break;
-      const o = await env.OBJECTS.get(blobKey(who.user, sha));
-      if (!o) continue;
-      const b = new Uint8Array(await o.arrayBuffer());
-      size += b.length;
-      out.push([sha, "blob", b]);
-    }
-  }
-  const answer: Changes = { head, to: target, changes: list };
-  return new Response(encodeFramed(answer, out), { headers: { "Content-Type": "application/octet-stream" } });
+  return new Response(await pull(env, who.user, account, head, from, to, budget), { headers: { "Content-Type": "application/octet-stream" } });
 }

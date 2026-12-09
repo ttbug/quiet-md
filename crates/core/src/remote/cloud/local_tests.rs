@@ -1047,3 +1047,95 @@ fn a_big_first_upload_keeps_the_bases_merges_need() {
     assert!(synced(&a.state()));
     assert_eq!(a.files()["n07.md"], "# 第 7 篇\n\n第一段，Mac 改的\n\n第二段，PC 改的\n");
 }
+
+/// A service from before 云端空间's lists (2026-12-09, or a self-hosted one not updated): no `types` in its
+/// space, no route for the lists, and a history/clear that clears everything whatever the body says.
+struct OldService { cleared: std::sync::Mutex<Vec<Option<Vec<u8>>>> }
+
+impl Http for OldService {
+    fn send(&self, req: Request) -> Result<crate::remote::Response> {
+        let ok = |b: &str| Ok(crate::remote::Response { status: 200, headers: vec![], body: b.as_bytes().to_vec() });
+        let space = r#"{"usage":{"current":10,"history":5,"quota":100},"libraries":[{"id":"l","name":"Notes","current":{"bytes":10,"files":1},"kinds":{"documents":{"bytes":10,"files":1},"attachments":{"bytes":0,"files":0},"trash":{"bytes":0,"files":0},"other":{"bytes":0,"files":0}},"history":{"bytes":5,"files":2}}]}"#;
+        let path = req.url.split("://").nth(1).and_then(|u| u.find('/').map(|i| &u[i..])).unwrap_or("").split('?').next().unwrap_or("").to_string();
+        match (req.method.as_str(), path.as_str()) {
+            ("GET", "/v1/me/space") => ok(space),
+            ("POST", "/v1/libraries/l/history/clear") => { self.cleared.lock().unwrap().push(req.body.clone()); ok(space) }
+            (m, p) => Ok(crate::remote::Response { status: 404, headers: vec![], body: format!(r#"{{"error":{{"code":"not_found","message":"no route {m} {p}"}}}}"#).into_bytes() }),
+        }
+    }
+}
+
+/// The app ahead of its service: what the service can't do yet reads as unsupported, not as an error to show,
+/// and nothing that would clear more than asked reaches it; what it could do before still works.
+#[test]
+fn an_older_service_is_asked_only_what_it_can_do() {
+    let old = Arc::new(OldService { cleared: Default::default() });
+    let api = Api { http: old.clone(), base: "https://old.test".into(), token: Some("t".into()), app: "test".into() };
+    let sp = api.space().unwrap();
+    assert!(!sp.libraries[0].types.known);
+    let e = api.space_files("l", api::SpaceList::Files, None, api::SpaceSort::Size, 0, 8).unwrap_err();
+    assert!(api::unsupported(&e), "{e}");
+    // clearing by file, time, deleted files or .quiet would clear it all there: refused before it is sent
+    for what in [api::ClearHistory { deleted: true, ..Default::default() }, api::ClearHistory { before: Some(1), ..Default::default() }, api::ClearHistory { paths: vec!["a.md".into()], ..Default::default() }] {
+        assert!(api::unsupported(&api.clear("l", &what).unwrap_err()));
+    }
+    assert!(old.cleared.lock().unwrap().is_empty());
+    // 清除全部历史版本 is the old request, and goes through
+    api.clear_history("l").unwrap();
+    assert_eq!(*old.cleared.lock().unwrap(), vec![None]);
+}
+
+/// Sync turned on while the cloud has a folder of the same name, nobody asked (local::recognize): the same
+/// folder by its marker, joined whatever the files; one that holds mostly the same files, joined; another,
+/// uploaded as `Notes (2)`. 和云端那个分开 (`Some("")`) sends a joined one up again as a new folder.
+#[test]
+fn a_folder_of_the_same_name_is_recognized_or_uploaded_apart() {
+    let cloud = Arc::new(FakeCloud::new());
+    let a = Pc::new(&cloud, "Mac");
+    a.write(".quiet/format.json", r#"{"format":6,"id":"f-1"}"#);
+    for i in 0..5 { a.write(&format!("n{i}.md"), &format!("note {i}")) }
+    let lib = a.on(None).library;
+    a.sync().unwrap();
+    // 1. the same folder (its marker), here with other files: joined, the two put together
+    let b = Pc::new(&cloud, "Preview");
+    b.write(".quiet/format.json", r#"{"format":6,"id":"f-1"}"#);
+    b.write("only-here.md", "new");
+    let l = b.on(None);
+    assert_eq!((l.library.as_str(), l.merge), (lib.as_str(), true));
+    assert!(synced(&b.state()));
+    assert!(b.files().contains_key("n0.md") && b.files().contains_key("only-here.md"), "{:?}", b.files().keys());
+    // 2. no marker, mostly the same files (a copy, one changed): joined
+    let c = Pc::new(&cloud, "Air");
+    for i in 0..5 { c.write(&format!("n{i}.md"), &format!("note {i}")) }
+    c.write("n4.md", "changed");
+    assert_eq!(c.on(None).library, lib);
+    // 3. a few in common only (two of seven): another folder, uploaded as Notes (2)
+    let d = Pc::new(&cloud, "PC");
+    for i in 0..2 { d.write(&format!("n{i}.md"), &format!("note {i}")) }
+    for i in 0..5 { d.write(&format!("other{i}.md"), "x") }
+    let dl = d.on(None).library;
+    assert_ne!(dl, lib);
+    let names: Vec<String> = a.api().libraries().unwrap().into_iter().map(|l| l.name).collect();
+    assert!(names.contains(&"Notes".to_string()) && names.contains(&"Notes (2)".to_string()), "{names:?}");
+    // 和云端那个分开: off, then up again as a new one; the cloud's stays
+    turn_off(&b.home, "k").unwrap();
+    let apart = b.on(Some(""));
+    assert!(apart.library != lib && apart.library != dl && !apart.merge);
+    assert!(a.api().libraries().unwrap().iter().any(|l| l.name == "Notes (3)"));
+}
+
+#[test]
+fn folders_alike_by_most_of_their_files() {
+    let t = temp("alike");
+    let f = Dir(t.clone());
+    for i in 0..10 { f.write(&format!("{i}.md"), format!("n{i}").as_bytes()).unwrap() }
+    let own = f.list().unwrap();
+    let own: Vec<&Local> = own.iter().collect();
+    let entry = |i: usize, s: &str| Entry { path: format!("{i}.md"), sha: crate::sync_base::blob_sha(s.as_bytes()), size: s.len() as u64 };
+    let tree = |same: usize, extra: usize| (0..same).map(|i| entry(i, &format!("n{i}"))).chain((same..10).map(|i| entry(i, "zz"))).chain((10..10 + extra).map(|i| entry(i, "e"))).collect::<Vec<_>>();
+    assert!(alike(&t, &own, &tree(6, 0)));
+    assert!(!alike(&t, &own, &tree(5, 0)));
+    // the larger side counts: 6 of 10 here, but the cloud's has 15
+    assert!(!alike(&t, &own, &tree(6, 5)));
+    assert!(alike(&t, &own, &tree(10, 6)));
+}

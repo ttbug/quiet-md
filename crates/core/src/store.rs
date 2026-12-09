@@ -534,7 +534,7 @@ struct PendingView {
 }
 
 impl Drop for Store {
-    fn drop(&mut self) { let _ = self.flush_view_state(); }
+    fn drop(&mut self) { let _ = self.flush_view_state(); crate::writers::flush(&self.top_dir); }
 }
 
 /// How far a `list_with` on another thread has got: documents gone through
@@ -605,10 +605,14 @@ fn parsed_cache_path(root: &Path, key: &str) -> PathBuf {
 /// (builds tested side by side), so this is a short mutex, not a
 /// single-instance guard. Released when the write is done.
 /// Empty: the lock a batch already holds.
-struct WriteLock(Vec<crate::vfs::File>);
+/// The lock files held, and the library whose writes are noted when it goes (`writers::flush`: one batch a lock).
+struct WriteLock(Vec<crate::vfs::File>, Option<PathBuf>);
 
 impl Drop for WriteLock {
-    fn drop(&mut self) { for f in self.0.iter().rev() { let _ = f.unlock(); } }
+    fn drop(&mut self) {
+        for f in self.0.iter().rev() { let _ = f.unlock(); }
+        if let Some(dir) = &self.1 { crate::writers::flush(dir) }
+    }
 }
 
 /// `path` opened (made if missing) and locked, waiting for whoever holds it.
@@ -834,7 +838,7 @@ pub(crate) enum Flush {
 
 /// `file.sync_all()`, or with `Flush::Ordered` the barrier where the system has one.
 pub(crate) fn sync_file(file: &crate::vfs::File, flush: Flush) -> std::io::Result<()> {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(all(target_vendor = "apple", not(test)))]
     if flush == Flush::Ordered {
         use std::os::fd::AsRawFd;
         unsafe extern "C" { fn fcntl(fd: i32, cmd: i32, ...) -> i32; }
@@ -843,9 +847,9 @@ pub(crate) fn sync_file(file: &crate::vfs::File, flush: Flush) -> std::io::Resul
         if unsafe { fcntl(file.as_raw_fd(), F_BARRIERFSYNC) } == 0 { return Ok(()) }
         // A file system without barriers: the full sync below.
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(any(not(target_vendor = "apple"), test))]
     let _ = flush;
-    file.sync_all()
+    crate::vfs::sync_all(file)
 }
 
 /// `write_atomic`; without `sync_dir` the folder's entry is left for the
@@ -1674,6 +1678,13 @@ impl Store {
         v
     }
 
+    /// Note who writes this library's files (`writers`), from its first write on.
+    fn noting(&self) -> Option<PathBuf> {
+        if self.flat { return None }
+        if !crate::writers::watching(&self.top_dir) { crate::writers::watch(&self.top_dir, &self.library_id()); }
+        Some(self.top_dir.clone())
+    }
+
     /// The library's own id (`format.json`); empty in the old flat layout.
     pub fn library_id(&self) -> String { reread::<FormatMarker>(&self.internal().join("format.json")).map(|m| m.id).unwrap_or_default() }
 
@@ -1851,7 +1862,7 @@ impl Store {
     /// FORMAT 4 → 5 under the locks a FORMAT 4 write takes: a copy opening
     /// the top-level folder at the same time waits, then finds it done.
     fn upgrade_meta(root: &Path, me: &Device, warnings: &mut Vec<String>) -> Result<()> {
-        let _locks = WriteLock(vec![lock_file(&lock_path_at(root))?, lock_file(&root.join(INTERNAL).join(".lock"))?]);
+        let _locks = WriteLock(vec![lock_file(&lock_path_at(root))?, lock_file(&root.join(INTERNAL).join(".lock"))?], None);
         if Self::format_at(root) < 5 { meta::upgrade(root, me, warnings)?; }
         if Self::format_at(root) == 5 && Self::newest() >= 6 { meta::upgrade6(root, me, warnings)?; }
         Ok(())
@@ -1861,7 +1872,7 @@ impl Store {
     /// file (as the development builds wrote it) to shards (sync.md 3.3).
     fn tend_meta(root: &Path, me: &Device, key: &str, warnings: &mut Vec<String>) -> Result<()> {
         if !meta::needs_shards(root, &me.id) { return Ok(()) }
-        let _lock = WriteLock(vec![lock_file(&lock_path_at(root))?]);
+        let _lock = WriteLock(vec![lock_file(&lock_path_at(root))?], None);
         if meta::to_shards(root, me, warnings)? {
             let mut here = meta::Here::read(root, key, &me.id);
             here.converted = meta::now_ms();
@@ -1874,7 +1885,7 @@ impl Store {
     /// device's shards cleaned, and its `.single` copy removed once 30 days
     /// are up. About 30 ms for 15,000 entries, so `list` does it, not opening.
     fn clean_meta(&mut self) -> Result<()> {
-        let _lock = WriteLock(self.lock_files(self.v5)?);
+        let _lock = WriteLock(self.lock_files(self.v5)?, None);
         meta::clean_all(&self.top_dir, &self.me, &mut self.warnings)?;
         meta::tend_single(&self.top_dir, &self.me.id, &mut self.here)?;
         self.here.cleaned = meta::now_ms();
@@ -2607,9 +2618,9 @@ impl Store {
     fn begin_write(&mut self) -> Result<WriteLock> {
         self.writes.set(self.writes.get() + 1);
         // Inside a batch the lock is held and memory is what the disk will be.
-        if self.batch.lock.is_some() { return Ok(WriteLock(vec![])); }
+        if self.batch.lock.is_some() { return Ok(WriteLock(vec![], None)); }
         crate::vfs::create_dir_all(self.internal())?;
-        let lock = WriteLock(self.lock_files(self.v5)?);
+        let lock = WriteLock(self.lock_files(self.v5)?, self.noting());
         // Another copy moved it to the new layout meanwhile: nothing more is written here.
         anyhow::ensure!(!self.flat || !self.top_dir.join(INTERNAL).join("format.json").fs_exists(), "文档库已升级到新格式，请重新打开 Quiet");
         let marker: FormatMarker = serde_json::from_slice(&crate::vfs::read(self.internal().join("format.json"))?)?;
@@ -2732,7 +2743,7 @@ impl Store {
         let mut r: Result<()> = Ok(());
         #[cfg(unix)]
         for dir in self.batch.dirs.take() {
-            if let Err(e) = crate::vfs::File::open(&dir).and_then(|f| f.sync_all()) { r = Err(e.into()); }
+            if let Err(e) = crate::vfs::File::open(&dir).and_then(|f| crate::vfs::sync_all(&f)) { r = Err(e.into()); }
         }
         #[cfg(not(unix))]
         self.batch.dirs.take();
@@ -3034,7 +3045,7 @@ impl Store {
             }
         }
         #[cfg(unix)]
-        for dir in &synced { crate::vfs::File::open(dir).and_then(|f| f.sync_all())?; }
+        for dir in &synced { crate::vfs::File::open(dir).and_then(|f| crate::vfs::sync_all(&f))?; }
         #[cfg(not(unix))]
         drop(synced);
         if kept { crate::versions::fit_budget(&self.history_base()); }
@@ -3648,16 +3659,11 @@ impl Store {
     pub fn save_editor_since(&mut self, id: &str, doc: &Document, since: Option<web_time::SystemTime>) -> Result<Meta> {
         let _ = since;
         let _lock = self.begin_write()?;
-        // an agent's save is remembered by file, so a page open in Quiet names who changed it (`outside_author`)
-        #[cfg(not(target_family = "wasm"))]
-        if crate::provenance::actor().kind.is_agent() && let Some(rel) = self.index.get(id).map(|m| m.rel.clone()) {
-            crate::git_history::note_writer(&self.library_id(), &rel, &crate::git_history::author_of(&crate::provenance::actor()));
-        }
         // Changed outside since the editor read it (an agent, a script, another app): neither side
         // is written over. The two are merged by block (`merge::merge3`, the read text the base);
         // where both changed the same blocks the editor's stay and a conflict record keeps theirs
         // for the bar (用对方的 / 都保留); the text on disk is kept as a version, as is the base.
-        // The editor takes up the merge from `take_outside_merge`. docs/design/agent-safety-net.md.
+        // The editor takes up the merge from `take_outside_merge`.
         if let Some(meta) = self.merge_outside(id, doc)? { return Ok(meta) }
         if !self.is_markdown(id) { return self.save_now(id, doc) }
         let disk = self.read_doc_text(id)?;
@@ -3692,17 +3698,11 @@ impl Store {
         Ok(Some(meta))
     }
 
-    /// Who changed `id` outside: the author of the folder's latest Git commit of it when that is
-    /// not the user (an agent's round), else 「另一个程序」.
+    /// Who changed `id` outside: the agent that last saved it through the CLI or MCP
+    /// (`writers`), else 「另一个程序」.
     fn outside_author(&self, id: &str) -> String {
         #[cfg(not(target_family = "wasm"))]
-        if let (Some(rel), lib) = (self.index.get(id).map(|m| m.rel.clone()), self.library_id())
-            && !lib.is_empty()
-            && let Ok(Some(h)) = crate::git_history::History::open(&self.top_dir, &lib)
-            && let Ok(log) = h.log(1, Some(&rel))
-            && let Some(c) = log.first().filter(|c| c.author != "你") { return c.author.clone() }
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(rel) = self.index.get(id).map(|m| m.rel.clone()) && let Some(who) = crate::git_history::last_writer(&self.library_id(), &rel) { return who }
+        if let Some(rel) = self.index.get(id).map(|m| m.rel.clone()) && let Some(who) = crate::writers::last_writer(&self.library_id(), &rel) { return who }
         let _ = id;
         "另一个程序".into()
     }
@@ -4645,7 +4645,7 @@ impl Store {
             for id in was.scroll_top.keys() { if !s.scroll_top.contains_key(id) { changes.push((id.clone(), "scroll".into(), serde_json::Value::Null)); } }
             if changes.is_empty() { return Ok(()) }
             // Not inside `begin_write`: the lock is taken here, so two copies never write this device's file at once.
-            let _lock = if self.batch.lock.is_some() { WriteLock(vec![]) } else { WriteLock(self.lock_files(true)?) };
+            let _lock = if self.batch.lock.is_some() { WriteLock(vec![], None) } else { WriteLock(self.lock_files(true)?, self.noting()) };
             meta::commit_over(&self.top_dir, &self.me, &self.clock, &mut self.merged.borrow_mut(), changes, &mut vec![])?;
             return Ok(())
         }
@@ -5752,7 +5752,7 @@ mod tests {
         assert!(s.refresh_external(&id).unwrap().is_none());
     }
 
-    /// #497 and the agent safety net: a change on disk the editor never took in (made before or
+    /// #497: a change on disk the editor never took in (made before or
     /// while it was edited) is never written over: the two are merged, both kept.
     #[test]
     fn markdown_editor_keeps_a_change_it_never_took_in() {
@@ -5798,6 +5798,57 @@ mod tests {
         assert!(records[0].1.regions[0].theirs.contains("Agent 改的第一段"));
         assert!(s.versions(&id).iter().any(|v| s.version_text(&id, &v.name).is_ok_and(|t| t.contains("Agent 改的第一段"))), "their text is a version too");
         for (f, _) in records { crate::remote::cloud::conflict::resolve(&f).unwrap(); }
+    }
+
+    /// An agent (the CLI, which remembers itself as the file's last writer) changes a page open in
+    /// Quiet. Another paragraph: the save merges it in quietly, no conflict record. The same
+    /// paragraph: a record named after the agent, whose three picks (保留我的 / 用它的 / 都保留)
+    /// each put the file right. None of this needs a Git history.
+    #[test]
+    fn an_agents_change_merges_or_raises_a_bar_named_after_it() {
+        use crate::remote::cloud::conflict::{self, Pick};
+        let lib = Lib::new("outside-agent");
+        let mut s = lib.open();
+        let id = s.create_from(&Document { title: crate::model::RichText::plain("周报"), blocks: vec![crate::model::Block::text("第一段"), crate::model::Block::text("第二段")], ..Default::default() }).unwrap();
+        let path = s.path(&id);
+        let (rel, lib_id) = (s.index[&id].rel.clone(), s.library_id());
+        let agent_writes = |from: &str, to: &str| {
+            let disk = crate::vfs::read_to_string(&path).unwrap().replace(from, to);
+            crate::writers::unrecorded(|| crate::vfs::write(&path, &disk)).unwrap();
+            crate::writers::note(&lib_id, &rel, "Claude Code");
+        };
+        // another paragraph: merged, no bar
+        let mut editor = s.load_for_edit(&id, false).unwrap();
+        agent_writes("第二段", "Agent 改的第二段");
+        editor.blocks[0] = crate::model::Block::text("我改的第一段");
+        s.save_editor(&id, &editor).unwrap();
+        let text = crate::vfs::read_to_string(&path).unwrap();
+        assert!(text.contains("我改的第一段") && text.contains("Agent 改的第二段"), "{text}");
+        let m = s.take_outside_merge(&id).unwrap();
+        assert_eq!((m.conflicts, m.by.as_str()), (0, "Claude Code"));
+        assert!(conflict::load(&local_data_dir(), s.key(), &rel).is_empty(), "a clean merge leaves no record");
+        // the same paragraph, once for each pick
+        for (round, pick) in [Pick::Mine, Pick::Theirs, Pick::Both].into_iter().enumerate() {
+            let (mine, theirs) = (format!("我第 {round} 次改的第一段"), format!("Agent 第 {round} 次改的第一段"));
+            let mut editor = s.load_for_edit(&id, false).unwrap();
+            let now = editor.blocks[0].text.text.clone();
+            agent_writes(&now, &theirs);
+            editor.blocks[0] = crate::model::Block::text(&mine);
+            s.save_editor(&id, &editor).unwrap();
+            let m = s.take_outside_merge(&id).unwrap();
+            assert_eq!((m.conflicts, m.by.as_str()), (1, "Claude Code"), "{pick:?}");
+            let records = conflict::load(&local_data_dir(), s.key(), &rel);
+            assert_eq!(records.len(), 1);
+            let (file, c) = &records[0];
+            assert!(c.outside && c.theirs_device == "Claude Code");
+            let current = crate::vfs::read(&path).unwrap();
+            // 保留我的 leaves the file as the save wrote it
+            let picked = String::from_utf8(conflict::apply(&current, c, pick).unwrap_or(current)).unwrap();
+            assert_eq!((picked.contains(&mine), picked.contains(&theirs)), match pick { Pick::Mine => (true, false), Pick::Theirs => (false, true), Pick::Both => (true, true) }, "{pick:?}: {picked}");
+            assert!(picked.contains("Agent 改的第二段"), "the clean part stays: {picked}");
+            if pick != Pick::Mine { crate::vfs::write(&path, &picked).unwrap(); assert!(s.refresh_external(&id).unwrap().is_some()); }
+            conflict::resolve(file).unwrap();
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::fail::{Fail, R, fail};
 
 const PLATFORM: &str = "cli";
 
-fn err(e: Error) -> Fail {
+pub(crate) fn err(e: Error) -> Fail {
     match e {
         Error::Auth(m) if m == api::CLOSED_BETA => fail("closed_beta", m).hint("sign in with another Google account, or ask to join the beta"),
         Error::Auth(m) => fail("signed_out", format!("not signed in: {m}")).hint("`quiet sync login` signs in"),
@@ -33,10 +33,10 @@ fn err(e: Error) -> Fail {
 
 fn http(home: &Home) -> std::sync::Arc<dyn fdl_core::remote::Http + Send + Sync> { local::http_for(&home.base, None) }
 
-fn api(home: &Home) -> Api { home.api(http(home), PLATFORM) }
+pub(crate) fn api(home: &Home) -> Api { home.api(http(home), PLATFORM) }
 
 /// The session's run, or "sign in".
-fn run(home: &Home) -> R<Run<'_>> {
+pub(crate) fn run(home: &Home) -> R<Run<'_>> {
     let c = home.load();
     let (Some(token), Some(user)) = (home.token(), c.user) else { return Err(fail("signed_out", "not signed in to Quiet's cloud").hint("`quiet sync login` signs in")) };
     if c.expired { return Err(fail("signed_out", format!("the sign-in of {} ran out", user.email)).hint("`quiet sync login` signs in again")) }
@@ -49,7 +49,7 @@ fn noting(home: &Home, e: Error) -> Fail {
     err(e)
 }
 
-fn name_of(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()) }
+pub(crate) fn name_of(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()) }
 
 /// The top-level folder `spec` names: its name, path or key.
 fn top(spec: &str) -> R<TopFolderEntry> {
@@ -110,7 +110,7 @@ fn ago(ms: u64) -> String {
 fn size(b: u64) -> String { if b >= 1 << 30 { format!("{:.1} GB", b as f64 / (1u64 << 30) as f64) } else { format!("{:.1} MB", b as f64 / (1u64 << 20) as f64) } }
 
 /// One sync of a linked folder, its progress on stderr; the status it leaves is kept for the app and `status`.
-fn sync_one(run: &Run, link: &Link, out: &mut String) -> R<SyncState> {
+pub(crate) fn sync_one(run: &Run, link: &Link, out: &mut String) -> R<SyncState> {
     let last = std::cell::Cell::new(0u64);
     let progress = |p: Phase, done: u64, total: u64, _: Option<(u64, u64)>| if total > 0 && done != last.get() { last.set(done); eprintln!("{} {done}/{total}", if p == Phase::FirstDownload { "downloading" } else { "uploading" }) };
     let r = local::sync_folder(run, link, &|| false, &progress);
@@ -302,9 +302,12 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
                 };
                 states.insert(k, json!(st));
             }
+            let keys: Vec<String> = states.keys().cloned().collect();
+            if !json_out { crate::history::mirror_after_sync(&home, &keys, &mut text); }
             *out += &if json_out { format!("{}\n", Value::Object(states)) } else { text };
             Ok(())
         }
+        "mirror" => crate::history::mirror(&home, a, out),
         "list-remote" | "ls" => {
             run(&home)?;
             let libs = api(&home).libraries().map_err(|e| noting(&home, e))?;
@@ -391,13 +394,126 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
             if json_out { *out += &format!("{}\n", json!({ "exported": done })); }
             Ok(())
         }
+        "space" => {
+            run(&home)?;
+            space(&home, a, json_out, out)
+        }
         x => Err(fail("usage", format!("unknown sync command {x:?}")).hint("`quiet help sync` lists them")),
     }
 }
 
 
+/// `quiet sync space …` (docs/design/cloud-space.md): the account's space and each folder's share; one folder's
+/// files, history or duplicates; clearing history (all, older than, deleted files', `.quiet/`'s, some files');
+/// deleting a library from the cloud (`remove`, 30 days to bring it back) or for good (`purge`).
+fn space(home: &Home, a: &Args, json_out: bool, out: &mut String) -> R<()> {
+    let ap = api(home);
+    let sp = ap.space().map_err(|e| noting(home, e))?;
+    let arg = |i: usize, what: &str| a.pos.get(i).map(String::as_str).ok_or_else(|| fail("usage", format!("missing {what}")).hint("`quiet help sync` shows how to call it"));
+    let find = |spec: &str, gone: bool| -> R<api::LibrarySpace> {
+        let pool = if gone { &sp.deleted } else { &sp.libraries };
+        let hits: Vec<&api::LibrarySpace> = pool.iter().filter(|l| l.id == spec || l.name.eq_ignore_ascii_case(spec)).collect();
+        match hits.len() {
+            1 => Ok(hits[0].clone()),
+            0 if gone => Err(fail("not_found", format!("no library {spec:?} removed from the cloud")).hint("`quiet sync space` lists them")),
+            0 => Err(fail("not_found", format!("no library {spec:?} in the cloud")).hint("`quiet sync space` lists them")),
+            _ => Err(fail("ambiguous", format!("several libraries are called {spec:?}")).hint("pass its id (`quiet sync space --json`)")),
+        }
+    };
+    match a.pos.get(1).map(String::as_str) {
+        None => {
+            if json_out { *out += &format!("{}\n", json!(sp)); return Ok(()) }
+            let u = sp.usage;
+            let used = u.current + u.history;
+            *out += &format!("{} of {} used ({} files, {} version history), {} left\n", size_b(used), size_b(u.quota), size_b(u.current), size_b(u.history), size_b(u.quota.saturating_sub(used)));
+            if u.quota > 0 && used >= u.quota { *out += "the cloud space is full: new edits stay on this computer until some is freed\n" }
+            else if u.quota > 0 && used * 5 >= u.quota * 4 { *out += "the cloud space is nearly full\n" }
+            for l in &sp.libraries {
+                *out += &format!("\n{}\t{}\n  files\t{} in {}\n", l.name, l.id, size_b(l.current.bytes), l.current.files);
+                let t = &l.types;
+                for (what, x) in [("documents", t.documents), ("pictures", t.pictures), ("attachments", t.files), ("tables", t.tables), ("trash", t.trash), ("index and settings", t.internal)] {
+                    if x.files > 0 { *out += &format!("    {what}\t{} in {}\n", size_b(x.bytes), x.files) }
+                }
+                *out += &format!("  version history\t{}\n", size_b(l.history.bytes));
+                if l.history_deleted.bytes > 0 { *out += &format!("    of deleted files\t{} (`quiet sync space clear {} --deleted`)\n", size_b(l.history_deleted.bytes), l.name) }
+                let ag = l.history_age;
+                for (d, b) in [(7, ag.d7), (30, ag.d30), (90, ag.d90)] { if b > 0 { *out += &format!("    older than {d} days\tabout {} (`--older-than {d}d`)\n", size_b(b)) } }
+                if l.duplicates.groups > 0 { *out += &format!("  duplicates\t{} files in {} groups, {} (stored once in the cloud)\n", l.duplicates.files, l.duplicates.groups, size_b(l.duplicates.bytes)) }
+            }
+            if !sp.deleted.is_empty() { *out += "\nremoved from the cloud (`quiet sync space purge LIBRARY` deletes one for good):\n" }
+            for l in &sp.deleted { *out += &format!("{}\t{}\t{}\tremoved {}\n", l.name, l.id, size_b(l.current.bytes + l.history.bytes), l.deleted.map(fmt_time).unwrap_or_default()) }
+            Ok(())
+        }
+        Some("clear") => {
+            let l = find(arg(2, "a library (`quiet sync space`)")?, false)?;
+            let mut what = api::ClearHistory { paths: a.all("path").to_vec(), deleted: a.has("deleted"), internal: a.has("internal"), ..Default::default() };
+            if let Some(o) = a.get("older-than") {
+                if !what.all() { return Err(fail("usage", "--older-than goes alone").hint("clear files' history in a second call")) }
+                what.before = Some(fdl_core::remote::cloud::now().saturating_sub(age(o)?));
+            }
+            let before = sp.libraries.iter().find(|x| x.id == l.id).map_or(0, |x| x.history.bytes);
+            let after = ap.clear(&l.id, &what).map_err(|e| noting(home, e))?;
+            let now = after.libraries.iter().find(|x| x.id == l.id).map_or(0, |x| x.history.bytes);
+            *out += &if json_out { format!("{}\n", json!({ "library": l.id, "cleared": what, "history_before": before, "history_after": now })) }
+                else { format!("cleared; {}'s version history is {} now (was {}); the space comes back within a few minutes\n", l.name, size_b(now), size_b(before)) };
+            Ok(())
+        }
+        Some("remove") => {
+            let l = find(arg(2, "a library (`quiet sync space`)")?, false)?;
+            if home.load().folders.iter().any(|f| f.library == l.id) { return Err(fail("synced_here", format!("{} syncs with a folder on this computer", l.name)).hint("`quiet sync off FOLDER` first")) }
+            ap.remove(&l.id).map_err(|e| noting(home, e))?;
+            *out += &if json_out { format!("{}\n", json!({ "removed": l.id })) } else { format!("{} is removed from the cloud; it can be brought back for 30 days\n", l.name) };
+            Ok(())
+        }
+        Some("purge") => {
+            let l = find(arg(2, "a library removed from the cloud (`quiet sync space`)")?, true)?;
+            ap.purge(&l.id).map_err(|e| noting(home, e))?;
+            *out += &if json_out { format!("{}\n", json!({ "purged": l.id })) } else { format!("{} is deleted for good\n", l.name) };
+            Ok(())
+        }
+        Some(spec) => {
+            let l = find(spec, false)?;
+            let list = if a.has("duplicates") { api::SpaceList::Duplicates } else if a.has("history") { api::SpaceList::History } else { api::SpaceList::Files };
+            let kind = match a.get("type") {
+                None | Some("all") => None,
+                Some(t) => Some([api::SpaceType::Documents, api::SpaceType::Pictures, api::SpaceType::Files, api::SpaceType::Tables].into_iter().find(|k| k.key() == t || (t == "attachments" && *k == api::SpaceType::Files))
+                    .ok_or_else(|| fail("bad_args", format!("no type {t:?}")).hint("pictures, attachments, documents or tables"))?),
+            };
+            let sort = match a.get("sort") {
+                None => api::SpaceSort::Size,
+                Some(t) => [api::SpaceSort::Size, api::SpaceSort::Name, api::SpaceSort::Time, api::SpaceSort::Versions].into_iter().find(|k| k.key() == t)
+                    .ok_or_else(|| fail("bad_args", format!("no sort {t:?}")).hint("size, name, time or versions"))?,
+            };
+            let num = |k: &str, d: u64| a.get(k).map_or(Ok(d), |v| v.parse::<u64>().map_err(|_| fail("bad_args", format!("--{k} takes a number"))));
+            let (limit, offset) = (num("limit", 20)?.clamp(1, 200), num("offset", 0)?);
+            let got = ap.space_files(&l.id, list, kind, sort, offset, limit).map_err(|e| noting(home, e))?;
+            if json_out { *out += &format!("{}\n", json!({ "library": l.id, "list": list, "total": got.total, "items": got.items })); return Ok(()) }
+            if got.items.is_empty() { *out += "nothing here\n" }
+            for it in &got.items {
+                let line = match list {
+                    api::SpaceList::Files => format!("{}\t{}\t{}", size_b(it.size), fmt_time(it.time), it.path),
+                    api::SpaceList::History => format!("{}\t{} versions\t{}{}", size_b(it.history_bytes), it.versions, it.path, if it.deleted { "\t(deleted)" } else { "" }),
+                    api::SpaceList::Duplicates => format!("{}\t{} copies\t{}", size_b(it.size), it.copies, it.path),
+                };
+                *out += &line; *out += "\n";
+            }
+            let shown = offset + got.items.len() as u64;
+            if shown < got.total { *out += &format!("{} of {}; --offset {shown} shows more\n", shown, got.total) }
+            Ok(())
+        }
+    }
+}
+
+/// `30d`, `12h`, `2w`, or days alone, in ms.
+fn age(s: &str) -> R<u64> {
+    let (n, unit) = s.find(|c: char| !c.is_ascii_digit()).map_or((s, "d"), |i| s.split_at(i));
+    let n: u64 = n.parse().map_err(|_| fail("bad_args", format!("--older-than {s:?}")).hint("like 30d, 12h or 2w"))?;
+    let h = match unit { "h" => 1, "d" => 24, "w" => 24 * 7, _ => return Err(fail("bad_args", format!("--older-than {s:?}")).hint("like 30d, 12h or 2w")) };
+    Ok(n * h * 3_600_000)
+}
+
 /// A time (ms since 1970) where the person is: `civil` puts it in the local zone itself.
-fn fmt_time(ms: u64) -> String {
+pub(crate) fn fmt_time(ms: u64) -> String {
     let (y, mo, d, h, mi) = fdl_core::time::civil(ms / 1000);
     format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}")
 }

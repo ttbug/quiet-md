@@ -152,6 +152,8 @@ impl Home {
     pub fn at(data: &Path, base: &str) -> Home { Home { data: data.into(), base: base.into(), keychain: false, ahead: Default::default() } }
 
     pub fn dir(&self) -> PathBuf { self.data.join("cloud").join(host(&self.base)) }
+    /// Whether secrets go to the system keychain (not under `QUIET_CLOUD_HOME`, in tests or scripted runs).
+    pub fn keychain(&self) -> bool { self.keychain }
     fn config_file(&self) -> PathBuf { self.dir().join("config.json") }
     /// The engine's state and the last status of folder `key`.
     pub fn state_dir(&self, key: &str) -> PathBuf { self.dir().join("folders").join(key) }
@@ -350,7 +352,19 @@ impl Api {
     /// Where the account's space goes, by folder (管理空间).
     pub fn space(&self) -> Result<api::Space> { self.call("GET", "/v1/me/space", None) }
     /// 清除历史版本: only the folder's current files stay; the space is freed within minutes.
-    pub fn clear_history(&self, id: &str) -> Result<api::Space> { self.call("POST", &format!("/v1/libraries/{id}/history/clear"), None) }
+    pub fn clear_history(&self, id: &str) -> Result<api::Space> { self.clear(id, &api::ClearHistory::default()) }
+    /// 清除历史版本 by time or by file ([`api::ClearHistory`]); the space as it is then.
+    /// A service before these (no `types` in its space) would read any of them as clearing it all: refused here.
+    pub fn clear(&self, id: &str, what: &api::ClearHistory) -> Result<api::Space> {
+        if !what.all() && !self.space()?.libraries.iter().any(|l| l.id == id && l.types.known) {
+            return Err(Error::NotFound(format!("no route POST /v1/libraries/{id}/history/clear with a body")))
+        }
+        self.call("POST", &format!("/v1/libraries/{id}/history/clear"), (!what.all()).then(|| serde_json::to_value(what).expect("encodes")))
+    }
+    /// 云端空间's list of one folder: `list` of `kind` (None: all), sorted, `limit` from `offset`.
+    pub fn space_files(&self, id: &str, list: api::SpaceList, kind: Option<api::SpaceType>, sort: api::SpaceSort, offset: u64, limit: u64) -> Result<api::SpaceFiles> {
+        self.call("GET", &format!("/v1/libraries/{id}/space/files?view={}&type={}&sort={}&offset={offset}&limit={limit}", list.key(), kind.map_or("all", |k| k.key()), sort.key()), None)
+    }
     /// 永久删除 a folder removed from the cloud, not waiting for its 30 days.
     pub fn purge(&self, id: &str) -> Result<api::Space> { self.call("POST", &format!("/v1/libraries/{id}/purge"), None) }
     /// Starts an export of every folder (with every older version when `history`); one at a time.
@@ -366,6 +380,11 @@ impl Api {
         self.call::<api::History>("POST", &format!("/v1/libraries/{library}/history"), Some(serde_json::json!({ "path": path }))).map(|h| h.versions)
     }
     pub fn log(&self, library: &str, limit: usize) -> Result<Log> { self.call("GET", &format!("/v1/libraries/{library}/log?limit={limit}"), None) }
+    /// The log before `before` (a seq; None: from the head), newest first, at most 500.
+    pub fn log_before(&self, library: &str, before: Option<u64>, limit: usize) -> Result<Log> {
+        let b = before.map(|b| format!("&before={b}")).unwrap_or_default();
+        self.call("GET", &format!("/v1/libraries/{library}/log?limit={limit}{b}"), None)
+    }
 }
 
 /// What Sign in with Apple's sheet gave (the identity token and code as text, the raw nonce).
@@ -474,6 +493,7 @@ struct Gate<'a> { inner: &'a dyn Folder, hidden: HashSet<String> }
 const GATED: &str = "a held-back file changed remotely";
 
 impl Folder for Gate<'_> {
+    fn root(&self) -> Option<&Path> { self.inner.root() }
     fn list(&self) -> Result<Vec<Local>> { Ok(self.inner.list()?.into_iter().filter(|f| !self.hidden.contains(&f.path)).collect()) }
     fn read(&self, path: &str) -> Result<Vec<u8>> { self.inner.read(path) }
     fn write(&self, path: &str, bytes: &[u8]) -> Result<()> { if self.hidden.contains(path) { return Err(Error::Other(GATED.into())) } self.inner.write(path, bytes) }
@@ -675,6 +695,7 @@ fn sync_inner(run: &Run, link: &Link, folder: &dyn Folder, assume: bool, paused:
 struct Borrowing<'a> { inner: &'a dyn Folder, extra: BTreeMap<String, PathBuf> }
 
 impl Folder for Borrowing<'_> {
+    fn root(&self) -> Option<&Path> { self.inner.root() }
     fn list(&self) -> Result<Vec<Local>> {
         let mut out = self.inner.list()?;
         let own: HashSet<String> = out.iter().map(|f| f.path.clone()).collect();
@@ -773,31 +794,32 @@ pub fn retry_at(e: &Error, failures: u32) -> Option<u64> {
 // ------------------------------------------------------------ turning sync on and off
 
 /// Links folder `key` at `path` with `join` (an existing library, chosen by
-/// the person), else the library it synced with before sync was turned off
+/// the person; prefixed `+`, what both have put together at once, not asked again; `Some("")`, a new library,
+/// chosen too: 和云端那个分开), else the library it synced with before sync was turned off
 /// for it (if that is still in the cloud: put together with what the folder
-/// has now), else — the folder empty — the cloud folder named `name` that
-/// nothing here syncs with, else a new library named `name`.
+/// has now), else one the folder is recognized as ([`recognize`]: put together), else a new library named
+/// `name` (`name (2)` when the cloud has one of that name). Nobody is asked (docs/design/cloud-sync.md).
 pub fn turn_on(home: &Home, api: &Api, key: &str, path: &Path, name: &str, join: Option<&str>) -> Result<Link> {
     if home.other_sync(key) { return Err(Error::Local("this folder already syncs with GitHub".into())) }
     let c = home.load();
     if let Some(l) = c.link(key) { return Ok(l.clone()) }
     let libraries = api.libraries()?;
     let free = |l: &&Library| !c.folders.iter().any(|x| x.library == l.id);
-    // A folder with nothing of its own yet (Quiet's `.quiet/` aside) and a cloud folder of the same name no
-    // other folder here syncs with: that is the one meant, so it is joined, not uploaded as a second.
-    let empty = || crate::remote::engine::Dir(path.to_path_buf()).list().is_ok_and(|l| l.iter().all(|f| f.path.starts_with(".quiet/")));
     // The library this folder last synced with here: its sync state outlives signing out (and the
     // account must still have it, a folder of nobody else's here).
     let last = State::load(&home.state_dir(key)).ok().map(|s| s.repo).filter(|r| !r.is_empty());
     let last = last.and_then(|r| libraries.iter().find(|l| l.id == r)).filter(free);
     let (library, merge) = match (join, c.former.get(key)) {
-        (Some(id), _) => (libraries.iter().find(|l| l.id == id || l.name == id).ok_or_else(|| Error::NotFound(format!("no library {id}")))?.id.clone(), false),
+        (Some(""), _) => (api.create(&fresh_name(name, &libraries))?.id, false),
+        (Some(id), _) => {
+            let (id, merge) = id.strip_prefix('+').map_or((id, false), |i| (i, true));
+            (libraries.iter().find(|l| l.id == id || l.name == id).ok_or_else(|| Error::NotFound(format!("no library {id}")))?.id.clone(), merge)
+        }
         (None, Some(id)) if libraries.iter().any(|l| &l.id == id) => (id.clone(), true),
         (None, _) if let Some(l) = last => (l.id.clone(), true),
-        (None, _) => match libraries.iter().find(|l| l.name == name && free(l)) {
-            // …or one with files of its own that is that library's (the same marker: synced with it before).
-            Some(l) if empty() || same_library(api, path, l) => (l.id.clone(), true),
-            _ => (api.create(name)?.id, false),
+        (None, _) => match recognize(api, path, name, &libraries.iter().filter(free).collect::<Vec<_>>()) {
+            Some(id) => (id, true),
+            None => (api.create(&fresh_name(name, &libraries))?.id, false),
         },
     };
     let link = Link { key: key.into(), path: path.into(), library, merge, paused: false };
@@ -806,15 +828,52 @@ pub fn turn_on(home: &Home, api: &Api, key: &str, path: &Path, name: &str, join:
     Ok(link)
 }
 
-/// Whether the folder at `path` is a copy of `library`: both have the same library id in their marker (`.quiet/format.json`).
-fn same_library(api: &Api, path: &Path, library: &Library) -> bool {
+/// The cloud folder (of `free`, none synced with here) that the folder at `path` is, if any — joined then,
+/// not uploaded as a second:
+/// - one of the same name, the folder having nothing of its own yet (Quiet's `.quiet/` aside);
+/// - one whose marker (`.quiet/format.json`) has the folder's id: synced with it before, on this computer or
+///   another, whatever either is called now (the same name looked at first, then the rest, [`LOOK_AT`] at most);
+/// - one of the same name that holds mostly the same files ([`alike`]): a copy, or the folder made again.
+pub fn recognize(api: &Api, path: &Path, name: &str, free: &[&Library]) -> Option<String> {
+    let files = crate::remote::engine::Dir(path.to_path_buf()).list().ok()?;
+    let own: Vec<&engine::Local> = files.iter().filter(|f| !f.path.starts_with(".quiet/")).collect();
+    let mut order: Vec<&Library> = free.iter().copied().filter(|l| l.name == name).collect();
+    if own.is_empty() && let Some(l) = order.first() { return Some(l.id.clone()) }
+    order.extend(free.iter().copied().filter(|l| l.name != name));
     let id = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).ok().and_then(|v| v.get("id")?.as_str().map(str::to_string)).filter(|s| !s.is_empty());
-    let Some(here) = crate::vfs::read(path.join(engine::FORMAT_FILE)).ok().and_then(|b| id(&b)) else { return false };
-    let Some(head) = &library.head else { return false };
+    let here = crate::vfs::read(path.join(engine::FORMAT_FILE)).ok().and_then(|b| id(&b));
     let s = Session { base: api.base.clone(), token: api.token.clone().unwrap_or_default(), device_id: String::new(), device_name: String::new(), app: api.app.clone() };
-    let remote = QuietCloud::new(api.http.clone(), s, &library.id);
-    let Ok(tree) = remote.tree(head) else { return false };
-    tree.iter().find(|e| e.path == engine::FORMAT_FILE).and_then(|e| remote.blob(&e.sha).ok()).and_then(|b| id(&b)) == Some(here)
+    for l in order.into_iter().take(LOOK_AT) {
+        let Some(head) = &l.head else { continue };
+        let remote = QuietCloud::new(api.http.clone(), s.clone(), &l.id);
+        let Ok(tree) = remote.tree(head) else { continue };
+        if here.is_some() && tree.iter().find(|e| e.path == engine::FORMAT_FILE).and_then(|e| remote.blob(&e.sha).ok()).and_then(|b| id(&b)) == here { return Some(l.id.clone()) }
+        if l.name == name && alike(path, &own, &tree) { return Some(l.id.clone()) }
+    }
+    None
+}
+
+/// How many cloud folders [`recognize`] looks into (a tree each).
+const LOOK_AT: usize = 12;
+
+/// Whether a folder and a cloud folder hold mostly the same files: the same path with the same contents for at
+/// least 60% of the larger side's files (`.quiet/` aside), and at least 3 of them (or all, when there are fewer).
+/// A copy or a folder made again from one passes; two folders that share only a few files (the guides a new
+/// folder starts with, a subset) don't. Contents are compared by hash where the sizes agree; a file over
+/// 32 MB by its size.
+pub fn alike(path: &Path, own: &[&engine::Local], tree: &[Entry]) -> bool {
+    let theirs: std::collections::HashMap<&str, &Entry> = tree.iter().filter(|e| !e.path.starts_with(".quiet/")).map(|e| (e.path.as_str(), e)).collect();
+    let larger = own.len().max(theirs.len());
+    if larger == 0 { return false }
+    let same = own.iter().filter(|f| theirs.get(f.path.as_str()).is_some_and(|e| e.size == f.size
+        && (f.size > 32 << 20 || crate::vfs::read(path.join(&f.path)).is_ok_and(|b| crate::sync_base::blob_sha(&b) == e.sha)))).count();
+    same * 5 >= larger * 3 && same >= larger.min(3)
+}
+
+/// A new cloud folder's name: `name`, or `name (2)`, `name (3)`… when the cloud has one so called.
+pub fn fresh_name(name: &str, libraries: &[Library]) -> String {
+    if !libraries.iter().any(|l| l.name == name) { return name.into() }
+    (2..).map(|n| format!("{name} ({n})")).find(|c| !libraries.iter().any(|l| &l.name == c)).unwrap_or_else(|| name.into())
 }
 
 /// Stops syncing folder `key`: its files stay, what this device knew of the library goes.
