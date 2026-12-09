@@ -6,8 +6,12 @@ use std::path::{Path, PathBuf};
 use crate::remote::{Http, Request, blob_sha};
 use crate::store::{Store, write_atomic};
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope { #[default] Mine, Visible }
+
 #[derive(Clone, Default, Serialize, Deserialize)]
-pub struct Config { pub base: String, pub target: PathBuf }
+pub struct Config { pub base: String, pub target: PathBuf, #[serde(default)] pub scope: Scope }
 
 pub fn load_config() -> Result<Config> {
     read_or_default(&crate::store::local_data_dir().join("memos/config.json"))
@@ -39,16 +43,38 @@ pub fn token(base: &str) -> Result<String> {
 
 pub struct Client<'a> { pub http: &'a dyn Http, pub base: String, pub token: String }
 
+fn error_detail(body: &[u8]) -> Option<String> {
+    let raw = serde_json::from_slice::<serde_json::Value>(body).ok()
+        .and_then(|v| v["message"].as_str().map(str::to_string))
+        .or_else(|| std::str::from_utf8(body).ok().filter(|s| !s.trim_start().starts_with('<')).map(str::to_string))?;
+    let line = raw.lines().map(str::trim).find(|s| !s.is_empty())?;
+    Some(line.chars().take(200).collect())
+}
+
+fn is_undeclared_parent(body: &[u8]) -> bool {
+    error_detail(body).is_some_and(|d| d.contains("undeclared reference to 'parent'"))
+}
+
+fn check_response(r: crate::remote::Response) -> Result<Vec<u8>> {
+    match r.status {
+        200 => Ok(r.body),
+        401 | 403 => bail!("Memos 令牌无效或权限不足"),
+        404 => bail!("Memos 接口或附件不存在，请确认实例支持当前 /api 协议"),
+        s => match error_detail(&r.body) {
+            Some(d) => bail!("Memos 请求失败（HTTP {s}）：{d}"),
+            None => bail!("Memos 请求失败（HTTP {s}）"),
+        },
+    }
+}
+
 impl Client<'_> {
-    fn get(&self, url: String, authenticated: bool) -> Result<Vec<u8>> {
+    fn request(&self, url: String, authenticated: bool) -> Result<crate::remote::Response> {
         let headers = if authenticated { vec![("Authorization".into(), format!("Bearer {}", self.token))] } else { vec![] };
-        let r = self.http.send(Request { method: "GET".into(), url, headers, body: None }).map_err(|_| anyhow::anyhow!("无法连接 Memos 或附件服务器"))?;
-        match r.status {
-            200 => Ok(r.body),
-            401 | 403 => bail!("Memos 令牌无效或权限不足"),
-            404 => bail!("Memos 接口或附件不存在，请确认实例支持当前 /api 协议"),
-            s => bail!("Memos 请求失败（HTTP {s}）"),
-        }
+        self.http.send(Request { method: "GET".into(), url, headers, body: None }).map_err(|_| anyhow::anyhow!("无法连接 Memos 或附件服务器"))
+    }
+
+    fn get(&self, url: String, authenticated: bool) -> Result<Vec<u8>> {
+        check_response(self.request(url, authenticated)?)
     }
 
     pub fn check(&self) -> Result<String> {
@@ -58,11 +84,24 @@ impl Client<'_> {
         Ok(user.to_string())
     }
 
-    fn list(&self, user: &str, since: u64, state: &str, page: &str) -> Result<Page> {
-        let mut filter = format!("creator == {user:?} && parent == null");
-        if since > 0 { filter.push_str(&format!(" && updated_ts >= timestamp({})", since.saturating_sub(1))) }
-        let url = format!("{}/api/memos?pageSize=100&orderBy=update_time%20asc&state={state}&filter={}&pageToken={}", self.base, encode(&filter), encode(page));
-        serde_json::from_slice(&self.get(url, true)?).context("Memos 列表响应格式不兼容")
+    fn list_url(&self, user: &str, scope: Scope, since: u64, state: &str, page: &str, filter_parent: bool) -> String {
+        let mut terms = Vec::new();
+        if scope == Scope::Mine { terms.push(format!("creator == {user:?}")); }
+        if filter_parent { terms.push("parent == null".into()); }
+        if since > 0 { terms.push(format!("updated_ts >= timestamp({})", since.saturating_sub(1))); }
+        let mut url = format!("{}/api/memos?pageSize=100&orderBy=update_time%20asc&state={state}", self.base);
+        if !terms.is_empty() { url.push_str(&format!("&filter={}", encode(&terms.join(" && ")))); }
+        if !page.is_empty() { url.push_str(&format!("&pageToken={}", encode(page))); }
+        url
+    }
+
+    fn list(&self, user: &str, scope: Scope, since: u64, state: &str, page: &str, filter_parent: &mut bool) -> Result<Page> {
+        let mut r = self.request(self.list_url(user, scope, since, state, page, *filter_parent), true)?;
+        if r.status == 400 && *filter_parent && is_undeclared_parent(&r.body) {
+            *filter_parent = false;
+            r = self.request(self.list_url(user, scope, since, state, page, false), true)?;
+        }
+        serde_json::from_slice(&check_response(r)?).context("Memos 列表响应格式不兼容")
     }
 }
 
@@ -114,13 +153,17 @@ fn save_json(p: &Path, v: &impl Serialize) -> Result<()> {
 }
 
 /// `blocked` contains documents with open, unsaved editor buffers.
-pub fn sync(client: &Client<'_>, library: &Path, target: &Path, blocked: &HashSet<String>) -> Result<Report> {
+pub fn sync(client: &Client<'_>, library: &Path, target: &Path, scope: Scope, blocked: &HashSet<String>) -> Result<Report> {
     let started = crate::time::now();
     let user = client.check()?;
     let target = target.canonicalize().context("目标文件夹不存在")?;
     let library = library.canonicalize().context("笔记库不存在")?;
     ensure!(target.starts_with(&library), "目标文件夹不在笔记库内");
-    let key = blob_sha(format!("{}\n{user}\n{}", client.base, target.display()).as_bytes());
+    let raw_key = match scope {
+        Scope::Mine => format!("{}\n{user}\n{}", client.base, target.display()),
+        Scope::Visible => format!("{}\n{user}\n{}\nvisible", client.base, target.display()),
+    };
+    let key = blob_sha(raw_key.as_bytes());
     let dir = crate::store::local_data_dir().join("memos").join(key);
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
@@ -135,13 +178,15 @@ pub fn sync(client: &Client<'_>, library: &Path, target: &Path, blocked: &HashSe
     };
     let mut report = Report::default();
     let mut newest = state.since;
+    let mut filter_parent = true;
     for status in ["NORMAL", "ARCHIVED"] {
         let mut page = String::new();
         let mut seen = HashSet::new();
         loop {
-            let result = client.list(&user, state.since, status, &page)?;
+            let result = client.list(&user, scope, state.since, status, &page, &mut filter_parent)?;
             for memo in result.memos {
-                ensure!(memo.creator == user && memo.parent.is_empty(), "Memos 返回了不属于当前账号的笔记或评论，已停止同步");
+                ensure!(memo.parent.is_empty(), "Memos 返回了评论而非顶层笔记，已停止同步");
+                if scope == Scope::Mine { ensure!(memo.creator == user, "Memos 返回了不属于当前账号的笔记，已停止同步"); }
                 let stamp = crate::time::parse_date(&memo.update_time).context("Memos 更新时间无效")?;
                 newest = newest.max(stamp.min(started));
                 match apply(client, &mut store, &memo, &mut state, blocked, parent.as_deref()) {
@@ -261,7 +306,7 @@ mod tests {
         sync(&Client { http: &http, base:"https://memos.test".into(), token:"test-only".into() }, p, &HashSet::new()).unwrap()
     }
     fn sync(client: &Client<'_>, target: &Path, blocked: &HashSet<String>) -> Result<Report> {
-        super::sync(client, target, target, blocked)
+        super::sync(client, target, target, Scope::Mine, blocked)
     }
     #[test]
     fn subfolder_uses_library_index_and_independent_destination_state() {
@@ -273,7 +318,7 @@ mod tests {
         assert_eq!(run(&root, "first").added, 1);
         for (text, expected) in [("first", (1, 0, 0)), ("first", (0, 0, 1)), ("updated", (0, 1, 0))] {
             let http = Fake::new(vec![json!({"user":{"name":"users/1"}}), json!({"memos":[memo(text)]}), json!({})]);
-            let r = super::sync(&Client { http:&http, base:"https://memos.test".into(), token:"test".into() }, &root, &target, &HashSet::new()).unwrap();
+            let r = super::sync(&Client { http:&http, base:"https://memos.test".into(), token:"test".into() }, &root, &target, Scope::Mine, &HashSet::new()).unwrap();
             assert_eq!((r.added, r.updated, r.unchanged), expected);
         }
         let rows = store.list();
@@ -283,7 +328,7 @@ mod tests {
         assert!(std::fs::read_to_string(store.file_path(&note.id).unwrap()).unwrap().contains("updated"));
         assert!(!target.join(".quiet").exists(), "a subfolder must not become a library");
         let http = Fake::new(vec![json!({"user":{"name":"users/1"}})]);
-        assert!(super::sync(&Client { http:&http, base:"https://memos.test".into(), token:"test".into() }, &root, &lib(), &HashSet::new()).is_err());
+        assert!(super::sync(&Client { http:&http, base:"https://memos.test".into(), token:"test".into() }, &root, &lib(), Scope::Mine, &HashSet::new()).is_err());
     }
     #[test]
     fn incremental_update_deduplicates_and_preserves_local_edits() {
@@ -387,5 +432,59 @@ mod tests {
         let http = Fake::new(vec![json!({"user":{"name":"users/2"}}), json!({"memos":[m]}), json!({})]);
         // Memos ids are instance-global; an inconsistent server reusing one is not imported over an existing source.
         assert_eq!(sync(&Client { http:&http, base:"https://memos.test".into(), token:"test-only".into() }, &p, &HashSet::new()).unwrap().skipped, 1);
+    }
+    #[test]
+    fn falls_back_when_server_does_not_support_parent_filter() {
+        let p = lib();
+        let err = json!({"code":3, "message":"invalid filter: failed to compile filter: ERROR: <input>:1:24: undeclared reference to 'parent'\n | creator == \"users/1\" && parent == null\n | ^"});
+        let http = Fake::new(vec![json!({"user":{"name":"users/1"}}), err, json!({"memos":[memo("from 26.11.1")]}), json!({})]);
+        http.replies.borrow_mut()[2].status = 400;
+        let r = sync(&Client { http:&http, base:"https://memos.test".into(), token:"test-only".into() }, &p, &HashSet::new()).unwrap();
+        assert_eq!(r.added, 1);
+        let requests = http.requests.borrow();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[1].url.contains("parent"));
+        assert!(!requests[2].url.contains("parent"));
+        assert!(!requests[3].url.contains("parent"));
+    }
+    #[test]
+    fn http_error_includes_server_message_and_skips_html() {
+        let http = Fake::new(vec![json!({"user":{"name":"users/1"}}), json!({"code":3, "message":"invalid order_by: bad field"})]);
+        http.replies.borrow_mut()[0].status = 400;
+        let err = sync(&Client { http:&http, base:"https://memos.test".into(), token:"test-only".into() }, &lib(), &HashSet::new()).unwrap_err().to_string();
+        assert!(err.contains("HTTP 400") && err.contains("invalid order_by: bad field"), "{err}");
+        assert_eq!(http.requests.borrow().len(), 2);
+        let html_err = check_response(Response { status: 502, body: b"<html><body>Bad Gateway</body></html>".to_vec(), ..Default::default() }).unwrap_err().to_string();
+        assert_eq!(html_err, "Memos 请求失败（HTTP 502）");
+    }
+    #[test]
+    fn visible_scope_syncs_other_creators_and_isolates_state() {
+        let p = lib();
+        assert_eq!(run(&p, "mine").added, 1);
+        let mut other = memo("from other user");
+        other["name"] = json!("memos/two");
+        other["creator"] = json!("users/other");
+        let err = json!({"code":3, "message":"invalid filter: failed to compile filter: ERROR: <input>:1:1: undeclared reference to 'parent'\n | parent == null\n | ^"});
+        let http = Fake::new(vec![json!({"user":{"name":"users/2"}}), err, json!({"memos":[other]}), json!({})]);
+        http.replies.borrow_mut()[2].status = 400;
+        let r = super::sync(&Client { http:&http, base:"https://memos.test".into(), token:"test-only".into() }, &p, &p, Scope::Visible, &HashSet::new()).unwrap();
+        assert_eq!(r.added, 1);
+        let requests = http.requests.borrow();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[1].url.contains("filter=") && requests[1].url.contains("parent") && !requests[1].url.contains("creator"));
+        assert!(!requests[2].url.contains("filter="));
+        assert!(!requests[3].url.contains("filter="));
+        let mut comment = memo("comment");
+        comment["parent"] = json!("memos/root");
+        let http = Fake::new(vec![json!({"user":{"name":"users/2"}}), json!({"memos":[comment]})]);
+        assert!(super::sync(&Client { http:&http, base:"https://memos.test".into(), token:"test-only".into() }, &p, &p, Scope::Visible, &HashSet::new()).is_err());
+    }
+    #[test]
+    fn config_defaults_scope_to_mine_and_round_trips_visible() {
+        let legacy: Config = serde_json::from_str(r#"{"base":"https://memos.test","target":"/tmp/a"}"#).unwrap();
+        assert_eq!(legacy.scope, Scope::Mine);
+        let visible = Config { base: "https://memos.test".into(), target: PathBuf::from("/tmp/a"), scope: Scope::Visible };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&visible).unwrap()).unwrap();
+        assert_eq!(back.scope, Scope::Visible);
     }
 }

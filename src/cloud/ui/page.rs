@@ -480,16 +480,10 @@ impl Workspace {
         #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
         let body = {
             let folders = self.store.top_folders().into_iter().filter(|f| f.3.is_none()).flat_map(|(key, name, root, _)| {
-                let mut list = vec![(name.clone(), root.clone(), root.clone())];
                 self.store.listed(|libs| {
-                    if let Some((_, rows)) = libs.iter().find(|(k, _)| *k == key) {
-                        let mut children: Vec<_> = rows.iter().filter(|e| e.meta.folder.is_some() && !e.meta.rel.is_empty())
-                            .map(|e| (format!("{name} / {}", e.meta.rel), root.join(&e.meta.rel), root.clone())).collect();
-                        children.sort_by(|a, b| a.0.cmp(&b.0));
-                        list.extend(children);
-                    }
-                });
-                list
+                    let rows = libs.iter().find(|(k, _)| *k == key).map(|(_, r)| r.as_slice()).unwrap_or(&[]);
+                    crate::memos::target_folders(&name, &root, rows)
+                })
             }).collect();
             let blocked = self.current.iter().cloned().chain(self.tabs.parked_pages()).collect();
             self.memos.update(cx, |p, _| { p.folders = folders; p.blocked = blocked; });

@@ -6,6 +6,8 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 
 ## 已完成
 
+- 2026-12-09 Memos 新增同步范围选择：设置页可在「仅我的笔记」和「可见的全部笔记」间切换并立即保存；默认保持仅当前账号，可见范围会同步其他创建者的顶层 Memo，同步状态按范围隔离。列表筛选兼容不支持 `parent` 的旧实例并自动重试；HTTP 错误带服务端首行详情且忽略 HTML。目标文件夹列表改为顶层库及一级子目录，不再把嵌套目录、普通笔记或带斜杠路径列为目标。13 项核心测试、2 项 UI 目标列表测试和相关主程序 Clippy 通过；未连接真实实例，未重建 DMG。
+
 - 2026-12-09 Memos 支持库内子文件夹目标：设置按库名／相对路径列出顶层库及子目录，切换立即保存本机配置，无需连接成功；保存失败提示错误并保留原选择。引擎使用所属顶层库的 Store、锁和资源目录，通过 `create_markdown_in` 写入子目录，状态按目标路径隔离，不创建嵌套库元数据。中英文 README、架构、设计说明及回归文档已更新；9 项核心测试、Release devtools 构建、零警告 Clippy 和配置／双窗口图形回归通过，未重建 DMG。
 
 - 2026-12-09 修复 Memos 按钮点击崩溃：`src/memos.rs` 从当前 `Window` 直接获取 Workspace，只通过句柄读取其他窗口，避免 `attempted to read a window that is already on the stack`；三个操作按钮共用修复路径，保留当前窗口、其他窗口及原有笔记保护列表。Release devtools 构建、零警告 Clippy 与临时库双窗口图形回归通过；未重建 DMG。
@@ -79,6 +81,8 @@ Agent 面板已支持双后端、文档写作闭环、引用预算及笔记库 C
 - 指南重拍脚本的桌面捕获返回 `CGWindowListCreateImage returned null`，且系统返回的壁纸路径已失效；需要可用的系统屏幕捕获环境。面板本身已使用应用内部截图回放验证。
 
 ## 最近验证
+
+- 2026-12-09 Memos 范围与目标列表：`cargo test --profile quick --locked -p fdl_core memos` 13 项通过；`cargo test --profile quick --locked -p quiet_md memos --features gpui_platform/runtime_shaders,quiet_md/devtools` 2 项通过；主程序 Clippy（`gpui_platform/runtime_shaders,quiet_md/devtools`，`-D warnings`）通过。默认 `scripts/check.sh --dev memos` 因当前环境找不到 `metal` 在 `gpui_apple` 构建阶段失败，改用项目既定 runtime shaders 配置复验。未联网或访问真实笔记库／凭据；空白检查通过。
 
 - 2026-12-09 Memos 子目录与即时保存：`cargo test --release --locked -p fdl_core memos::tests` 9 项通过；覆盖子目录写入所属库索引、目标状态隔离、重复同步、更新和越界目标拒绝。Release devtools 构建与主程序 Clippy（`gpui_platform/runtime_shaders,devtools`，`-D warnings`）通过；沙箱外临时库 `memos_windows.py` 验证即时保存、新面板恢复、保存失败保留原选择及双窗口保护，进程正常退出。未联网或访问真实笔记库／凭据；空白检查通过。
 

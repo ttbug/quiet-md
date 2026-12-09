@@ -4,9 +4,19 @@ use anyhow::Context as _;
 use crate::design::{Button, Card, Field, Item, color, geo};
 use crate::input::TextField;
 use crate::settings::tr;
-use fdl_core::memos::{self, Client, Config};
+use fdl_core::memos::{self, Client, Config, Scope};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn target_folders(name: &str, root: &Path, rows: &[fdl_core::store::Entry]) -> Vec<(String, PathBuf, PathBuf)> {
+    let mut list = vec![(name.to_string(), root.to_path_buf(), root.to_path_buf())];
+    let mut children: Vec<_> = rows.iter()
+        .filter(|e| e.meta.folder.is_some() && e.meta.parent.is_none() && !e.meta.rel.is_empty() && !e.meta.rel.contains('/'))
+        .map(|e| (format!("{name} / {}", e.meta.rel), root.join(&e.meta.rel), root.to_path_buf())).collect();
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    list.extend(children);
+    list
+}
 
 pub struct Panel {
     base: Entity<TextField>,
@@ -30,15 +40,25 @@ impl Panel {
     pub fn sample(cx: &mut Context<Self>) -> Self {
         let base = cx.new(|cx| TextField::new("https://memos.example.com", cx));
         let target = PathBuf::from("Memos");
-        Self { base, config: Config { base: String::new(), target: target.clone() }, folders: vec![("Memos".into(), target.clone(), target.clone()), ("Memos / Inbox".into(), target.join("Inbox"), target)], blocked: HashSet::new(), busy: false, message: String::new(), sample: true }
+        Self { base, config: Config { base: String::new(), target: target.clone(), scope: Scope::Mine }, folders: vec![("Memos".into(), target.clone(), target.clone()), ("Memos / Inbox".into(), target.join("Inbox"), target)], blocked: HashSet::new(), busy: false, message: String::new(), sample: true }
     }
 
     fn select_target(&mut self, target: &std::path::Path, cx: &mut Context<Self>) {
         if self.busy || !self.folders.iter().any(|f| f.1 == target) { return }
-        let config = Config { base: self.base.read(cx).text.clone(), target: target.to_path_buf() };
+        let config = Config { base: self.base.read(cx).text.clone(), target: target.to_path_buf(), scope: self.config.scope };
         match if self.sample { Ok(()) } else { memos::save_config(&config) } {
             Ok(()) => { self.config = config; self.message.clear(); }
             Err(e) => self.message = format!("{}：{e}", tr("保存目标文件夹失败", "Could not save destination folder")),
+        }
+        cx.notify();
+    }
+
+    fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if self.busy || self.config.scope == scope { return }
+        let config = Config { base: self.base.read(cx).text.clone(), target: self.config.target.clone(), scope };
+        match if self.sample { Ok(()) } else { memos::save_config(&config) } {
+            Ok(()) => { self.config = config; self.message.clear(); }
+            Err(e) => self.message = format!("{}：{e}", tr("保存同步范围失败", "Could not save sync scope")),
         }
         cx.notify();
     }
@@ -79,7 +99,7 @@ impl Panel {
             let user = client.check()?;
             memos::save_config(&config)?;
             if check { return Ok(format!("{}：{user}", tr("连接成功", "Connected"))) }
-            let report = memos::sync(&client, &library.context("请选择目标文件夹 / Choose a destination folder")?, &config.target, &blocked)?;
+            let report = memos::sync(&client, &library.context("请选择目标文件夹 / Choose a destination folder")?, &config.target, config.scope, &blocked)?;
             let mut message = format!("{} {} · {} {} · {} {} · {} {}", tr("新增", "Added"), report.added, tr("更新", "Updated"), report.updated, tr("跳过", "Skipped"), report.skipped, tr("失败", "Failed"), report.errors.len());
             if report.skipped > 0 { message.push_str(tr("。已打开、修改或删除的本地笔记已跳过。", ". Open, edited or deleted local notes were skipped.")); }
             if let Some(e) = report.errors.first() { message.push_str(&format!("\n{e}")); }
@@ -110,6 +130,12 @@ impl Render for Panel {
                         if let Some(t) = t { p.run(true, Some(t), window, cx); } else { p.message = tr("剪贴板中没有访问令牌", "No access token in the clipboard").into(); cx.notify(); }
                     })))
                     .child(Button::outline("memos-check").label(tr("测试连接", "Test connection")).disabled(self.busy).on_click(cx.listener(|p, _, window, cx| p.run(true, None, window, cx)))))
+                .child(div().text_color(color::muted_foreground()).child(tr("同步范围", "Sync scope")))
+                .child(div().flex().flex_wrap().gap(px(8.))
+                    .child(Button::outline("memos-scope-mine").label(tr("仅我的笔记", "My memos only")).selected(self.config.scope == Scope::Mine).disabled(self.busy)
+                        .on_click(cx.listener(|p, _, _, cx| p.select_scope(Scope::Mine, cx))))
+                    .child(Button::outline("memos-scope-visible").label(tr("可见的全部笔记", "All visible memos")).selected(self.config.scope == Scope::Visible).disabled(self.busy)
+                        .on_click(cx.listener(|p, _, _, cx| p.select_scope(Scope::Visible, cx)))))
                 .child(div().text_color(color::muted_foreground()).child(tr("目标文件夹", "Destination folder")))
                 .child(targets)
                 .child(Button::primary("memos-download").label(if self.busy { tr("同步中…", "Syncing…") } else { tr("立即同步 Memos", "Sync Memos now") }).disabled(self.busy).on_click(cx.listener(|p, _, window, cx| p.run(false, None, window, cx))))
@@ -158,4 +184,54 @@ pub(crate) fn check_windows(cx: &mut App) {
     });
     for handle in windows { handle.update(cx, |ws, window, _| { ws.current = None; window.remove_window(); }).unwrap(); }
     eprintln!("memos-windows: PASS; borrowed windows, protected pages, immediate save, reload and save failure");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_folders;
+    use fdl_core::store::{Entry, Meta, Store};
+
+    #[test]
+    fn target_folders_lists_only_root_and_first_level_subfolders() {
+        let root = std::env::temp_dir().join(format!("quiet-memos-targets-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = Store::open_for_tools(root.clone()).unwrap();
+        let _beta = store.create_folder("Beta", None).unwrap();
+        let alpha = store.create_folder("Alpha", None).unwrap();
+        let nested = store.create_folder("Nested", Some(&alpha)).unwrap();
+        let _deep = store.create_folder("Deep", Some(&nested)).unwrap();
+        let doc = fdl_core::markdown::parse_file("body", "Note", None);
+        store.create_markdown_in(&doc, "", None).unwrap();
+        store.create_markdown_in(&doc, "", Some(&alpha)).unwrap();
+        let rows = store.list();
+        let got = target_folders("Notes", &root, &rows);
+        assert_eq!(got, vec![
+            ("Notes".into(), root.clone(), root.clone()),
+            ("Notes / Alpha".into(), root.join("Alpha"), root.clone()),
+            ("Notes / Beta".into(), root.join("Beta"), root.clone()),
+        ]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn target_folders_filters_edge_cases() {
+        let root = std::path::Path::new("/tmp/notes");
+        assert_eq!(target_folders("Notes", root, &[]), vec![("Notes".into(), root.to_path_buf(), root.to_path_buf())]);
+        let row = |id: &str, folder: Option<&str>, parent: Option<&str>, rel: &str| Entry {
+            id: id.into(),
+            meta: Meta { folder: folder.map(str::to_string), parent: parent.map(str::to_string), rel: rel.into(), ..Default::default() },
+            title: id.into(), icon: None, body: "".into(), reminders: vec![], links: vec![], note: None, top: String::new(),
+        };
+        let rows = vec![
+            row("empty", Some(""), None, ""),
+            row("slash", Some("Sub"), None, "Alpha/Sub"),
+            row("child", Some("Sub"), Some("alpha"), "Sub"),
+            row("note", None, None, "Note.md"),
+            row("ok", Some("Inbox"), None, "Inbox"),
+        ];
+        assert_eq!(target_folders("Notes", root, &rows), vec![
+            ("Notes".into(), root.to_path_buf(), root.to_path_buf()),
+            ("Notes / Inbox".into(), root.join("Inbox"), root.to_path_buf()),
+        ]);
+    }
 }
