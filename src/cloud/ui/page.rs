@@ -25,11 +25,11 @@ pub struct Local { pub rows: std::collections::HashMap<String, String>, pub add:
 /// 设置 › 同步's own pages, each behind a row of the home (2026-12-09: the home keeps the account, the folders
 /// and these rows; what is rarely needed, or dangerous, is a page away).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sub { SignIns, Devices, Space, Export }
+pub enum Sub { SignIns, Devices, Space, Export, Conflicts }
 
 impl Sub {
     pub fn title(self) -> &'static str {
-        match self { Sub::SignIns => tr("登录方式", "Ways to sign in"), Sub::Devices => tr("登录的设备", "Where you’re signed in"), Sub::Space => tr("云端空间", "Cloud storage"), Sub::Export => tr("导出数据", "Export your data") }
+        match self { Sub::SignIns => tr("登录方式", "Ways to sign in"), Sub::Devices => tr("登录的设备", "Where you’re signed in"), Sub::Space => tr("云端空间", "Cloud storage"), Sub::Export => tr("导出数据", "Export your data"), Sub::Conflicts => tr("待确认的改动", "Edits to review") }
     }
 }
 
@@ -82,6 +82,7 @@ pub fn page(s: &CloudStatus, view: View, on: &OnAct, local: Option<Local>) -> Di
             Some(Sub::Devices) => body.child(devices(&s.devices, on)),
             Some(Sub::Space) => body.child(storage(s)).children(super::space::space(s.space.as_ref().unwrap_or(&Default::default()), s, on)),
             Some(Sub::Export) => body.child(data(s.export.as_ref(), on)),
+            Some(Sub::Conflicts) => body.child(conflicts(s, on)),
         },
         AccountState::Expired { email } => body.child(account("", email, None, s, on)).child(folders(s, view, on, local)).child(footer(on)),
     }
@@ -277,43 +278,48 @@ pub fn link_error_text(code: &str) -> String {
     }
 }
 
-/// One of this computer's top-level folders: its name (hovered: where it is) and its switch, which says whether
-/// it syncs; a second line only when there is something to know (syncing, with its progress; paused; offline;
-/// edits to review; needs attention, the why on top of the page in `alerts`). ⋯ only on one that syncs: 暂停 or
-/// 继续 a first upload, 检查未使用资源, 停止同步; showing or removing a folder is the sidebar's.
-pub fn folder_row(f: &FolderSync, signed_in: bool, on: &OnAct, place: Option<String>, drive: Option<&str>) -> Div {
+/// One of this computer's top-level folders: its name (hovered: where it is), under it where its sync stands as a
+/// dot and a word (同步中 with its progress, 已同步, 已暂停, 离线, 有冲突, 出错 — what to do on top of the page —
+/// or, not syncing, nothing; 云端有，未同步 for one the cloud has, `paired`), and a word to act on: 同步, or
+/// 取消同步 (asked first). ⋯ on a synced one: 暂停 or 继续 a first upload, 检查未使用资源, 和云端那个分开.
+pub fn folder_row(f: &FolderSync, signed_in: bool, on: &OnAct, place: Option<String>, drive: Option<&str>, paired: bool) -> Div {
     let g = geo();
     let synced = f.library.is_some();
     let id = SharedString::from(format!("sync-folder-{}", f.key));
-    let (k, now) = (f.key.clone(), !synced);
-    let switch = crate::settings::switch(id.clone(), synced).when(signed_in, |d| d.on_click(send(on, Act::Toggle(k, now)))).when(!signed_in, |d| d.opacity(0.5).cursor_default());
-    let line = match &f.state {
-        SyncState::Attention(_) => Some(tr("需要处理", "Needs attention").to_string()),
-        SyncState::Syncing { phase, .. } if *phase != Phase::Checking => Some(state_line(f)),
-        SyncState::Paused { .. } | SyncState::Offline => Some(state_line(f)),
-        SyncState::Synced { .. } if f.conflicts > 0 => Some(crate::localized_count!(f.conflicts, "{} 处改动待确认", "{} edit to review", "{} edits to review", f.conflicts)),
-        _ => None,
-    };
-    let lead = match &f.state {
-        SyncState::Syncing { phase, .. } if *phase != Phase::Checking => Some(Spinner::new(14.).id(SharedString::from(format!("{id}-spin"))).into_any_element()),
-        SyncState::Offline => Some(icon("cloud-slash", 14., color::muted_foreground()).into_any_element()),
-        SyncState::Attention(_) => Some(crate::design::StatusDot::new().into_any_element()),
-        _ => None,
+    let dot = |c: Hsla| crate::design::StatusDot::new().color(c).into_any_element();
+    let syncing = matches!(&f.state, SyncState::Syncing { phase, .. } if *phase != Phase::Checking);
+    let (lead, line): (Option<AnyElement>, Option<String>) = match &f.state {
+        SyncState::Attention(_) => (Some(dot(color::destructive())), Some(tr("出错，需要处理", "Needs attention").into())),
+        _ if syncing => (Some(Spinner::new(12.).id(SharedString::from(format!("{id}-spin"))).into_any_element()), Some(format!("{} · {}", tr("同步中", "Syncing"), state_line(f)))),
+        SyncState::Paused { .. } => (Some(dot(color::muted_foreground())), Some(state_line(f))),
+        SyncState::Offline => (Some(icon("cloud-slash", 12., color::muted_foreground()).into_any_element()), Some(state_line(f))),
+        _ if synced && f.conflicts > 0 => (Some(dot(color::warning())), Some(format!("{} · {}", tr("有冲突", "Conflicts"), crate::localized_count!(f.conflicts, "{} 处改动待确认", "{} edit to review", "{} edits to review", f.conflicts)))),
+        _ if synced => (Some(dot(color::success())), Some(tr("已同步", "Synced").into())),
+        _ if paired => (None, Some(tr("云端有，未同步", "In the cloud, not syncing here").into())),
+        _ => (None, None),
     };
     let progress = progress(&f.state);
     let paused = matches!(f.state, SyncState::Paused { .. });
     let mut items: Vec<(String, Act)> = vec![];
+    // what both devices changed: the documents, to open or settle (one alone opens)
+    if f.conflicts > 0 { items.push((tr("查看冲突", "Review Conflicts").into(), Act::Conflicts(f.key.clone()))) }
+    let review = (f.conflicts > 0).then(|| Act::Conflicts(f.key.clone()));
     if synced {
         // The web client downloads in steps of its own and has no pause.
         if progress.is_some() && !web() { items.push((if paused { tr("继续同步", "Resume Sync") } else { tr("暂停同步", "Pause Sync") }.into(), Act::Pause(f.key.clone(), !paused))) }
         if place.is_some() { items.push((tr("检查未使用资源", "Check for Unused Assets").into(), Act::CheckUnused(f.key.clone()))) }
         // its history to a Git repository too (`mirror_settings`): this computer's folders, the desktop only
         if place.is_some() && MIRRORS { items.push((tr("镜像到 Git 仓库…", "Mirror to Git…").into(), Act::Mirror(f.key.clone()))) }
-        // iOS keeps every folder of the account synced (no switch, nor this)
         // a cloud folder put together with this one when sync was turned on, and not the same after all
         if signed_in && place.is_some() && !crate::cloud::sync_first() { items.push((tr("和云端那个分开…", "Separate from the Cloud One…").into(), Act::Ask(super::space::Ask::Separate { key: f.key.clone(), name: f.name.clone() }))) }
-        if signed_in && !crate::cloud::sync_first() { items.push((tr("停止同步", "Stop Syncing").into(), Act::Toggle(f.key.clone(), false))) }
     }
+    // 同步 (signed out: to signing in) or 取消同步; iOS keeps every folder of the account synced, so neither
+    let button = (!crate::cloud::sync_first()).then(|| if synced {
+        Button::ghost(SharedString::from(format!("{id}-off"))).sized(ButtonSize::Sm).label(tr("取消同步", "Stop Syncing"))
+            .on_click(send(on, Act::Ask(super::space::Ask::Unsync { key: f.key.clone(), name: f.name.clone() }))).into_any_element()
+    } else {
+        Button::outline(SharedString::from(format!("{id}-on"))).sized(ButtonSize::Sm).label(tr("同步", "Sync")).on_click(send(on, Act::Toggle(f.key.clone(), true))).into_any_element()
+    });
     // where it is and, for a folder another service keeps in sync, what Quiet's sync adds or doubles
     let tip: Option<String> = match (&place, drive) {
         (Some(p), Some(d)) => Some(format!("{p}\n{}", drive_note(d, synced))),
@@ -326,15 +332,18 @@ pub fn folder_row(f: &FolderSync, signed_in: bool, on: &OnAct, place: Option<Str
         .children(drive.map(|_| icon("info", 12., color::muted_foreground())));
     let name = match &tip { Some(t) => name.tip(t, None).into_any_element(), None => name.into_any_element() };
     div().w_full().flex().flex_col()
-        .child(div().w_full().px(px(g.item_px)).py(px(g.item_py)).flex().items_center().gap(px(14.))
+        .child(div().w_full().px(px(g.item_px)).py(px(g.item_py)).flex().items_center().gap(px(10.))
             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
                 .child(div().flex().min_w_0().child(name))
-                .children(line.map(|line| div().flex().items_center().gap(px(6.)).text_size(px(g.text)).line_height(px(g.text * 1.5)).text_color(color::muted_foreground())
+                .children(line.map(|line| div().id(SharedString::from(format!("{id}-line"))).flex().items_center().gap(px(6.)).text_size(px(g.text)).line_height(px(g.text * 1.5)).text_color(color::muted_foreground())
                     .children(lead.map(|l| div().h(px(g.text * 1.5)).flex().items_center().child(l)))
-                    .child(div().min_w_0().truncate().child(crate::ui::ui_text(line))))))
+                    .child(div().min_w_0().truncate().child(crate::ui::ui_text(line)))
+                    // 有冲突 · N 处改动待确认 leads to them
+                    .when_some(review.filter(|_| synced && matches!(f.state, SyncState::Synced { .. })), |d, act| d.cursor_pointer().hover(|s| s.text_color(color::foreground()))
+                        .child(icon("chevron-right", 12., color::muted_foreground())).on_click(send(on, act))
+                        .children(crate::devtools::anchor_probe(format!("sync-conflicts-{}", f.name)))))))
             .when(!items.is_empty(), |d| d.child(super::space::more(format!("{id}-more"), items, false, on)))
-            // iOS keeps every folder of the account synced: no switch to turn one off (it would only come down again).
-            .when(!crate::cloud::sync_first(), |d| d.child(div().relative().flex_none().child(switch).children(crate::devtools::anchor_probe(format!("sync-switch-{}", f.name))))))
+            .children(button.map(|b| div().relative().flex_none().child(b).children(crate::devtools::anchor_probe(format!("sync-button-{}", f.name))))))
         .when_some(progress, |d, p| d.child(div().w_full().px(px(g.item_px)).pb(px(g.item_py))
             .child(Progress::new(p).id(SharedString::from(format!("{id}-progress"))).w_full())))
 }
@@ -353,7 +362,7 @@ pub fn folders(s: &CloudStatus, view: View, on: &OnAct, local: Option<Local>) ->
     let (mut places, add, drives, mut under) = local.map_or((Default::default(), None, Default::default(), Default::default()), |l| (l.rows, Some(l.add), l.drives, l.under));
     let mut rows: Vec<AnyElement> = if s.folders.is_empty() {
         vec![div().px(px(g.item_px)).py(px(g.item_py)).text_size(px(g.text)).text_color(color::muted_foreground()).child(if web() { tr("这个浏览器里还没有打开文件夹。", "No folders are open in this browser yet.") } else if phone_like() { tr("这台设备上还没有文件夹。", "There are no folders on this device yet.") } else { tr("这台电脑上还没有文件夹。", "There are no folders on this computer yet.") }).into_any_element()]
-    } else { s.folders.iter().map(|f| folder_row(f, signed_in, on, places.remove(&f.key), drives.get(&f.key).map(String::as_str)).children(under.remove(&f.key)).into_any_element()).collect() };
+    } else { s.folders.iter().map(|f| folder_row(f, signed_in, on, places.remove(&f.key), drives.get(&f.key).map(String::as_str), s.paired.contains_key(&f.key)).children(under.remove(&f.key)).into_any_element()).collect() };
     rows.extend(add);
     let fold = |which: Fold, open: bool, label: String| div().id(SharedString::from(format!("sync-fold-{which:?}"))).w_full().px(px(g.item_px)).py(px(g.item_py)).flex().items_center().gap(px(8.)).cursor_pointer()
         .hover(|d| d.bg(color::accent()))
@@ -523,3 +532,67 @@ impl Workspace {
 
 /// Settings › Sync offers a synced folder's Git mirror (`mirror_settings`): the desktop only.
 const MIRRORS: bool = cfg!(not(any(target_family = "wasm", target_os = "ios", target_os = "android")));
+
+/// 待确认的改动 (cloud-sync.md §6.5): every record still to decide, by folder — the document, where it is,
+/// which device changed it and when — with 打开 (the page with its bar, the first choice) and the bar's
+/// picks, to settle it without opening. A file deleted or moved away since: their version back, or let go.
+pub fn conflicts(s: &CloudStatus, on: &OnAct) -> Div {
+    let g = geo();
+    let mut out = div().w_full().flex().flex_col().gap(px(g.section_gap));
+    out = out.child(div().text_size(px(g.text)).line_height(px(g.text * 1.5)).text_color(color::muted_foreground())
+        .child(crate::ui::ui_para(tr("两台设备改了同一段时，Quiet 先留这台设备的，另一台的版本记在这里，等你决定。打开文档能在冲突的地方看到两边，再选。", "When two devices change the same part, Quiet keeps this device’s and keeps the other one’s here for you to decide. Open the document to see both side by side where they differ, then choose.").to_string())));
+    let mut any = false;
+    for f in &s.folders {
+        let Some(list) = s.pending.get(&f.key).filter(|l| !l.is_empty()) else { continue };
+        any = true;
+        let rows: Vec<AnyElement> = list.iter().enumerate().map(|(i, p)| conflict_row(f, p, i, on).into_any_element()).collect();
+        // the folder's name over its card, as a group's caption is set
+        out = out.child(div().w_full().flex().flex_col().gap(px(g.label_gap))
+            .child(div().px(px(4.)).text_size(px(crate::theme::ui_font())).line_height(px(crate::theme::ui_font() + 5.)).font_weight(FontWeight::SEMIBOLD).text_color(crate::theme::Theme::sidebar_section()).child(crate::ui::ui_text(f.name.clone())))
+            .child(group(SharedString::from(format!("sync-conflicts-{}", f.key)), None, rows)));
+    }
+    if !any { out = out.child(group("sync-conflicts-none", None, vec![div().w_full().child(Item::new(tr("没有待确认的改动", "Nothing to review").to_string())).into_any_element()])) }
+    out
+}
+
+fn conflict_row(f: &FolderSync, p: &fdl_core::remote::cloud::conflict::Pending, i: usize, on: &OnAct) -> Div {
+    use crate::cloud::Keep;
+    let g = geo();
+    let id = format!("sync-conflict-{}-{i}", f.key);
+    let title = super::space::display_name(&p.path);
+    let title = title.rsplit_once('.').filter(|(n, _)| !n.is_empty()).map_or(title.clone(), |(n, _)| n.to_string());
+    // where it is in the folder (whose name heads the card)
+    let dir = p.path.rsplit_once('/').map(|(d, _)| d.replace('/', " / "));
+    let device = super::conflict::outside_name(&p.device);
+    let who = if p.outside { crate::localized_format!("{} 改的", "Changed by {}", device) } else { crate::localized_format!("在 {} 上改的", "Changed on {}", device) };
+    let places = (p.places > 1).then(|| crate::localized_count!(p.places, "{} 处", "{} place", "{} places", p.places));
+    let desc = [dir, Some(who), places, Some(ago(p.time))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let b = |n: &str, label: String, act: Act, outline: bool| {
+        let bid = SharedString::from(format!("{id}-{n}"));
+        div().relative().child((if outline { Button::outline(bid) } else { Button::ghost(bid) }).sized(ButtonSize::Sm).label(label).on_click(send(on, act)))
+            .children(crate::devtools::anchor_probe(format!("conflict-{n}-{title}"))).into_any_element()
+    };
+    let settle = |k: Keep| Act::Settle(p.record.clone(), k);
+    let buttons: Vec<AnyElement> = if p.gone { vec![
+        b("theirs", crate::localized_format!("用 {} 的恢复", "Restore {}’s", device), settle(Keep::Theirs), true),
+        b("mine", tr("不用了", "Let it go").into(), settle(Keep::Mine), false),
+    ] } else if p.reverse { vec![
+        b("open", tr("打开", "Open").into(), Act::OpenConflict(f.key.clone(), p.path.clone()), true),
+        b("mine", tr("知道了", "Got it").into(), settle(Keep::Mine), false),
+        b("theirs", tr("恢复我的", "Restore mine").into(), settle(Keep::Theirs), false),
+        b("both", tr("都保留", "Keep both").into(), settle(Keep::Both), false),
+    ] } else { vec![
+        b("open", tr("打开", "Open").into(), Act::OpenConflict(f.key.clone(), p.path.clone()), true),
+        b("mine", if p.outside { tr("保留我的", "Keep mine") } else { tr("保留这台设备的", "Keep this device’s") }.into(), settle(Keep::Mine), false),
+        b("theirs", crate::localized_format!("用 {} 的", "Use {}’s", device), settle(Keep::Theirs), false),
+        b("both", tr("都保留", "Keep both").into(), settle(Keep::Both), false),
+    ] };
+    div().w_full().px(px(g.item_px)).py(px(g.item_py)).flex().flex_col().gap(px(8.))
+        .child(div().flex().flex_col().gap(px(2.)).min_w_0()
+            .child(div().min_w_0().truncate().text_size(px(g.text)).line_height(px(g.text * 1.375)).text_color(color::foreground()).child(crate::ui::ui_text(title)))
+            .child(div().min_w_0().truncate().text_size(px(g.text_xs)).line_height(px(g.text_xs * 1.5)).text_color(color::muted_foreground()).child(crate::ui::ui_text(desc)))
+            .when(p.gone, |d| d.child(div().flex().items_center().gap(px(6.)).text_size(px(g.text_xs)).line_height(px(g.text_xs * 1.5)).text_color(color::muted_foreground())
+                .child(crate::design::StatusDot::new().color(color::warning()))
+                .child(crate::ui::ui_text(tr("这个文件已经删除或移走了", "This file was deleted or moved away").to_string())))))
+        .child(div().flex().flex_wrap().items_center().gap(px(6.)).children(buttons))
+}

@@ -16,6 +16,14 @@ pub struct CloudStatus {
     pub folders: Vec<FolderSync>,
     /// Libraries in the cloud with no folder on this device (offered for download).
     pub elsewhere: Vec<Library>,
+    /// Folders here not syncing yet that are one of the account's cloud folders (folder key → library,
+    /// [`super::local::pair`]): shown once, as the folder here, and left out of `elsewhere`.
+    #[serde(default)]
+    pub paired: std::collections::BTreeMap<String, String>,
+    /// Each folder's conflict records still to decide, on their files as they are now (folder key →
+    /// [`super::conflict::pending`]): 设置 › 同步 › 待确认的改动 lists them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pending: std::collections::BTreeMap<String, Vec<super::conflict::Pending>>,
     /// Where the account is signed in (signed in, desktop only; the web client links to the account page).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<Session>,

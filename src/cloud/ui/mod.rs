@@ -102,6 +102,12 @@ pub enum Act {
     Go(Option<page::Sub>),
     /// Open or close one of the home's folded rows.
     Fold(page::Fold),
+    /// A folder's 有冲突 (key): its one document opened at the bar, or 待确认的改动.
+    Conflicts(String),
+    /// A document with a conflict opened and scrolled to its first bar (key, path in the folder).
+    OpenConflict(String, String),
+    /// A pick made from 待确认的改动 without opening the document (the record).
+    Settle(PathBuf, super::Keep),
 }
 
 /// Where a piece sends its acts.
@@ -376,7 +382,13 @@ impl Workspace {
             Act::Mirror(key) => self.open_mirror(&key, cx),
             Act::CheckUnused(key) => if let Some((_, dir)) = self.store.top_keys_dirs().into_iter().find(|(k, _)| *k == key) { self.check_unused(dir, cx) },
             // signed out, the menu's 同步到云端 leads to signing in first
-            Act::Toggle(key, on) => if on && !matches!(Cloud::status(cx).account, AccountState::SignedIn { .. }) { self.open_settings(crate::settings::Page::Sync, cx) } else { Cloud::set_folder(&key, on, cx) },
+            Act::Toggle(key, on) => {
+                let s = Cloud::status(cx);
+                if on && !matches!(s.account, AccountState::SignedIn { .. }) { self.open_settings(crate::settings::Page::Sync, cx) }
+                // one the cloud has already (local::pair): joined and put together, nothing asked
+                else if let Some(lib) = s.paired.get(&key).filter(|_| on).cloned() { Cloud::join(&key, &format!("+{lib}"), cx) }
+                else { Cloud::set_folder(&key, on, cx) }
+            }
             Act::SyncHere(lib, name) => {
                 // the web client opens it in this browser: nowhere to put it
                 let into = if crate::cloud::web_client() { PathBuf::new() } else { crate::devtools::take_pick().and_then(|p| p.into_iter().next()).unwrap_or_else(|| super::default_place(&name, cx)) };
@@ -407,6 +419,28 @@ impl Workspace {
                 // 云端空间 counts the space as it opens, and what this device has unused
                 if sub == Some(page::Sub::Space) { Cloud::load_space(cx); self.find_unused_for_space(cx) }
                 self.settings_scroll.set_offset(Default::default());
+            }
+            Act::Conflicts(key) => {
+                let s = Cloud::status(cx);
+                match s.pending.get(&key).map(Vec::as_slice) {
+                    Some([one]) if !one.gone => return self.cloud_act(Act::OpenConflict(key, one.path.clone()), window, cx),
+                    _ => {
+                        self.open_settings(crate::settings::Page::Sync, cx);
+                        Cloud::set_view(cx, |v| v.sub = Some(page::Sub::Conflicts));
+                        self.settings_scroll.set_offset(Default::default());
+                    }
+                }
+            }
+            Act::OpenConflict(key, path) => {
+                self.cloud_act(Act::OpenFile(key, path), window, cx);
+                self.conflicts_for = None;
+                self.sync_conflicts(cx);
+                if let Some(ed) = self.editor.clone() { ed.update(cx, |e, cx| e.reveal_first_cloud_bar(cx)) }
+            }
+            Act::Settle(record, keep) => {
+                Cloud::resolve(&record, keep, cx);
+                if let Some(id) = self.current.clone() { self.refresh_conflict_bars(&id, cx) }
+                self.show_toast_kind(crate::ui::ToastKind::Success, tr("已处理", "Done"), cx);
             }
             Act::Fold(which) => Cloud::set_view(cx, |v| match which { page::Fold::Elsewhere => v.elsewhere = !v.elsewhere, page::Fold::Deleted => v.deleted = !v.deleted }),
             Act::Reveal(key, path) => {
