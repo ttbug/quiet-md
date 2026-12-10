@@ -5,7 +5,7 @@
 //!   dclick x y | rclick x y | drag x1 y1 x2 y2 | shot <name> | burst <name> n |
 //!   nav back | nav forward (a mouse's back / forward side button) |
 //!   mods shift|cmd|alt|ctrl… (held for the mouse steps after it; `mods none` lets go) |
-//!   mark <text> (IME composition) | commit <text> | nkey <letter> (a real
+//!   mark <text> (IME composition) | commit <text> | nkey <keystroke> (a native
 //!   key press through AppKit, so the active input method sees it) |
 //!   activate (make the window key; takes focus) | quit |
 //!   pick <path>[|<path>...] (answers the next file dialog instead of showing it)
@@ -19,6 +19,7 @@
 //!   windows <n> (that many windows are open; else the run ends with exit code 3) |
 //!   caret (logs `caret <y> of <height> at <top>`: the caret line's middle on the page, the page's top in the window) |
 //!   sel [label] (logs the caret's unit, offset, x/y on the page, goal column and the text after it) |
+//!   selection <file> (write the editor's selected text to a file) |
 //!   showing <title> (the document or folder page in front has that title; else the run ends with exit code 3) |
 //!   frame (logs `frame <w> <h> sidebar <open> <width>`: the window's size and its sidebar) |
 //!   url <quietmd://…> | url @<file> (a link handed over as `quiet open` hands one, or the one in that file; logs the block selected after it) |
@@ -258,10 +259,10 @@ pub fn start(window: &mut Window, cx: &mut App) {
                     }
                     continue
                 }
-                // `downat` / `dragat` / `upat` / `moveat <name> [fx fy]`: press, drag, release or move
-                // at a point of a tracked control or sidebar row, `fx fy` of its width and height
+                // `downat` / `dragat` / `upat` / `moveat` / `clickat` / `rclickat <name> [fx fy]`: press,
+                // drag, release, move, click or right-click at a point of a tracked control or sidebar row, `fx fy` of its width and height
                 // from its top-left (default its middle). Not there: stop, as `anchor` does.
-                "downat" | "dragat" | "upat" | "moveat" => {
+                "downat" | "dragat" | "upat" | "moveat" | "clickat" | "dclickat" | "rclickat" => {
                     let words: Vec<&str> = rest.split_whitespace().collect();
                     let frac = (words.len() >= 3).then(|| (words[words.len() - 2].parse::<f32>().ok(), words[words.len() - 1].parse::<f32>().ok())).and_then(|(x, y)| x.zip(y));
                     let name = if frac.is_some() { words[..words.len() - 2].join(" ") } else { words.join(" ") };
@@ -278,7 +279,7 @@ pub fn start(window: &mut Window, cx: &mut App) {
                         Ok((x, y)) => {
                             eprintln!("devtools: {cmd} {name:?} at {x} {y}");
                             resolved = format!("{x} {y}");
-                            (match cmd { "downat" => "down", "dragat" => "dragto", "upat" => "up", _ => "move" }, resolved.as_str())
+                            (match cmd { "downat" => "down", "dragat" => "dragto", "upat" => "up", "clickat" => "click", "dclickat" => "dclick", "rclickat" => "rclick", _ => "move" }, resolved.as_str())
                         }
                         Err(e) => { eprintln!("devtools: {cmd}: {e}"); std::process::exit(3); }
                     }
@@ -397,6 +398,19 @@ pub fn start(window: &mut Window, cx: &mut App) {
                     }).unwrap_or_default();
                     let path = format!("{}/{name}.pointers", std::env::var("FDL_SHOTS").unwrap_or_else(|_| "/tmp".into()));
                     match std::fs::write(&path, grid) { Ok(()) => eprintln!("devtools: saved {path}"), Err(e) => eprintln!("devtools: pointers failed: {e}") }
+                    continue
+                }
+                "selection" => {
+                    let selected = handle.update(cx, |root, _, cx| {
+                        let ws = root.downcast::<crate::app::Workspace>().ok()?;
+                        Some(ws.read(cx).editor.as_ref()?.read(cx).core.selected_text())
+                    }).ok().flatten();
+                    let result = selected.ok_or_else(|| std::io::Error::other("no document editor"))
+                        .and_then(|text| std::fs::write(rest.trim(), text));
+                    if let Err(e) = result {
+                        eprintln!("devtools: selection: {e}");
+                        std::process::exit(3);
+                    }
                     continue
                 }
                 "caret" => {
@@ -634,6 +648,16 @@ pub fn start(window: &mut Window, cx: &mut App) {
                         handle.update(cx, |_, window, cx| b.update(cx, |me, cx| { me.pointer = at; crate::board::tools::image::drop_files(me, p, window, cx) })).unwrap();
                         return;
                     }
+                    // An open page (not a folder page) takes it as the editor's drop target does.
+                    let page = handle.update(cx, |ws, _, _| (!matches!(ws.view, crate::app::View::Default | crate::app::View::Folder)).then(|| ws.editor.clone()).flatten()).ok().flatten();
+                    if let (Some(ed), Some(p)) = (page, paths.as_ref()) {
+                        let p = p.clone();
+                        handle.update(cx, |_, window, cx| ed.update(cx, |e, cx| {
+                            e.file_drag_over(at, &p, true, cx);
+                            if drop { FILE_DRAG.lock().unwrap().take(); e.drop_file_paths(&p, window, cx); }
+                        })).unwrap();
+                        return;
+                    }
                     handle.update(cx, |ws, window, cx| match paths {
                         // Over the sidebar the tree takes it; otherwise the page.
                         Some(p) if drop => { FILE_DRAG.lock().unwrap().take(); if ws.sidebar_drop_at(at, cx) { ws.sidebar_files_dropped(p, cx); } else { ws.file_drag_at(at, p.clone(), cx); ws.file_drop_paths(p, window, cx); } }
@@ -660,27 +684,6 @@ pub fn start(window: &mut Window, cx: &mut App) {
             }
             if cmd == "check-save-safety" {
                 cx.update(|cx| crate::app::check_save_safety(rest.trim(), cx));
-                continue;
-            }
-            if cmd == "check-markdown-refresh" {
-                cx.update(crate::app::check_markdown_refresh);
-                continue;
-            }
-            #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
-            if cmd == "check-memos-windows" {
-                cx.update(crate::memos::check_windows);
-                continue;
-            }
-            if cmd == "check-agent-references" {
-                cx.update(|cx| crate::agent::check_references(rest.trim(), cx));
-                continue;
-            }
-            if cmd == "check-agent-writeback" {
-                cx.update(|cx| crate::agent::check_writeback(rest.trim(), cx));
-                continue;
-            }
-            if cmd == "check-agent-library" {
-                cx.update(|cx| crate::agent::check_library_tools(rest.trim(), cx));
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -1115,32 +1118,45 @@ mod native {
         }
     }
 
-    /// Key down + up for a lowercase letter, delivered to the view's
-    /// `keyDown:` so it goes through `interpretKeyEvents:` and the input method.
-    pub fn key(ns_view: usize, letter: &str) {
+    /// Send a native key event to this test window without taking focus.
+    pub fn key(ns_view: usize, stroke: &str) {
         const CODES: &str = "asdfhgzxcv_bqweryt123465=97-80]ou[ip_lj'k;\\,/nm.";
-        let Some(code) = CODES.find(letter) else { return };
+        let Ok(key) = crate::shortcuts::parse_key(stroke) else { return };
+        let Some(code) = CODES.find(key.key.as_str()).filter(|_| key.key.len() == 1 && key.key != "_") else { return };
+        let m = key.modifiers;
+        // NSEventModifierFlags for Shift, Control, Option, Command and Fn.
+        let flags = (u64::from(m.shift) << 17) | (u64::from(m.control) << 18) | (u64::from(m.alt) << 19)
+            | (u64::from(m.platform) << 20) | (u64::from(m.function) << 23);
         unsafe {
             let view = ns_view as *mut Object;
             let win: *mut Object = msg_send![view, window];
             let number: isize = msg_send![win, windowNumber];
             let nil: *mut Object = std::ptr::null_mut();
-            let s: *mut Object = msg_send![class!(NSString), alloc];
-            let s: *mut Object = msg_send![s, initWithBytes: letter.as_ptr() length: letter.len() encoding: 4usize];
+            let ns_string = |text: &str| -> *mut Object {
+                let s: *mut Object = msg_send![class!(NSString), alloc];
+                let s: *mut Object = msg_send![s, initWithBytes: text.as_ptr() length: text.len() encoding: 4usize];
+                msg_send![s, autorelease]
+            };
+            let letter = ns_string(&key.key);
+            let characters = ns_string(key.key_char.as_deref().unwrap_or(&key.key));
             for (kind, sel) in [(10u64, true), (11u64, false)] {
                 let ev: *mut Object = msg_send![class!(NSEvent),
                     keyEventWithType: kind
                     location: CGPoint::new(0., 0.)
-                    modifierFlags: 0u64
+                    modifierFlags: flags
                     timestamp: 0f64
                     windowNumber: number
                     context: nil
-                    characters: s
-                    charactersIgnoringModifiers: s
+                    characters: characters
+                    charactersIgnoringModifiers: letter
                     isARepeat: false
                     keyCode: code as u16];
                 if sel {
-                    let _: () = msg_send![view, keyDown: ev];
+                    // Command shortcuts normally reach the view as key equivalents.
+                    let handled: objc::runtime::BOOL = if m.platform { msg_send![view, performKeyEquivalent: ev] } else { objc::runtime::NO };
+                    if handled == objc::runtime::NO {
+                        let _: () = msg_send![view, keyDown: ev];
+                    }
                 } else {
                     let _: () = msg_send![view, keyUp: ev];
                 }

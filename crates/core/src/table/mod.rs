@@ -11,6 +11,7 @@ pub mod field;
 pub mod formula;
 #[cfg(test)]
 mod fuzz_tests;
+pub mod folder;
 pub mod model;
 pub mod ops;
 pub mod order;

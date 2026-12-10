@@ -6,7 +6,6 @@
 pub(crate) const APP_ID: &str = "com.s1dashu.quietmd";
 
 mod app;
-mod agent;
 mod agent_connect;
 #[cfg(unix)]
 mod big_alloc;
@@ -58,11 +57,10 @@ mod history_folder;
 #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
 mod mirror_settings;
 mod folder_page;
+mod folder_table;
 mod masonry;
 mod html;
 mod input;
-#[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
-mod memos;
 mod logging;
 mod modes;
 mod spelling;
@@ -124,6 +122,7 @@ mod ios_apple;
 #[cfg(target_os = "android")]
 mod android;
 mod gallery;
+mod home_shortcuts;
 mod shortcuts;
 #[allow(dead_code, unused_imports)]
 mod feishu_theme;
@@ -359,6 +358,8 @@ fn main() {
         #[cfg(target_os = "macos")]
         set_app_icon();
         init_app(cx);
+        // The settings may have been read before the system could take the long-press items.
+        home_shortcuts::install();
         #[cfg(target_os = "android")]
         android::install_back();
         let quick_enabled = !scripted;
