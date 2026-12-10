@@ -912,12 +912,7 @@ pub fn mirror_push(key: &str, root: PathBuf, force: bool, cx: &mut App) -> Task<
         let mut api = ctx.home.api(ctx.http.clone(), local::platform());
         api.token = Some(ctx.token.clone());
         let src = fdl_core::remote::cloud::history::CloudHistory::new(&ctx.run(), api, &lib, Some(root));
-        // iOS has no `http_for` (its HTTP is NSURLSession's): the app's own client reaches the repository too
-        #[cfg(target_os = "ios")]
-        let http = { let _ = &m; ctx.http.clone() };
-        #[cfg(not(target_os = "ios"))]
-        let http = local::http_for(&m.url, None);
-        place.run(&key, &src, &*http, force)
+        place.run(&key, &src, &*local::http_for(&m.url, None), force)
     })
 }
 

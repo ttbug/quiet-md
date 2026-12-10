@@ -11,7 +11,7 @@ use gpui::*;
 use std::path::PathBuf;
 
 /// What 打开文件… offers: Markdown, edited in place.
-pub const MARKDOWN_EXTS: [&str; 4] = ["md", "markdown", "mdown", "mdx"];
+pub const MARKDOWN_EXTS: [&str; 3] = ["md", "markdown", "mdown"];
 
 pub fn is_markdown_path(p: &std::path::Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| MARKDOWN_EXTS.contains(&e.to_ascii_lowercase().as_str()))
@@ -161,16 +161,6 @@ impl Workspace {
         }
     }
 
-    /// The file of a page in `vault` whose 属性 aliases include `name` (Obsidian's
-    /// `[[别名]]` with no file of that name), letter case aside; the shortest path first.
-    pub(crate) fn alias_file(&self, name: &str, vault: &std::path::Path) -> Option<std::path::PathBuf> {
-        let name = name.trim().to_lowercase();
-        if name.is_empty() { return None }
-        self.entries.iter().filter(|e| e.aliases.iter().any(|a| a.to_lowercase() == name))
-            .filter_map(|e| self.store.file_path(&e.id)).filter(|p| p.starts_with(vault))
-            .min_by_key(|p| (p.components().count(), p.as_os_str().len()))
-    }
-
     /// A relative link (`[周报](../工作/周报.md)`, `[报告](附件/报告.pdf)`,
     /// `[[page]]`): a document of the library, or a Markdown file, opens
     /// here; any other file opens in its app, and a folder, or a file that
@@ -185,8 +175,7 @@ impl Workspace {
             Some(raw) => {
                 let (name, anchor) = crate::markdown::wiki_parts(raw);
                 let vault = crate::markdown::wiki_vault(&source, self.store.folder_dir(None).as_deref(), &self.store.top_dirs());
-                let found = crate::markdown::resolve_wiki(name, &source, &vault).or_else(|| self.alias_file(name, &vault));
-                (found.unwrap_or_default(), anchor.to_string())
+                (crate::markdown::resolve_wiki(name, &source, &vault).unwrap_or_default(), anchor.to_string())
             }
             None => {
                 let (name, anchor) = url.split_once('#').unwrap_or((url, ""));

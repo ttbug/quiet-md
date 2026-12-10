@@ -108,8 +108,6 @@ fn menu_bar(markdown: bool) -> Vec<Menu> {
                     MenuItem::os_action(tr("全选", "Select All"), k::SelectAll, OsAction::SelectAll),
                     MenuItem::separator(),
                     MenuItem::action(tr("整理本文空格", "Add Spaces Between Chinese and English"), k::SpaceCjk),
-                    MenuItem::action(tr("格式化 JSON", "Format JSON"), k::FormatJson),
-                    MenuItem::action(tr("压缩 JSON", "Compact JSON"), k::CompactJson),
                 ]
             },
             disabled: false,
@@ -388,10 +386,6 @@ pub enum Confirm {
     Import { what: DropImport, target: crate::sidebar_drop::SidebarDropAt },
     /// 添加文件夹… on a very big folder: add it? The first one is asked about.
     AddFolder(Vec<(std::path::PathBuf, fdl_core::shown::Survey)>),
-    /// 设置 › 版本历史's 保存本机历史版本 turned off (#611): what that means, then off.
-    HistoryOff,
-    /// 设置 › 版本历史's 清除本机历史版本: how many versions and bytes go.
-    ClearHistory(usize, u64),
     /// The web's 新建文件夹 (its 添加文件夹…): the name typed.
     NewFolder(Entity<crate::input::TextField>),
 }
@@ -692,8 +686,6 @@ impl Workspace {
         let search = cx.new(|cx| {
             let mut f = TextField::new("搜索", cx);
             f.placeholder_color = Theme::text_disabled();
-            // Tab completes a tag being typed (`search_tab`)
-            f.tab_events = true;
             f
         });
         let settings_filter = cx.new(|cx| {
@@ -756,7 +748,6 @@ impl Workspace {
                         this.search_sel = this.default_search_sel(cx);
                         this.search_scroll.set_offset(point(px(0.), px(0.)));
                     }
-                    TextFieldEvent::Tab => this.search_tab(window, cx),
                     TextFieldEvent::Up => this.move_search_sel(-1, cx),
                     TextFieldEvent::Down => this.move_search_sel(1, cx),
                     TextFieldEvent::Submit => {
@@ -1266,7 +1257,7 @@ impl Workspace {
         };
         let meta = self.entries.iter().find(|e| e.id == id).map(|e| e.meta.clone());
         let modified = meta.as_ref().map_or_else(crate::time::now, |m| m.modified);
-        let width = meta.as_ref().and_then(|m| m.width);
+        let width = meta.as_ref().map(|m| m.width).unwrap_or_default();
         let pinned = meta.as_ref().is_some_and(|m| !m.catalogue_closed);
         let editor = cx.new(|cx| {
             let mut e = Editor::new(doc, modified, width, window, cx);
@@ -1935,8 +1926,6 @@ impl Workspace {
                 entry.body = core.doc.plain_text().into();
                 entry.reminders = core.doc.reminders();
                 entry.links = core.doc.doc_links();
-                entry.tags = core.doc.tags();
-                entry.aliases = core.doc.aliases();
             }
             cx.notify();
         };
@@ -1976,7 +1965,7 @@ impl Workspace {
         self.settle_tree_writes(cx);
         self.follow_moved_links(cx);
         let doc = &ed.read(cx).core.doc;
-        let (title, icon, body, reminders, links, tags, aliases) = (doc.title.text.clone(), doc.icon.clone(), doc.plain_text(), doc.reminders(), doc.doc_links(), doc.tags(), doc.aliases());
+        let (title, icon, body, reminders, links) = (doc.title.text.clone(), doc.icon.clone(), doc.plain_text(), doc.reminders(), doc.doc_links());
         // When the oldest unsaved edit was made: a change on disk from before it was never taken in.
         let since = self.dirty_since.and_then(|t| web_time::SystemTime::now().checked_sub(t.elapsed()));
         match self.store.with(Some(&id), |s| s.save_editor_naming_later_since(&id, doc, since)) {
@@ -1989,8 +1978,6 @@ impl Workspace {
                     e.body = body.into();
                     e.reminders = reminders;
                     e.links = links;
-                    e.tags = tags;
-                    e.aliases = aliases;
                     e.meta = self.store.as_row(&id, meta.clone());
                 }
                 // The same file through a nested top-level folder: what was written is its baseline too.
@@ -2160,7 +2147,7 @@ impl Workspace {
             // A folder with a 正文 is mentioned as that document (#357).
             .filter(|(e, twin)| e.note.is_none() && !**twin)
             .map(|(e, _)| e)
-            .map(|e| crate::editor::links::DocRef { id: e.id.clone(), title: e.title.clone(), icon: e.icon.clone(), folder: e.meta.folder.is_some(), glyph: e.meta.named_by_file().then(|| crate::search::file_glyph(&e.meta)), modified: e.meta.modified, opened: e.meta.opened, aliases: e.aliases.clone() })
+            .map(|e| crate::editor::links::DocRef { id: e.id.clone(), title: e.title.clone(), icon: e.icon.clone(), folder: e.meta.folder.is_some(), glyph: e.meta.named_by_file().then(|| crate::search::file_glyph(&e.meta)), modified: e.meta.modified, opened: e.meta.opened })
             .collect();
         let backlinks = self
             .entries
@@ -2357,8 +2344,11 @@ impl Workspace {
         }
         let record_more = self.more_btn_bounds.clone();
         let doc_open = self.doc_menu;
+        // the 评论 column's edge carried up through the bar to the plane's top (the bar's buttons stay over it)
+        let column_edge = self.current.is_some() && self.editor.as_ref().is_some_and(|e| e.read(cx).comment_column());
         div()
             .id("top-bar").relative()
+            .when(column_edge, |d| d.child(div().absolute().top_0().bottom_0().right(px(crate::editor::comments::COLUMN - 1.)).w(px(1.)).bg(crate::design::color::border())))
             // A phone: a tap on the bar puts the keyboard away, as a drag down the page does.
             .when(compact, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|w, _, window, cx| {
                 if let Some(e) = w.editor.clone() { e.update(cx, |e, cx| e.step_aside(window, cx)); }

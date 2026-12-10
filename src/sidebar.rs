@@ -365,8 +365,7 @@ impl Workspace {
             .flex_none()
             .flex()
             .flex_col()
-            // also a phone's drawer, over who is signed in: one tap to 设置 rather than two through the menu (#624)
-            .when(self.batch.is_none() && (!nav_user || cfg!(mobile)), |d| {
+            .when(self.batch.is_none() && !nav_user, |d| {
                 d.child(footer_slot(
                     footer_row("ft-settings", "settings-gear", crate::settings::tr("设置", "Settings"))
                         .on_click(cx.listener(|w, _, _, cx| w.show_view(View::Settings, cx))),
@@ -902,10 +901,7 @@ impl Workspace {
             }))
             .child(title)
             // edits from another device wait for a pick here (设置 › 同步 › 待确认的改动): the sync status's warning dot
-            // on the folders on the way too, and the top-level folder's heading, so one deep in a folded folder shows
-            .children((crate::cloud::Cloud::any_conflict(cx) && if heading { crate::shared_store::top_of_row(&e.id).and_then(|k| self.store.top_path(k)).is_some_and(|d| crate::cloud::Cloud::conflict_under(&d, cx)) }
-                    else if folder { self.store.folder_dir(Some(&e.id)).is_some_and(|d| crate::cloud::Cloud::conflict_under(&d, cx)) }
-                    else { self.store.file_path(note.unwrap_or(&e.id)).is_some_and(|p| crate::cloud::Cloud::has_conflict(&p, cx)) })
+            .children((!folder && !heading && crate::cloud::Cloud::any_conflict(cx) && self.store.file_path(note.unwrap_or(&e.id)).is_some_and(|p| crate::cloud::Cloud::has_conflict(&p, cx)))
                 .then(|| div().id(SharedString::from(format!("conflict-dot-{}", e.id))).flex_none().mr(px(10. + give)).flex().items_center()
                     .tip(crate::settings::tr("有改动待确认", "Edits to review"), None)
                     .child(crate::design::StatusDot::new().color(crate::design::color::warning()))))
@@ -995,8 +991,8 @@ impl Workspace {
                 .on_click(cx.listener({ let id = new_window.clone(); move |w, _, window, cx| { w.row_menu = None; w.open_in_new_tab(&id, true, window, cx) } })))
             .child(item("rm-side", "page-width", crate::settings::tr("在右侧打开", "Open to the Side")).on_hover(set_sub(false))
                 .on_click(cx.listener({ let id = new_window.clone(); move |w, _, window, cx| { w.row_menu = None; w.open_to_side(&id, window, cx) } })))
-            // the web and a phone have one window and no file manager: neither of these
-            .when(!cfg!(any(target_family = "wasm", mobile)), |d| d.child(
+            // the web has one window and no file manager: neither of these
+            .when(!cfg!(target_family = "wasm"), |d| d.child(
                 item("rm-window", "copy", crate::settings::text("在新窗口中打开"))
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, window, cx| w.open_in_new_window(new_window.clone(), window, cx))),

@@ -178,8 +178,7 @@ impl TableView {
             (f.ty, editors::edit_text(f, r.get(f.id)))
         };
         self.sel = Some(Sel { anchor: cell, head: cell });
-        // computed, or a 文件夹表's value its column can't hold: shown, not edited
-        if ty.computed() || self.state.read(cx).doc.base.locked.contains(&cell) { return; }
+        if ty.computed() { return; }
         let under = self.cell_origin(cell, cx).map(|(p, _, h)| point(p.x, p.y + px(h + 2.)));
         match ty {
             FieldType::Checkbox => { self.toggle_check(cell, cx); }

@@ -27,7 +27,7 @@ pub mod menus;
 pub(crate) mod overlays;
 mod numbering;
 mod proof;
-pub(crate) mod props;
+mod props;
 mod reading;
 mod scrollbar;
 pub mod reminder;

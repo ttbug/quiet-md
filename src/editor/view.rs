@@ -11,7 +11,6 @@ use crate::theme;
 use crate::input::{TextField, TextFieldEvent, clamp_range, from16, live_marked, to16};
 use crate::model::*;
 use crate::store::PageWidth;
-use fdl_core::editor::json::{JsonFormat, JsonFormatError};
 use gpui::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -151,8 +150,6 @@ pub enum Menu {
     Reminder { block: BlockId, offset: usize },
     /// 属性: the menu of the property named `key`.
     Prop { key: String },
-    /// A date 属性's calendar (shadcn's DatePicker), the month it shows.
-    PropDate { key: String, month: (i64, u32) },
 }
 
 pub type BoundsMap = Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>;
@@ -296,8 +293,7 @@ pub struct Editor {
     pub cm: super::comments::CommentUi,
     pub replace_field: Entity<TextField>,
     /// 页宽设置 of this document.
-    /// The document's own 页宽; `None` follows 设置 › 外观 › 默认页宽.
-    pub page_width: Option<PageWidth>,
+    pub page_width: PageWidth,
     /// Side margins and catalogue state for this frame's pane width.
     pub(super) layout: super::catalogue::PageLayout,
     /// 文档目录 pinned open (per document).
@@ -415,7 +411,7 @@ impl EventEmitter<EditorEvent> for Editor {}
 /// Where the conflict bars sit: over (or, `true`, under) a block, or over the title; worked out
 /// again when the document or the bars change (the key).
 #[derive(Default)]
-pub struct CloudPlace { pub key: Option<(u64, u64)>, pub at: rustc_hash::FxHashMap<BlockId, Vec<(usize, bool)>>, pub head: Vec<usize>, pub bars: u64, pub stale: rustc_hash::FxHashSet<usize> }
+pub struct CloudPlace { pub key: Option<(u64, u64)>, pub at: rustc_hash::FxHashMap<BlockId, Vec<(usize, bool)>>, pub head: Vec<usize>, pub bars: u64 }
 
 impl Editor {
     /// New conflict bars for this document (none: they all go).
@@ -430,13 +426,8 @@ impl Editor {
     /// The first conflict bar brought into view (待确认的改动's 打开): over its blocks, or the title's.
     pub fn reveal_first_cloud_bar(&mut self, cx: &mut Context<Self>) {
         let Some(b) = self.cloud_bars.first() else { return };
-        // not back to where it was left (阅读位置, on its first frame), as a find hit does
-        self.restore_top = None;
-        match crate::cloud::ui::conflict::locate(&self.core.doc, &b.place).filter(|_| crate::cloud::ui::conflict::found(&self.core.doc, &b.place)) {
-            Some((id, _)) => self.scroll_to_block(id, cx),
-            // over the title (the head, a whole file, a place edited since): the page's very top
-            None => { self.reveal = None; self.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.) }); cx.notify() }
-        }
+        let at = crate::cloud::ui::conflict::locate(&self.core.doc, &b.place).map(|(id, _)| id).or_else(|| self.core.doc.blocks.first().map(|b| b.id));
+        if let Some(id) = at { self.scroll_to_block(id, cx) }
     }
 
     /// Place the bars on the document as it is now (`sync_items`); returns a value that changes
@@ -448,10 +439,7 @@ impl Editor {
             self.cloud_place.key = Some(key);
             self.cloud_place.at.clear();
             self.cloud_place.head.clear();
-            self.cloud_place.stale.clear();
             for (i, b) in self.cloud_bars.iter().enumerate() {
-                // edited since, its blocks gone: over the title, saying so (`conflict::found`)
-                if !crate::cloud::ui::conflict::found(&self.core.doc, &b.place) { self.cloud_place.stale.insert(i); self.cloud_place.head.push(i); continue }
                 match crate::cloud::ui::conflict::locate(&self.core.doc, &b.place) {
                     Some((id, after)) => self.cloud_place.at.entry(id).or_default().push((i, after)),
                     None => self.cloud_place.head.push(i),
@@ -472,7 +460,7 @@ impl Editor {
         let can_edit = true;
         let mut col = div().w_full().flex().flex_col();
         for i in list {
-            let bar = &crate::cloud::ui::conflict::Bar { stale: self.cloud_place.stale.contains(&i), ..self.cloud_bars[i].clone() };
+            let bar = &self.cloud_bars[i];
             let record = bar.record.clone();
             let pick = cx.listener(move |_: &mut Editor, keep: &crate::cloud::Keep, _, cx| cx.emit(EditorEvent::CloudPick(record.clone(), *keep)));
             let fold = cx.listener(move |e: &mut Editor, _: &(), _, cx| { if !e.cloud_open.remove(&i) { e.cloud_open.insert(i); } cx.notify(); });
@@ -495,7 +483,7 @@ fn looks_like_url(q: &str) -> bool {
 }
 
 impl Editor {
-    pub fn new(doc: Document, modified: u64, page_width: Option<PageWidth>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(doc: Document, modified: u64, page_width: PageWidth, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let link_field = cx.new(|cx| {
             let mut f = TextField::new("粘贴或输入链接", cx);
             f.tab_events = true;
@@ -1375,11 +1363,10 @@ impl Editor {
 
     /// A picked picture: its copy in the assets keeps its name, as a dropped one's does.
     fn insert_image_file(&mut self, p: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
-        let mut b = match super::image::image_block_from_file(p) {
+        let b = match super::image::image_block_from_file(p) {
             Ok(b) => b,
             Err(msg) => return self.toast(msg, cx),
         };
-        self.size_new_image(&mut b);
         let nid = self.core.insert_block(b);
         let p = self.core.ensure_paragraph_after(nid);
         self.core.sel = Selection::caret(Pos::new(p, 0));
@@ -1411,20 +1398,9 @@ impl Editor {
         self.core.sel = Selection { anchor: p, head: Pos::new(p.block, p.offset + core::EQUATION.len()) };
         self.dragging = false;
         self.menu = Some(Menu::Equation { block: p.block, offset: p.offset });
-        self.focus_equation_field(8, window, cx);
-        cx.notify();
-    }
-
-    /// Focus the LaTeX field once its equation is laid out: one just inserted (/ 公式, in a page
-    /// or a table cell) has no place yet, so its editor isn't drawn that frame and a focus given
-    /// then is dropped, the keys typed next lost.
-    fn focus_equation_field(&mut self, tries: u8, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Menu::Equation { block, offset }) = self.menu else { return };
-        if tries > 0 && self.cache.borrow().get(&block).and_then(|l| l.equation_bounds(offset)).is_none() {
-            return cx.on_next_frame(window, move |e, window, cx| e.focus_equation_field(tries - 1, window, cx));
-        }
         let fh = self.eq_field.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
+        cx.notify();
     }
 
     /// Leave the equation editor with the caret after (or before) it.
@@ -1459,10 +1435,8 @@ impl Editor {
     pub fn set_lang(&mut self, block: BlockId, lang: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.core.checkpoint(core::EditKind::Other);
         if let Some(b) = self.core.block_mut(block)
-            && let BlockKind::Code { lang: l, raw, .. } = &mut b.kind
+            && let BlockKind::Code { lang: l, .. } = &mut b.kind
         {
-            // A Markdown file's HTML block given another language is code in a fence from now on.
-            if l != lang { *raw = false; }
             *l = lang.to_string();
         }
         self.last_lang = lang.to_string();
@@ -2384,31 +2358,6 @@ impl Editor {
         self.changed_preserving_viewport(window, cx);
     }
 
-    /// Apply either JSON command to the editor's text selection.
-    /// With only the caret in a code block, the whole block (the handle menu's rows too).
-    fn format_json(&mut self, format: JsonFormat, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard(window, cx) || self.read_only || self.marked.is_some() { return; }
-        use crate::editor_ui::ToastKind;
-        use crate::settings::tr;
-        let whole = self.core.sel.is_collapsed();
-        match self.core.format_json_selection(format) {
-            // A whole block isn't left selected (that would raise the text toolbar): the caret at its start.
-            Ok(true) => {
-                if whole { self.core.sel = Selection::caret(self.core.ordered().0); }
-                self.changed(window, cx)
-            }
-            Ok(false) => {},
-            Err(JsonFormatError::Selection) => self.toast_kind(ToastKind::Info,
-                tr("请选中正文或同一代码块中的纯文本 JSON", "Select plain-text JSON in the document body or within one code block"), cx),
-            Err(JsonFormatError::Syntax(e)) if whole => self.toast_kind(ToastKind::Error, &crate::localized_format!(
-                "JSON 格式有误（第 {} 行，第 {} 列）", "Invalid JSON (line {}, column {})", e.line(), e.column().max(1)), cx),
-            Err(JsonFormatError::Syntax(e)) => self.toast_kind(ToastKind::Error, &crate::localized_format!(
-                "JSON 格式有误（选区内第 {} 行，第 {} 列）", "Invalid JSON (line {}, column {} in the selection)", e.line(), e.column().max(1)), cx),
-            Err(JsonFormatError::OutputTooLarge) => self.toast_kind(ToastKind::Error,
-                tr("格式化后的 JSON 缩进过多", "The formatted JSON would contain too much indentation"), cx),
-        }
-    }
-
     fn on_copy(&mut self, _: &k::Copy, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard(window, cx) {
             return;
@@ -2473,11 +2422,12 @@ impl Editor {
             ClipboardEntry::ExternalPaths(files) => Some(files.paths()),
             _ => None,
         }));
-        // Over selected blocks (⌘A twice) the paste replaces them (#632), in one undo step.
-        let over_blocks = self.core.in_block_mode();
-        if over_blocks {
-            self.core.begin_group();
-            self.core.paste_over_block_sel();
+        if self.core.in_block_mode() {
+            // Paste after the selected blocks.
+            if let Some(last) = self.core.block_sel_ids().last().copied() {
+                self.core.clear_block_sel();
+                self.core.caret_to_end_of(last);
+            }
         }
         let head = self.core.sel.head.block;
         let rich_target = head != TITLE && !self.core.is_code(head);
@@ -2525,18 +2475,16 @@ impl Editor {
             // in as a drop puts them, the pictures first and the rest as attachments after them.
             let (files, target) = (files.to_vec(), self.caret_drop());
             self.slash = None;
-            if over_blocks { self.core.end_group(); }
-            return self.insert_files(&files, target, None, window, cx);
+            return self.insert_files(&files, target, window, cx);
         } else if let Some(b) = html.filter(|b| !restates(b)) {
             let remote = super::image::pasted_remote(&b);
-            if fake.is_none() { super::image::note_pasted_page(&remote, crate::clipboard::clipboard_source_url(item.as_ref())); }
             self.core.paste_blocks(b);
             self.adopt_pasted(remote, cx);
         } else if let Some(images) = image.filter(|_| rich_target) {
             let mut blocks = Vec::new();
             for img in images {
                 match super::image::clipboard_image_data(img).and_then(|(bytes, ext)| super::image::image_block_from(&bytes, ext)) {
-                    Ok(mut b) => { self.size_new_image(&mut b); blocks.push(b) }
+                    Ok(b) => blocks.push(b),
                     Err(msg) => self.toast(msg, cx),
                 }
             }
@@ -2561,7 +2509,7 @@ impl Editor {
                 let mut blocks = Vec::new();
                 for file in files {
                     match super::image::image_block_from_file(&file) {
-                        Ok(mut b) => { self.size_new_image(&mut b); blocks.push(b) }
+                        Ok(b) => blocks.push(b),
                         Err(msg) => self.toast(msg, cx),
                     }
                 }
@@ -2573,7 +2521,6 @@ impl Editor {
                 self.core.paste_markdown(&s);
             }
         }
-        if over_blocks { self.core.end_group(); }
         if let Some(msg) = self.core.notice.take() {
             self.toast(msg, cx);
         }
@@ -2582,10 +2529,6 @@ impl Editor {
     }
 
     fn on_undo(&mut self, _: &k::Undo, window: &mut Window, cx: &mut Context<Self>) {
-        // a comment just deleted comes back first (comments are outside the page's history)
-        if self.undo_comment_delete(window, cx) {
-            return;
-        }
         if !self.guard(window, cx) {
             return;
         }
@@ -2835,8 +2778,6 @@ impl Editor {
             .on_action(guard(cx, Self::on_copy))
             .on_action(guard(cx, Self::on_copy_markdown))
             .on_action(guard(cx, Self::on_space_cjk))
-            .on_action(guard(cx, |e, _: &k::FormatJson, w, cx| e.format_json(JsonFormat::Pretty, w, cx)))
-            .on_action(guard(cx, |e, _: &k::CompactJson, w, cx| e.format_json(JsonFormat::Compact, w, cx)))
             .on_action(guard(cx, Self::on_cut))
             .on_action(guard(cx, Self::on_paste))
             .on_action(guard(cx, Self::on_paste_plain))
@@ -2923,7 +2864,6 @@ impl Editor {
 
     pub fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        self.tables.quiet_caption = None;
         let was = self.core.sel.is_collapsed().then_some(self.core.sel.head);
         self.touch.menu = false;
         self.touch_down(ev, window, cx);
@@ -2977,8 +2917,6 @@ impl Editor {
         // A plain click opens a link (the caret still lands).
         if ev.click_count == 1 && !ev.modifiers.shift && self.link_under(ev.position).is_some() {
             self.link_press(pos);
-        } else if ev.click_count == 1 && !ev.modifiers.shift && let Some((_, tag)) = self.tag_under(ev.position) {
-            self.tag_press(tag);
         }
         self.core.clear_block_sel();
         self.goal_x = None;
@@ -3027,11 +2965,9 @@ impl Editor {
         self.slash = None;
         self.marked = None;
         self.hide_link_card(cx);
-        self.cm.ctx_thread = None;
         if self.read_only {
             // Nothing to change, but what is selected can still be copied.
             let Some((pos, _)) = self.pos_at(ev.position) else { return cx.notify() };
-            self.cm.ctx_thread = self.comment_at(pos);
             let sel = self.core.selection_holds(pos);
             self.menu = Some(Menu::Ctx { pos: self.rel(ev.position), kind: CtxKind::ReadOnly { sel }, sub: None });
             return cx.notify();
@@ -3054,8 +2990,6 @@ impl Editor {
             return self.open_block_menu(pos.block, false, window, cx);
         }
         let in_sel = self.core.selection_holds(pos);
-        // commented words: the menu offers 删除评论 (飞书)
-        self.cm.ctx_thread = self.comment_at(pos);
         // A word with a wavy line: selected, its corrections on top of the menu.
         if !in_sel && self.spell_right_click(pos, self.rel(ev.position), window, cx) { return }
         if !in_sel {
@@ -3399,11 +3333,6 @@ impl Editor {
                 self.core.select_block(block);
                 self.core.delete_selected_blocks();
             }
-            BlockAct::Json(f) => {
-                self.core.block_sel = None;
-                self.core.sel = Selection::caret(Pos::new(block, 0));
-                return self.format_json(f, window, cx);
-            }
             BlockAct::Comment => {
                 self.core.select_block(block);
                 return self.start_comment(window, cx);
@@ -3547,8 +3476,6 @@ pub enum BlockAct {
     Outdent,
     Align(Align),
     Turn(BlockKind),
-    /// A code block's 格式化 JSON / 压缩 JSON: the whole block.
-    Json(JsonFormat),
     /// Tables: 设置为标题行 / 标题列, 均分列宽.
     HeaderRow,
     HeaderCol,
