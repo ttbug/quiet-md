@@ -33,6 +33,8 @@ mod format_fuzz_tests;
 pub mod guides;
 pub mod lang;
 pub mod markdown;
+#[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+pub mod memos;
 pub mod merge;
 pub mod merge_file;
 #[cfg(not(target_family = "wasm"))]

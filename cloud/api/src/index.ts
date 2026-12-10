@@ -6,14 +6,15 @@
 // accounts' Durable Objects; the `Internal` entrypoint serves the web Worker.
 
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { P, decodeBatch, decodeFramed, encodeBatch, encodeFramed, type ChangesFrom, type DeleteAccount, type Head, type HistoryOf, type LinkSignIn, type MoveHead, type NewExport, type NewLibrary, type Push, type RenameLibrary, type Restore, type Shas, type ClearHistory } from "../../shared/api";
-import { isKind, isSha, objectSha, type Kind } from "../../shared/objects";
+import { P, decodeBatch, decodeFramed, encodeBatch, encodeFramed, type ChangesFrom, type DeleteAccount, type Head, type HistoryOf, type LinkSignIn, type MoveHead, type NewExport, type EncryptLibrary, type NewLibrary, type Push, type RenameLibrary, type Restore, type Shas, type ClearHistory } from "../../shared/api";
+import { acceptable, isKind, isSha, type Kind } from "../../shared/objects";
 import { authenticate, emailStart, link, signIn, signInApple, signInEmail, unlink, type Who } from "./auth";
 import type { Env } from "./env";
 import { ApiError, body, errorResponse, fail, json, newId, now } from "./http";
 import { INLINE_BLOB } from "./account";
 import { blobKey } from "./jobs";
 import { pull } from "./pull";
+import * as keys from "./keys";
 import type { Moved } from "./library";
 import * as ops from "./ops";
 import { zoneOf, type Zone } from "./zip";
@@ -120,17 +121,40 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   }
   if (is("POST", "v1", "libraries")) {
     const b = await body<NewLibrary>(req);
-    const name = typeof b.name === "string" ? b.name.trim().slice(0, 255) : "";
-    if (!name || !Number.isSafeInteger(b.format)) fail("bad_request", "name and format");
+    // An encrypted library (cloud-e2ee.md §7): no name, its sealed `meta` and its key boxes instead.
+    const sealed = b.enc === "x1";
+    if (b.enc !== undefined && b.enc !== "none" && !sealed) fail("bad_request", "enc");
+    if (sealed && (!e2ee(env) || protocol < 2)) fail("upgrade_required", "end-to-end encryption isn't available here");
+    const name = sealed ? "" : typeof b.name === "string" ? b.name.trim().slice(0, 255) : "";
+    if ((!name && !sealed) || !Number.isSafeInteger(b.format)) fail("bad_request", "name and format");
+    // Its key and meta are bound to its id: a device makes the library, then puts them (PUT keys, PATCH meta).
+    if (sealed && b.meta !== undefined && !(typeof b.meta === "string" && b.meta.length > 0 && b.meta.length <= 8192)) fail("bad_request", "meta");
+    const libKeys = sealed && b.keys !== undefined ? keys.checkLibraryKeys(b.keys) : [];
     if (b.format > P.format) fail("upgrade_required", "the folder's format is newer than the service's");
     const id = newId("l_"), t = now();
-    await env.DB.prepare("INSERT INTO libraries (id, user_id, name, format, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)").bind(id, who.user, name, b.format, t, t).run();
-    return json(ops.library({ id, name, format: b.format, head: null, created_at: t, updated_at: t, bytes: 0, files: 0 }), 201);
+    const enc = sealed ? "x1" : "none", meta = sealed ? b.meta ?? null : null;
+    await env.DB.prepare("INSERT INTO libraries (id, user_id, name, format, enc, meta, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").bind(id, who.user, name, b.format, enc, meta, t, t).run();
+    if (libKeys.length) await keys.putLibraryKeys(env, id, libKeys);
+    return json(ops.library({ id, name, format: b.format, enc, meta, head: null, created_at: t, updated_at: t, bytes: 0, files: 0 }), 201);
   }
   if (is("POST", "v1", "libraries", "*", "undelete")) return json(await ops.undeleteLibrary(env, who.user, parts[2]));
   if (is("POST", "v1", "libraries", "*", "purge")) return json(await ops.purgeLibrary(env, who.user, parts[2]));
   if (is("GET", "v1", "me", "space")) return json(await ops.space(env, who.user));
-  if (parts[0] === "v1" && parts[1] === "libraries" && parts[2]) return inLibrary(req, env, ctx, who, parts[2], parts.slice(3), url);
+  if (parts[0] === "v1" && parts[1] === "libraries" && parts[2]) return inLibrary(req, env, ctx, who, parts[2], parts.slice(3), url, protocol);
+
+  // End-to-end encryption's keys (keys.ts): only with the service's flag on.
+  if (parts[0] === "v1" && parts[1] === "keys") {
+    if (!e2ee(env)) fail("not_found", "end-to-end encryption isn't available here");
+    if (is("GET", "v1", "keys", "log")) return json(await keys.keyLog(env, who.user, Number(url.searchParams.get("after") ?? 0) || 0));
+    if (is("POST", "v1", "keys", "log")) return json(await keys.appendKey(env, who.user, req));
+    if (is("GET", "v1", "keys", "boxes")) return json(await keys.keyBoxes(env, who.user));
+    if (is("PUT", "v1", "keys", "boxes")) return json(await keys.putKeyBoxes(env, who.user, req));
+    if (is("GET", "v1", "keys", "pair")) return json(await account.listPairs());
+    if (is("POST", "v1", "keys", "pair")) return json(keys.pairAnswer(await account.openPair(newId("p_"))), 201);
+    if (is("PUT", "v1", "keys", "pair", "*")) return json(keys.pairAnswer(await account.postPair(parts[3], (await body<{ body: string }>(req))?.body)));
+    if (is("GET", "v1", "keys", "pair", "*")) return json(keys.pairAnswer(await account.readPair(parts[3], Number(url.searchParams.get("after") ?? 0) || 0)));
+    if (is("DELETE", "v1", "keys", "pair", "*")) { await account.closePair(parts[3]); return json({}); }
+  }
 
   if (is("POST", "v1", "objects", "missing")) {
     const b = await body<Shas>(req);
@@ -159,13 +183,42 @@ function checkShas(shas: unknown): string[] {
 
 type AccountStub = DurableObjectStub<import("./account").Account>;
 
-async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who, id: string, rest: string[], url: URL): Promise<Response> {
+async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who, id: string, rest: string[], url: URL, protocol: number): Promise<Response> {
   const account = env.ACCOUNT.get(env.ACCOUNT.idFromName(who.user));
   const row = await env.DB.prepare("SELECT * FROM libraries WHERE id = ? AND user_id = ? AND deleted_at IS NULL").bind(id, who.user).first<any>();
   if (!row) fail("not_found", "no such library");
+  // An encrypted library is only for apps that encrypt (cloud-e2ee.md §7): an older one is asked to update.
+  const sealed = row.enc === "x1";
+  if (sealed && protocol < 2 && !(req.method === "GET" && rest.length === 0)) fail("upgrade_required", "update Quiet to keep syncing this folder");
   const lib = env.LIBRARY.get(env.LIBRARY.idFromName(id));
   const m = req.method, r = rest.join("/");
   if (m === "GET" && r === "") return json(ops.library(row));
+  if (m === "PATCH" && r === "" && sealed) {
+    const b = await body<RenameLibrary>(req);
+    if (!(typeof b.meta === "string" && b.meta.length > 0 && b.meta.length <= 8192)) fail("bad_request", "meta");
+    await env.DB.prepare("UPDATE libraries SET meta = ?, updated_at = ? WHERE id = ?").bind(b.meta, now(), id).run();
+    return json(ops.library({ ...row, meta: b.meta }));
+  }
+  if (m === "GET" && r === "keys") return json(await keys.libraryKeys(env, id));
+  if (m === "PUT" && r === "keys") return json(await keys.putLibraryKeys(env, id, keys.checkLibraryKeys((await body<{ keys: unknown }>(req))?.keys)));
+  if (m === "POST" && r === "encrypt") {
+    if (!e2ee(env) || protocol < 2) fail("upgrade_required", "end-to-end encryption isn't available here");
+    if (sealed) fail("bad_request", "this library is encrypted already");
+    const b = await body<EncryptLibrary & { commits?: string[] }>(req);
+    const commits = Array.isArray(b.commits) ? b.commits : [b.commit];
+    if (!(b.expect === null || isSha(b.expect)) || !commits.length || commits.length > 5000 || !commits.every(isSha)) fail("bad_request", "expect and commits");
+    if (!(typeof b.meta === "string" && b.meta.length > 0 && b.meta.length <= 8192)) fail("bad_request", "meta");
+    const libKeys = keys.checkLibraryKeys(b.keys);
+    if (!libKeys.length) fail("bad_request", "keys");
+    await keys.putLibraryKeys(env, id, libKeys);
+    const res = await lib.encrypt(id, who.user, b.expect, commits, who.device);
+    if (!res.ok) fail(res.code, res.message, { ...(res.missing ? { missing: res.missing } : {}), ...(res.code === "head_moved" && res.head ? { head: res.head } : {}) });
+    const ok = res as { ok: true; head: Head };
+    // The plaintext goes (§8): the name now, the objects nothing reaches with the next collection, released at once.
+    await env.DB.prepare("UPDATE libraries SET enc = 'x1', meta = ?, name = '', head = ?, seq = ?, plaintext_purged_at = ?, updated_at = ? WHERE id = ?").bind(b.meta, ok.head.commit, ok.head.seq, now(), now(), id).run();
+    await account.scheduleGc(who.user, 0, true, true);
+    return json(ok.head);
+  }
   if (m === "PATCH" && r === "") {
     const b = await body<RenameLibrary>(req);
     const name = typeof b.name === "string" ? b.name.trim().slice(0, 255) : "";
@@ -180,7 +233,7 @@ async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who
   if (m === "POST" && r === "head") {
     const b = await body<MoveHead>(req);
     if (!isSha(b.commit) || !(b.expect === null || isSha(b.expect))) fail("bad_request", "expect and commit");
-    return moved(env, ctx, id, await lib.move(id, who.user, b.expect, b.commit, who.device));
+    return moved(env, ctx, id, await lib.move(id, who.user, b.expect, b.commit, who.device, row.enc));
   }
   // A push in one request: the objects, then the head moved as above.
   if (m === "POST" && r === "commit") {
@@ -189,7 +242,7 @@ async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who
     try { [push, objs] = decodeFramed<Push>(bytes); } catch { return fail("bad_request", "bad framing"); }
     if (!push || !isSha(push.commit) || !(push.expect === null || isSha(push.expect))) fail("bad_request", "expect and commit");
     await store(env, who, account, objs, bytes.length);
-    return moved(env, ctx, id, await lib.move(id, who.user, push.expect, push.commit, who.device));
+    return moved(env, ctx, id, await lib.move(id, who.user, push.expect, push.commit, who.device, row.enc));
   }
   if (m === "POST" && r === "changes") {
     const b = await body<ChangesFrom>(req);
@@ -242,6 +295,9 @@ async function index(env: Env, lib: string, m: Extract<Moved, { ok: true }>) {
   await env.DB.prepare("UPDATE libraries SET head = ?, seq = ?, bytes = ?, files = ?, updated_at = ? WHERE id = ? AND seq < ?").bind(head.commit, head.seq, m.bytes, m.files, now(), lib, head.seq).run();
 }
 
+/** Whether encrypted libraries are on (cloud-e2ee.md §11). */
+const e2ee = (env: Env) => env.E2EE === "opt-in" || env.E2EE === "default";
+
 async function putObject(req: Request, env: Env, who: Who, account: AccountStub, sha: string): Promise<Response> {
   const kind = req.headers.get(P.headers.object);
   if (!isSha(sha) || !isKind(kind)) fail("bad_request", `an object id and ${P.headers.object}`);
@@ -249,7 +305,7 @@ async function putObject(req: Request, env: Env, who: Who, account: AccountStub,
   if (len > P.max_request_bytes) fail("too_large", "an object is at most 32 MB");
   const bytes = new Uint8Array(await req.arrayBuffer());
   if (bytes.length > P.max_request_bytes) fail("too_large", "an object is at most 32 MB");
-  if ((await objectSha(kind as Kind, bytes)) !== sha) fail("bad_object", "the object doesn't match its id");
+  if (!(await acceptable(kind as Kind, sha, bytes, e2ee(env)))) fail("bad_object", "the object doesn't match its id");
   if (!(await account.take("upload", bytes.length, P.upload_bytes_per_hour, 3_600_000))) fail("rate_limited", "uploading too much at once", { retry_after: 60 });
   if (kind === "blob" && bytes.length > INLINE_BLOB) {
     if (!(await account.reserve(sha, bytes.length))) fail("quota_exceeded", "the account's space is full");
@@ -332,7 +388,7 @@ async function store(env: Env, who: Who, account: AccountStub, objs: [string, Ki
   for (const [sha, kind, b] of objs) {
     if (!isSha(sha)) fail("bad_request", "an object id");
     if (kind !== "blob" && b.length > 4 * 1024 * 1024) fail("too_large", "a tree, commit or chunk list is at most 4 MB");
-    if ((await objectSha(kind, b)) !== sha) fail("bad_object", `object ${sha} doesn't match its id`);
+    if (!(await acceptable(kind, sha, b, e2ee(env)))) fail("bad_object", `object ${sha} doesn't match its id`);
   }
   if (!objs.length) return;
   if (!(await account.take("upload", size, P.upload_bytes_per_hour, 3_600_000))) fail("rate_limited", "uploading too much at once", { retry_after: 60 });

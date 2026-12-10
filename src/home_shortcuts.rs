@@ -13,7 +13,6 @@ pub const PREFIX: &str = "quiet-shortcut:";
 /// 新建文档.
 pub const NEW: &str = "new";
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
 pub fn is_shortcut(s: &str) -> bool { s.starts_with(PREFIX) }
 
 /// (type, title) of each item, in the menu's order.

@@ -287,6 +287,15 @@ pub struct FolderSort {
 /// which belong to this computer.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Settings {
+    /// Agent workspace, chosen explicitly rather than inferred from the note library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_directory: Option<String>,
+    /// Selected local agent backend ("codex" or "claude"); `None` defaults to Codex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_backend: Option<String>,
+    /// Retained for reading settings written by earlier builds with a resizable sidebar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_width: Option<f32>,
     /// The top-level folder's look (`Store::look_at`), kept through other writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<FolderLook>,
@@ -334,6 +343,10 @@ pub struct Settings {
     pub window_origin: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_display: Option<String>,
+    /// The main window was maximized when it closed (Windows, Linux): it opens
+    /// so again, `window_size` / `window_origin` being where it restores to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub window_maximized: bool,
     /// 阅读位置: the list offset each document was left at, so switching back
     /// returns to the same place. Kept out of `index.json`: it is window
     /// state, not document metadata.
@@ -796,6 +809,8 @@ struct Local {
     window_origin: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_display: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    window_maximized: bool,
 }
 
 /// The default library's folder, in the user's Documents (`Store::default_in`).
@@ -4870,6 +4885,7 @@ impl Store {
         let local = self.read_local();
         s.window_origin = local.window_origin;
         s.window_display = local.window_display;
+        s.window_maximized = local.window_maximized;
         s.window_size = local.window_size;
         s.quick_note_size = local.quick_note_size;
         s.document_window_size = local.document_window_size;
@@ -4889,6 +4905,7 @@ impl Store {
         let mut local = self.read_local();
         local.window_origin = s.window_origin;
         local.window_display.clone_from(&s.window_display);
+        local.window_maximized = s.window_maximized;
         (local.window_size, local.quick_note_size, local.document_window_size) = (s.window_size, s.quick_note_size, s.document_window_size);
         self.save_local(&local)?;
         if self.v5 {
@@ -4906,7 +4923,7 @@ impl Store {
             if was.local_history != s.local_history || was.history_limit != s.history_limit { crate::objects::enable(&self.top_dir, self.objects_setup()); }
             return Ok(())
         }
-        let shared = Settings { window_origin: None, window_display: None, window_size: None, quick_note_size: None, document_window_size: None, ..s.clone() };
+        let shared = Settings { window_origin: None, window_display: None, window_maximized: false, window_size: None, quick_note_size: None, document_window_size: None, ..s.clone() };
         crate::vfs::create_dir_all(self.internal())?;
         write_atomic(&self.internal().join("settings.json"), &serde_json::to_vec_pretty(&shared)?)
     }
@@ -10666,6 +10683,34 @@ mod tests {
         let look = FolderLook { doc_size: Some("large".into()), ..old };
         Store::save_look_at(&lib.0, &look).unwrap();
         assert_eq!(Store::look_at(&lib.0), look);
+    }
+
+    #[test]
+    fn settings_keep_agent_and_folder_look() {
+        let lib = Lib::new("agent-look");
+        let _s = lib.migrated();
+        // App settings and FORMAT 5's per-root look are independent.
+        let path = lib.0.join("app-settings.json");
+        let mut settings: Settings = serde_json::from_str(r#"{"agent_directory":"/tmp/agent workspace","agent_backend":"claude","agent_width":480.0}"#).unwrap();
+        assert!(settings.look.is_none());
+        save_json(&path, &settings).unwrap();
+        let look = FolderLook { theme: Some("craft".into()), doc_size: Some("large".into()), ..FolderLook::default() };
+        Store::save_look_at(&lib.0, &look).unwrap();
+        settings = reread(&path).unwrap();
+        assert_eq!(settings.agent_directory.as_deref(), Some("/tmp/agent workspace"));
+        assert_eq!(settings.agent_backend.as_deref(), Some("claude"));
+        assert_eq!(settings.agent_width, Some(480.));
+        assert!(settings.look.is_none());
+        assert_eq!(Store::look_at(&lib.0), look);
+        settings.sidebar_width = Some(260.);
+        save_json(&path, &settings).unwrap();
+        assert_eq!(Store::look_at(&lib.0), look);
+        let saved: Settings = reread(&path).unwrap();
+        assert_eq!(saved.agent_directory, settings.agent_directory);
+        assert_eq!(saved.agent_backend, settings.agent_backend);
+        assert_eq!(saved.agent_width, settings.agent_width);
+        let old: Settings = serde_json::from_str(r#"{"look":{"theme":"craft"}}"#).unwrap();
+        assert!(old.agent_directory.is_none() && old.agent_backend.is_none() && old.agent_width.is_none());
     }
 
     /// #406: a document still only in iCloud is listed by its file name and

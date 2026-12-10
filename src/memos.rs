@@ -220,7 +220,7 @@ mod tests {
         let row = |id: &str, folder: Option<&str>, parent: Option<&str>, rel: &str| Entry {
             id: id.into(),
             meta: Meta { folder: folder.map(str::to_string), parent: parent.map(str::to_string), rel: rel.into(), ..Default::default() },
-            title: id.into(), icon: None, body: "".into(), reminders: vec![], links: vec![], note: None, top: String::new(),
+            title: id.into(), icon: None, body: "".into(), reminders: vec![], links: vec![], aliases: vec![], tags: vec![], note: None, top: String::new(),
         };
         let rows = vec![
             row("empty", Some(""), None, ""),

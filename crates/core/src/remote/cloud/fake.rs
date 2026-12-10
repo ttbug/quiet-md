@@ -9,9 +9,10 @@
 //! Sign in with `id_token` `fake:<email>`.
 
 use super::api::{self, ChangedFile, Changes, ChangesFrom, ErrorBody, Head, Libraries, Library, Log, LogEntry, Me, MoveHead, NewLibrary, Push, RenameLibrary, Shas, SignedIn, User};
+use super::e2ee;
 use super::object::{self, Commit, Item, Kind};
 use super::super::{Error, Http, Request, Response, Result, Sha};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -25,6 +26,8 @@ pub struct FakeCloud {
 
 #[derive(Default)]
 struct Inner {
+    /// What `/v1/status` says of end-to-end encryption (None: an older service, says nothing).
+    e2ee: Option<String>,
     /// Session token → user id.
     sessions: HashMap<String, String>,
     users: BTreeMap<String, User>,
@@ -39,6 +42,12 @@ struct Inner {
     next_id: u64,
     /// Plays a service from before `/commit` and `/changes` (`no route`).
     legacy: bool,
+    /// End-to-end encryption's keys (cloud-e2ee.md §7): each account's device log and root key
+    /// boxes, each library's key boxes, the pairing mailboxes (id → account, messages).
+    key_log: HashMap<String, Vec<String>>,
+    key_boxes: HashMap<String, BTreeMap<(u32, String), String>>,
+    library_keys: HashMap<String, BTreeMap<u32, String>>,
+    pairs: BTreeMap<String, (String, Vec<String>)>,
 }
 
 struct Lib {
@@ -51,10 +60,15 @@ struct Lib {
     created: u64,
     updated: u64,
     deleted: bool,
+    enc: Option<String>,
+    meta: Option<String>,
 }
 
 impl FakeCloud {
     pub fn new() -> Self { let f = FakeCloud::default(); f.inner.lock().unwrap().quota = api::QUOTA_BYTES; f }
+
+    /// The service's end-to-end encryption mode (`opt-in`, `default`).
+    pub fn set_e2ee(&self, mode: &str) { self.inner.lock().unwrap().e2ee = Some(mode.into()) }
 
     /// Every request fails as offline until set back.
     pub fn set_offline(&self, offline: bool) { self.inner.lock().unwrap().offline = offline }
@@ -87,6 +101,50 @@ impl FakeCloud {
         i.new_library(&user, name, api::FORMAT).id
     }
 
+    /// An end-to-end encrypted library for the account of `token` (its key and meta not put yet); returns its id.
+    pub fn create_encrypted_library(&self, token: &str) -> String {
+        let mut i = self.inner.lock().unwrap();
+        let user = i.sessions[token].clone();
+        let id = i.new_library(&user, "", api::FORMAT).id;
+        i.libraries.get_mut(&id).unwrap().enc = Some(api::ENC_E2EE.into());
+        id
+    }
+
+    /// Everything the service keeps, as one run of bytes (objects, library names, logs): what a
+    /// test searches for plaintext (cloud-e2ee.md §12).
+    pub fn stored(&self) -> Vec<u8> {
+        let i = self.inner.lock().unwrap();
+        let mut out = vec![];
+        for ((u, s), (k, b)) in &i.objects { out.extend(format!("{u} {s} {}\n", k.name()).bytes()); out.extend(b); out.push(b'\n') }
+        for (id, l) in &i.libraries {
+            out.extend(format!("{id} {} {} {:?}\n", l.name, l.format, l.head).bytes());
+            for e in &l.log { out.extend(format!("{} {} {:?} {} {}\n", e.seq, e.commit, e.parent, e.device_name, e.message).bytes()) }
+        }
+        out
+    }
+
+    /// Plays a service that rolls a library back: its head set to `commit` as it is.
+    pub fn set_head(&self, lib: &str, commit: Option<&str>) {
+        let mut i = self.inner.lock().unwrap();
+        let l = i.libraries.get_mut(lib).unwrap();
+        l.head = commit.map(Into::into);
+        l.seq += 1;
+    }
+
+    /// Plays a service that changes an object: one byte of it flipped.
+    pub fn tamper(&self, sha: &str) {
+        let mut i = self.inner.lock().unwrap();
+        let o = i.objects.iter_mut().find(|((_, s), _)| s == sha).unwrap();
+        let n = o.1.1.len();
+        o.1.1[n - 1] ^= 1;
+    }
+
+    /// A stored object's kind and bytes.
+    pub fn object(&self, sha: &str) -> Option<(Kind, Vec<u8>)> { self.inner.lock().unwrap().objects.iter().find(|((_, s), _)| s == sha).map(|(_, o)| o.clone()) }
+
+    /// Every object id stored.
+    pub fn object_ids(&self) -> Vec<(Sha, Kind)> { self.inner.lock().unwrap().objects.iter().map(|((_, s), (k, _))| (s.clone(), *k)).collect() }
+
     /// Bytes stored for the account of `token`.
     pub fn used(&self, token: &str) -> u64 { let i = self.inner.lock().unwrap(); let u = i.sessions[token].clone(); i.used(&u) }
 }
@@ -116,6 +174,12 @@ impl Http for FakeCloud {
 }
 
 type Answer = std::result::Result<Response, (u16, &'static str, String)>;
+
+/// A plain object's id is SHA-1 of it; an encrypted one's can't be checked here (it is keyed), only its envelope's shape and kind.
+fn id_matches(sha: &str, kind: Kind, bytes: &[u8]) -> bool {
+    if bytes.starts_with(e2ee::keys::MAGIC) { return object::is_sha(sha) && e2ee::keys::Header::parse(bytes).is_ok_and(|h| h.kind == kind) }
+    object::object_sha(kind, bytes) == sha
+}
 
 fn err(status: u16, code: &str, msg: &str) -> Response {
     let mut b = ErrorBody::new(code, msg);
@@ -153,13 +217,21 @@ impl Inner {
         self.next_id += 1;
         let id = format!("lib{}", self.next_id);
         let t = super::client::now();
-        self.libraries.insert(id.clone(), Lib { user: user.into(), name: name.into(), format, head: None, seq: 0, log: vec![], created: t, updated: t, deleted: false });
+        self.libraries.insert(id.clone(), Lib { user: user.into(), name: name.into(), format, head: None, seq: 0, log: vec![], created: t, updated: t, deleted: false, enc: None, meta: None });
         self.library(&id)
+    }
+
+    fn boxes_of(&self, user: &str) -> api::KeyBoxes {
+        api::KeyBoxes { boxes: self.key_boxes.get(user).map(|m| m.iter().map(|((e, r), b)| api::KeyBox { epoch: *e, recipient: r.clone(), sealed: b.clone() }).collect()).unwrap_or_default() }
+    }
+
+    fn keys_of(&self, lib: &str) -> api::LibraryKeys {
+        api::LibraryKeys { keys: self.library_keys.get(lib).map(|m| m.iter().map(|(e, b)| api::LibraryKey { epoch: *e, sealed: b.clone() }).collect()).unwrap_or_default() }
     }
 
     fn library(&self, id: &str) -> Library {
         let l = &self.libraries[id];
-        Library { id: id.into(), name: l.name.clone(), format: l.format, head: l.head.clone(), created: l.created, updated: l.updated, bytes: 0, files: 0 }
+        Library { id: id.into(), name: l.name.clone(), format: l.format, head: l.head.clone(), created: l.created, updated: l.updated, bytes: 0, files: 0, enc: l.enc.clone(), meta: l.meta.clone(), plaintext_purged: None }
     }
 
     fn used(&self, user: &str) -> u64 { self.objects.iter().filter(|((u, _), _)| u == user).map(|(_, (_, b))| b.len() as u64).sum() }
@@ -169,7 +241,7 @@ impl Inner {
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let m = req.method.as_str();
         if parts == ["v1", "status"] {
-            return ok(&api::Status { ok: true, protocol: api::PROTOCOL, min_protocol: 1, min_app: None, message: None });
+            return ok(&api::Status { ok: true, protocol: api::PROTOCOL, min_protocol: 1, min_app: None, message: None, e2ee: self.e2ee.clone() });
         }
         match header(req, api::H_PROTOCOL).and_then(|v| v.parse::<u32>().ok()) {
             Some(p) if p >= 1 => {}
@@ -219,7 +291,52 @@ impl Inner {
                 let ids: Vec<String> = self.libraries.iter().filter(|(_, l)| l.user == user && !l.deleted).map(|(k, _)| k.clone()).collect();
                 ok(&Libraries { libraries: ids.iter().map(|id| self.library(id)).collect() })
             }
-            ("POST", ["v1", "libraries"]) => { let b: NewLibrary = body(req)?; ok(&self.new_library(&user, &b.name, b.format)) }
+            ("POST", ["v1", "libraries"]) => {
+                let b: NewLibrary = body(req)?;
+                let sealed = b.enc.as_deref() == Some(api::ENC_E2EE);
+                let id = self.new_library(&user, if sealed { "" } else { &b.name }, b.format).id;
+                if sealed { let l = self.libraries.get_mut(&id).unwrap(); l.enc = b.enc; l.meta = b.meta; }
+                ok(&self.library(&id))
+            }
+            ("GET", ["v1", "keys", "log"]) => {
+                let after: usize = query.split('&').find_map(|kv| kv.strip_prefix("after=")).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let log = self.key_log.get(&user).cloned().unwrap_or_default();
+                ok(&api::KeyLog { records: log.into_iter().enumerate().skip(after).map(|(i, body)| api::KeyRecord { seq: i as u64 + 1, body }).collect() })
+            }
+            ("POST", ["v1", "keys", "log"]) => {
+                let b: api::KeyRecord = body(req)?;
+                let log = self.key_log.entry(user.clone()).or_default();
+                if b.seq != log.len() as u64 + 1 { return Err((409, "head_moved", "the device list moved on".into())) }
+                log.push(b.body);
+                ok(&api::KeyLog::default())
+            }
+            ("GET", ["v1", "keys", "boxes"]) => ok(&self.boxes_of(&user)),
+            ("PUT", ["v1", "keys", "boxes"]) => {
+                let b: api::PutKeyBoxes = body(req)?;
+                let m = self.key_boxes.entry(user.clone()).or_default();
+                for x in b.boxes { m.insert((x.epoch, x.recipient), x.sealed); }
+                for x in b.remove { m.remove(&(x.epoch, x.recipient)); }
+                ok(&self.boxes_of(&user))
+            }
+            ("GET", ["v1", "keys", "pair"]) => ok(&api::PairBoxes { pairings: self.pairs.iter().rev().filter(|(_, (u, _))| *u == user).map(|(id, _)| api::PairBox { id: id.clone(), expires: 0 }).collect() }),
+            ("POST", ["v1", "keys", "pair"]) => {
+                self.next_id += 1;
+                let id = format!("p_{:08}", self.next_id);
+                self.pairs.insert(id.clone(), (user.clone(), vec![]));
+                ok(&api::PairBox { id, expires: 0 })
+            }
+            (m @ ("PUT" | "GET" | "DELETE"), ["v1", "keys", "pair", id]) => {
+                let id = id.to_string();
+                if !self.pairs.get(&id).is_some_and(|(u, _)| *u == user) { return Err((404, "not_found", "no such pairing".into())) }
+                match m {
+                    "PUT" => { let b: serde_json::Value = body(req)?; self.pairs.get_mut(&id).unwrap().1.push(b["body"].as_str().unwrap_or("").into()); ok(&api::PairMessages::default()) }
+                    "GET" => {
+                        let after: usize = query.split('&').find_map(|kv| kv.strip_prefix("after=")).and_then(|v| v.parse().ok()).unwrap_or(0);
+                        ok(&api::PairMessages { messages: self.pairs[&id].1.iter().enumerate().skip(after).map(|(i, b)| api::PairMessage { n: i as u64 + 1, body: b.clone() }).collect() })
+                    }
+                    _ => { self.pairs.remove(&id); ok(&serde_json::json!({})) }
+                }
+            }
             (_, ["v1", "libraries", id, rest @ ..]) => {
                 let id = id.to_string();
                 match self.libraries.get(&id) { Some(l) if l.user == user && !l.deleted => {} _ => return Err((404, "not_found", "no such library".into())) }
@@ -251,7 +368,7 @@ impl Inner {
                 let kind = header(req, api::H_OBJECT).and_then(Kind::parse).ok_or((400, "bad_request", "Quiet-Object".into()))?;
                 let bytes = req.body.clone().unwrap_or_default();
                 if bytes.len() as u64 > api::MAX_REQUEST_BYTES { return Err((413, "too_large", "object too large".into())) }
-                if object::object_sha(kind, &bytes) != *sha { return Err((400, "bad_object", "id doesn't match".into())) }
+                if !id_matches(sha, kind, &bytes) { return Err((400, "bad_object", "id doesn't match".into())) }
                 let key = (user.clone(), sha.to_string());
                 if !self.objects.contains_key(&key) {
                     if self.used(&user) + bytes.len() as u64 > self.quota { return Err((413, "quota_exceeded", "the account's space is full".into())) }
@@ -270,7 +387,7 @@ impl Inner {
     /// Objects of `/objects/upload` or `/commit`: checked, then all or none against the space.
     fn store(&mut self, user: &str, objs: Vec<(Sha, Kind, Vec<u8>)>) -> std::result::Result<(), (u16, &'static str, String)> {
         if objs.len() > api::MAX_UPLOAD_OBJECTS { return Err((400, "bad_request", "too many objects".into())) }
-        if objs.iter().any(|(s, k, b)| object::object_sha(*k, b) != *s) { return Err((400, "bad_object", "id doesn't match".into())) }
+        if objs.iter().any(|(s, k, b)| !id_matches(s, *k, b)) { return Err((400, "bad_object", "id doesn't match".into())) }
         let adding: u64 = objs.iter().filter(|(s, _, _)| !self.objects.contains_key(&(user.to_string(), s.clone()))).map(|(_, _, b)| b.len() as u64).sum();
         if self.used(user) + adding > self.quota { return Err((413, "quota_exceeded", "the account's space is full".into())) }
         for (s, k, b) in objs { self.objects.entry((user.to_string(), s)).or_insert((k, b)); }
@@ -279,6 +396,22 @@ impl Inner {
 
     fn get(&self, user: &str, s: &str, k: Kind) -> Option<Vec<u8>> { self.objects.get(&(user.to_string(), s.to_string())).filter(|(kk, _)| *kk == k).map(|(_, b)| b.clone()) }
 
+    /// The ids an encrypted object names (its envelope's readable refs); none for a plain one.
+    fn refs(&self, user: &str, s: &str) -> Option<Vec<Sha>> {
+        let (_, b) = self.objects.get(&(user.to_string(), s.to_string()))?;
+        e2ee::keys::Header::parse(b).ok().map(|h| h.refs)
+    }
+
+    /// Everything reachable from `root` by refs (what the service sees of an encrypted library); the ids not stored.
+    fn closure(&self, user: &str, root: &str) -> (HashSet<Sha>, Vec<Sha>) {
+        let (mut seen, mut missing, mut todo) = (HashSet::new(), vec![], vec![root.to_string()]);
+        while let Some(s) = todo.pop() {
+            if !seen.insert(s.clone()) { continue }
+            match self.refs(user, &s) { Some(r) => todo.extend(r), None => if !self.objects.contains_key(&(user.to_string(), s.clone())) { missing.push(s) } }
+        }
+        (seen, missing)
+    }
+
     /// Moves `id`'s head from `expect` to `commit` once what it needs is stored.
     fn move_head(&mut self, user: &str, id: &str, expect: Option<Sha>, commit: Sha) -> Answer {
         let head = |l: &Lib| Head { commit: l.head.clone(), seq: l.seq };
@@ -286,6 +419,19 @@ impl Inner {
         if l.head != expect { return Err((409, "head_moved", serde_json::to_string(&head(l)).unwrap())) }
         let get = |s: &str, k: Kind| self.get(user, s, k);
         let c = get(&commit, Kind::Commit).ok_or((409, "missing_objects", "commit".into()))?;
+        // An encrypted library takes only encrypted commits, a plaintext one only plaintext.
+        if c.starts_with(e2ee::keys::MAGIC) != l.enc.is_some() { return Err((400, "bad_object", "the library's encryption and the commit's differ".into())) }
+        // An encrypted commit can't be read: complete when everything its refs reach is stored (cloud-e2ee.md §7).
+        if c.starts_with(e2ee::keys::MAGIC) {
+            let (_, missing) = self.closure(user, &commit);
+            if !missing.is_empty() { return Err((409, "missing_objects", missing.join(","))) }
+            let l = self.libraries.get_mut(id).unwrap();
+            l.seq += 1;
+            l.head = Some(commit.clone());
+            l.updated = super::client::now();
+            l.log.push(LogEntry { seq: l.seq, commit, parent: expect, time: l.updated, device_name: String::new(), message: String::new() });
+            return ok(&head(l))
+        }
         let c = Commit::decode(&c).map_err(|e| (400, "bad_object", e.to_string()))?;
         if c.parent != expect { return Err((400, "bad_object", "the commit's parent isn't the expected head".into())) }
         if c.format > api::FORMAT { return Err((426, "upgrade_required", "folder format".into())) }
@@ -310,6 +456,28 @@ impl Inner {
         let l = &self.libraries[id];
         let head = Head { commit: l.head.clone(), seq: l.seq };
         let to = q.to.or_else(|| head.commit.clone());
+        // An encrypted library: no files to name, only the objects `to` reaches and `from` doesn't
+        // (commit, trees, chunk lists, then the smallest blobs), for the device to compare itself.
+        if let Some(t) = &to && self.refs(user, t).is_some() {
+            let old = q.from.as_ref().map(|f| self.closure(user, f).0).unwrap_or_default();
+            let (new, _) = self.closure(user, t);
+            let mut fresh: Vec<(Sha, Kind, Vec<u8>)> = new.into_iter().filter(|s| !old.contains(s)).filter_map(|s| {
+                let (k, b) = self.objects.get(&(user.to_string(), s.clone()))?;
+                Some((s, *k, b.clone()))
+            }).collect();
+            fresh.sort_by_key(|(s, k, b)| (*k == Kind::Blob, b.len(), s != t, s.clone()));
+            let budget = q.budget.unwrap_or(api::MAX_INLINE_BYTES).min(api::MAX_INLINE_BYTES);
+            let (mut size, mut blobs) = (0u64, 0);
+            fresh.retain(|(_, k, b)| {
+                if *k != Kind::Blob { return true }
+                if blobs == 32 || size + b.len() as u64 > budget { return false }
+                size += b.len() as u64;
+                blobs += 1;
+                true
+            });
+            let objs: Vec<(&str, Kind, &[u8])> = fresh.iter().map(|(s, k, b)| (s.as_str(), *k, b.as_slice())).collect();
+            return Ok(Response { status: 200, headers: vec![], body: api::encode_framed(&Changes { head, to, changes: None }, &objs) })
+        }
         let tree_of = |c: &Option<Sha>| -> Option<Option<Sha>> {
             match c { None => Some(None), Some(c) => self.get(user, c, Kind::Commit).and_then(|b| Commit::decode(&b).ok()).map(|c| Some(c.tree)) }
         };
@@ -354,7 +522,41 @@ impl Inner {
         let head = |l: &Lib| Head { commit: l.head.clone(), seq: l.seq };
         match (req.method.as_str(), rest) {
             ("GET", []) => ok(&self.library(id)),
-            ("PATCH", []) => { let b: RenameLibrary = body(req)?; self.libraries.get_mut(id).unwrap().name = b.name; ok(&self.library(id)) }
+            ("PATCH", []) => {
+                let b: RenameLibrary = body(req)?;
+                let l = self.libraries.get_mut(id).unwrap();
+                if l.enc.is_some() { l.meta = b.meta } else { l.name = b.name }
+                ok(&self.library(id))
+            }
+            ("POST", ["encrypt"]) => {
+                let b: api::EncryptLibrary = body(req)?;
+                let l = &self.libraries[id];
+                if l.enc.is_some() { return Err((400, "bad_request", "encrypted already".into())) }
+                if l.head != b.expect { return Err((409, "head_moved", serde_json::to_string(&head(l)).unwrap())) }
+                for c in &b.commits {
+                    if !self.get(user, c, Kind::Commit).is_some_and(|x| x.starts_with(e2ee::keys::MAGIC)) { return Err((400, "bad_object", "not an encrypted commit".into())) }
+                    let (_, missing) = self.closure(user, c);
+                    if !missing.is_empty() { return Err((409, "missing_objects", missing.join(","))) }
+                }
+                let m = self.library_keys.entry(id.to_string()).or_default();
+                for k in b.keys { m.entry(k.epoch).or_insert(k.sealed); }
+                let l = self.libraries.get_mut(id).unwrap();
+                let t = super::client::now();
+                l.log = b.commits.iter().enumerate().map(|(i, c)| LogEntry { seq: l.seq + 1 + i as u64, commit: c.clone(), parent: None, time: t, device_name: String::new(), message: String::new() }).collect();
+                l.seq += b.commits.len() as u64;
+                l.head = b.commits.last().cloned();
+                l.enc = Some(api::ENC_E2EE.into());
+                l.meta = Some(b.meta);
+                l.name = String::new();
+                ok(&head(l))
+            }
+            ("GET", ["keys"]) => ok(&self.keys_of(id)),
+            ("PUT", ["keys"]) => {
+                let b: api::LibraryKeys = body(req)?;
+                let m = self.library_keys.entry(id.to_string()).or_default();
+                for k in b.keys { m.entry(k.epoch).or_insert(k.sealed); }
+                ok(&self.keys_of(id))
+            }
             ("DELETE", []) => { self.libraries.get_mut(id).unwrap().deleted = true; ok(&serde_json::json!({})) }
             ("GET", ["head"]) => ok(&head(&self.libraries[id])),
             ("POST", ["head"]) => { let b: MoveHead = body(req)?; self.move_head(user, id, b.expect, b.commit) }

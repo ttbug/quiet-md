@@ -137,6 +137,8 @@ pub struct Preferences {
     pub appearance: String,
     /// The last version that opened this library (changelog.rs).
     pub seen_version: String,
+    /// The last version whose ready package a toast offered (update.rs): once per version.
+    pub update_offered: String,
     /// 动画: "high" animates folding, the selection and hover; empty keeps them instant.
     pub motion: String,
     /// 快捷新建 (⌘N) 的默认类型: "doc", "markdown", or empty to repeat the last one.
@@ -155,22 +157,29 @@ pub struct Preferences {
     /// 外观 › 窗口背景: paint the window opaque instead of letting the desktop
     /// show through the sidebar material.
     pub opaque_window: bool,
+    /// 表情样式: "" Fluent Emoji (src/emoji_style.rs), "system" the system's.
+    #[serde(default)]
+    pub emoji_style: String,
     /// 外观 › 文档大纲 off: no heading outline (nor its button) beside the page.
     #[serde(default)]
     pub hide_outline: bool,
     /// 外观 › 文档大纲 右侧 (#518): the outline in the right margin instead of the left.
     #[serde(default)]
     pub outline_right: bool,
-    /// 评论署名: the name comments from this computer carry; empty: the account's.
+    /// 你的资料 › 昵称 (`profile`): the name comments and the version history from this computer
+    /// carry; empty: the cloud account's, else the system account's. Read from the old 评论署名 too.
+    #[serde(default, alias = "comment_author")]
+    pub profile_name: String,
+    /// 你的资料 › 头像: the picture's file in the settings folder (`profile::save_avatar`); empty: none.
     #[serde(default)]
-    pub comment_author: String,
+    pub profile_avatar: String,
+    /// 编辑 › 评论栏: "demand" (需要时打开: a page opens with the pane folded, no marks in the
+    /// margin) or empty (始终显示).
+    #[serde(default)]
+    pub comment_pane: String,
     /// The sidebar hidden by hand (⌘\\ or its button): new main windows open with it hidden (#510).
     #[serde(default)]
     pub sidebar_closed: bool,
-    /// 单独打开的文件收起侧栏 (#468): a Markdown file opened on its own (打开文件…, Open With,
-    /// an attachment; local_files.rs) gets a window without the sidebar, whatever the main window's.
-    #[serde(default)]
-    pub local_sidebar_closed: bool,
     /// 外观 › 界面字号: "small" or "large"; empty is the 13pt standard.
     pub ui_font: String,
     /// 外观 › 界面字体: the family the sidebar, menus and settings are drawn in
@@ -250,7 +259,9 @@ pub struct Preferences {
     /// 拼写和语法 › 语言: a dictionary as the system names it (`en_GB`), or empty: each paragraph's own.
     pub spell_lang: String,
     /// 外观 › 文档信息: the row under the title (创建时间, 最近修改), off unless turned on; each document
-    /// picks its items or hides it (`store::InfoRow`).
+    /// picks its items or hides it (`store::InfoRow`). Saved as `doc_info_row`: until 0.2.5 every
+    /// preferences file wrote `doc_info: true` (then the default), so that key is left unread.
+    #[serde(rename = "doc_info_row")]
     pub doc_info: bool,
     /// 编辑 › 插入图片的默认宽度: "" a new picture keeps its own size (no wider than the page),
     /// "fit" the page's width, "half" half of it.
@@ -293,7 +304,7 @@ fn system_lang() -> Lang {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, hide_outline: false, outline_right: false, comment_author: String::new(), sidebar_closed: false, local_sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), typewriter: false, paragraph_focus: false, vim: false, vim_ime: true, spell_check: true, grammar_check: false, spell_lang: String::new(), doc_info: false, image_width: String::new() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), update_offered: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, emoji_style: String::new(), hide_outline: false, outline_right: false, profile_name: String::new(), profile_avatar: String::new(), comment_pane: String::new(), sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), typewriter: false, paragraph_focus: false, vim: false, vim_ime: true, spell_check: true, grammar_check: false, spell_lang: String::new(), doc_info: false, image_width: String::new() }
     }
 }
 
@@ -598,7 +609,7 @@ pub(crate) fn watch_themes(cx: &mut Context<Workspace>) {
 // ---- the view
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Page { #[default] General, Appearance, Editing, Shortcuts, Sync, Privacy, Agents, About }
+pub enum Page { #[default] General, Appearance, Editing, Shortcuts, Sync, Privacy, Agents, Changelog, About }
 
 impl Page {
     fn title(self) -> &'static str {
@@ -610,6 +621,7 @@ impl Page {
             Page::Sync => tr("同步", "Sync"),
             Page::Privacy => tr("网络与隐私", "Network & Privacy"),
             Page::Agents => tr("Agent", "Agent"),
+            Page::Changelog => tr("更新日志", "Changelog"),
             Page::About => tr("关于", "About"),
         }
     }
@@ -622,14 +634,16 @@ impl Page {
             Page::Sync => "cloud",
             Page::Privacy => "lock",
             Page::Agents => "code",
+            Page::Changelog => "list",
             Page::About => "info",
         }
     }
 }
 
-/// The sidebar list, one evenly spaced run (nine rows need no unlabelled
-/// groups); `None` is 回收站 (its own view, shown with this sidebar).
-const NAV: [Option<Page>; 9] = [Some(Page::General), Some(Page::Appearance), Some(Page::Editing), Some(Page::Agents), Some(Page::Shortcuts), Some(Page::Sync), Some(Page::Privacy), None, Some(Page::About)];
+/// The sidebar list, one evenly spaced run (ten rows need no unlabelled
+/// groups); `None` is 回收站 (its own view, shown with this sidebar). 更新日志
+/// sits by 关于, which says where updates stand.
+const NAV: [Option<Page>; 10] = [Some(Page::General), Some(Page::Appearance), Some(Page::Editing), Some(Page::Agents), Some(Page::Shortcuts), Some(Page::Sync), Some(Page::Privacy), None, Some(Page::Changelog), Some(Page::About)];
 
 // ---- controls (switch on the accent, 30pt buttons, grouped rows)
 
@@ -1829,7 +1843,7 @@ impl Workspace {
         let mut main = vec![item(Some(Page::General), cx), item(Some(Page::Appearance), cx), item(Some(Page::Editing), cx)];
         // iOS: the account (space, sign out) has its page here too, besides the sidebar's account row.
         if crate::cloud::sync_first() { main.push(item(Some(Page::Sync), cx)); }
-        let more = vec![item(None, cx), item(Some(Page::About), cx)];
+        let more = vec![item(None, cx), item(Some(Page::Changelog), cx), item(Some(Page::About), cx)];
         div().flex_1().min_w_0().h_full().flex().flex_col().bg(Theme::bg_body()).text_color(Theme::text()).font_family(theme::ui_family())
             .child(div().h(px(crate::app::HEADER_H)).flex_none().flex().items_center().title_bar()
                 .when(self.tabs.corner.get(), |d| d.pl(px(theme::traffic_lights_w())).child(self.header_navigation(cx))))
@@ -1856,6 +1870,7 @@ impl Workspace {
             Page::Shortcuts => self.shortcut_settings(cx),
             Page::Sync => self.sync_page(cx),
             Page::Agents => crate::agent_connect::page(cx),
+            Page::Changelog => self.changelog_page(cx),
             Page::About => self.about_page(cx),
         };
         // A phone's bar takes the page's title over as it scrolls under it, with a hairline below, as
@@ -1910,6 +1925,8 @@ impl Workspace {
         };
         let g = crate::design::geo();
         div().w_full().flex().flex_col().gap(px(g.section_gap))
+            // who you are here, signed in or not: comments and the version history go by it
+            .child(group("group-profile", Some(tr("你的资料", "Profile")), self.profile_rows(cx)))
             // On the web a visit always opens on its folder's page and has no files opened alone.
             .child(group("group-general", Some(tr("基本", "Basics")), [
                 Some(row(tr("界面语言", "Interface language"), None, {
@@ -1923,8 +1940,6 @@ impl Workspace {
                 (!cfg!(target_family = "wasm")).then(|| row(tr("启动时打开", "On launch"), desc(tr("上次阅读的文档，或文档文件夹。", "The document read last, or the documents folder.")),
                     segmented("pref-start", &[tr("上次文档", "Last document"), tr("文档文件夹", "Documents folder")], p.start_folder as usize,
                         |w, i, cx| w.set_pref(|p| p.start_folder = i == 1, cx), cx)).into_any_element()),
-                (!cfg!(target_family = "wasm") && !cfg!(mobile)).then(|| row(tr("单独打开的文件收起侧栏", "No sidebar for files opened alone"), desc(tr("用「打开文件…」或系统的打开方式打开的 Markdown 文件，在新窗口里不显示侧栏。", "Markdown files opened with Open File… or the system’s Open With get a window without the sidebar.")),
-                    switch("pref-local-sidebar", p.local_sidebar_closed).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.local_sidebar_closed = !p.local_sidebar_closed, cx)))).into_any_element()),
             ].into_iter().flatten().collect()))
             .child(group("group-links", Some(tr("链接与搜索", "Links and search")), links.into_iter().chain([
                 // 网页搜索 opens the selection in the browser; which site is the
@@ -1998,9 +2013,9 @@ impl Workspace {
                 }).into_any_element(),
             ]))
             .child(group("group-comments", Some(tr("评论", "Comments")), vec![
-                row(tr("评论署名", "Comment name"), desc(tr("你在这台设备上写的评论和回复显示的名字。留空则用系统账户的名字。", "The name your comments and replies on this device carry. Empty uses your account's name.")),
-                    crate::design::Field::new("pref-comment-author").sized(crate::design::FieldSize::Sm).w(px(200.))
-                        .child(div().flex_1().min_w_0().child(self.comment_author_field.clone()))).into_any_element(),
+                row(tr("评论栏", "Comments pane"), desc(tr("需要时打开：文档不再自动展开评论栏，点顶栏的评论按钮打开；鼠标停在评论的文字上可以快速查看。", "When needed: documents don’t open the pane on their own; the Comments button in the top bar opens it. Rest the pointer on commented text for a quick look.")),
+                    segmented("pref-comment-pane", &[tr("始终显示", "Always"), tr("需要时打开", "When needed")], usize::from(p.comment_pane == "demand"),
+                        |w, i, cx| w.set_pref(|p| p.comment_pane = if i == 1 { "demand".into() } else { String::new() }, cx), cx)).into_any_element(),
             ]))
             .child(group("group-history", Some(tr("版本历史", "Version history")), self.history_rows(cx)))
             .child(self.spelling_group(cx))
@@ -2077,6 +2092,10 @@ impl Workspace {
                     Some(row(tr("动画", "Animation"), Some(tr("克制：切换即时，只有拖拽带动画。丰富：展开收起、选中和悬停也带动画。", "Low: switching is instant, only dragging animates. High: folding, selection and hover animate too.").into()),
                         segmented("motion", &[tr("克制", "Low"), tr("丰富", "High")], usize::from(prefs().motion == "high"),
                             |w, i, cx| w.set_pref(|p| p.motion = ["", "high"][i].into(), cx), cx)).into_any_element()),
+                    // 表情样式: Fluent Emoji's pictures, the same on every desktop, or the system's
+                    crate::emoji_style::available().then(|| row(tr("表情样式", "Emoji style"), Some(tr("Fluent：最常用的表情在 macOS、Windows 和 Linux 上画得一样，其余仍用系统的。", "Fluent: the most used emoji look the same on macOS, Windows and Linux; the rest stay the system's.").into()),
+                        segmented("emoji-style", &["Fluent", tr("系统", "System")], usize::from(prefs().emoji_style == "system"),
+                            |w, i, cx| { w.set_pref(|p| p.emoji_style = ["", "system"][i].into(), cx); crate::emoji_style::apply(cx); cx.refresh_windows(); }, cx)).into_any_element()),
                     // 窗口背景: the sidebar sits on the desktop material by
                     // default; a busy wallpaper behind it can be distracting. (A browser has none; iOS neither.)
                     (!cfg!(target_family = "wasm") && !cfg!(mobile)).then(|| row(tr("窗口背景", "Window background"), Some(tr("默认让侧栏透出桌面的毛玻璃。开启后整个窗口不透明，背景里动的东西不会透进来。", "By default the sidebar shows the desktop through a frosted surface. Turn this on for an opaque window.").into()),
@@ -2322,13 +2341,17 @@ impl Workspace {
             // The guides of this version beside the ones there are (a first launch's, maybe older).
             .child(group("group-guide", None, vec![row(tr("开始指南", "Getting started"), desc(tr("把这个版本的开始指南放进一个新文件夹，已有的指南和文档不变。", "Puts this version’s guide in a new folder; your existing guides and documents stay as they are.")),
                 button("import-guide", tr("导入最新的开始指南", "Import the latest guide")).on_click(cx.listener(|w, _, window, cx| w.import_guides(window, cx)))).into_any_element()]))
-            .child(group("group-repo", None, vec![row(tr("项目主页", "Project page"), Some(REPO.trim_start_matches("https://").into()),
-                button("open-repo", tr("打开", "Open")).on_click(|_, _, cx| { crate::editor::open_link(cx, REPO); })).into_any_element()]))
+            .child(group("group-repo", None, vec![
+                row(tr("官网", "Website"), Some(SITE.trim_start_matches("https://").into()),
+                    button("open-site", tr("打开", "Open")).on_click(|_, _, cx| { crate::editor::open_link(cx, SITE); })).into_any_element(),
+                row(tr("项目主页", "Project page"), Some(REPO.trim_start_matches("https://").into()),
+                    button("open-repo", tr("打开", "Open")).on_click(|_, _, cx| { crate::editor::open_link(cx, REPO); })).into_any_element()]))
             .into_any_element()
     }
 }
 
-/// 关于 › 项目主页: the source repository, opened in the 打开链接 browser.
+/// 关于 › 官网 and 项目主页: the website and the source repository, opened in the 打开链接 browser.
+const SITE: &str = "https://quiet.md";
 const REPO: &str = "https://github.com/s1dashu/quiet-md";
 
 /// The header's update button, only once a new version has downloaded and
@@ -2371,7 +2394,7 @@ fn update_row(cx: &mut Context<Workspace>) -> Div {
         State::Checking => (tr("正在检查更新…", "Checking for updates…").into(), None),
         State::Current => (tr("已是最新版本", "Quiet is up to date").into(), None),
         State::Available(m) => (crate::localized_format!("新版本 {} 可用", "Version {} is available", m.version).into(), None),
-        State::Downloading(m) => (crate::localized_format!("正在下载 {}… {:.0}%", "Downloading {}… {:.0}%", m.version, crate::update::progress(m) * 100.).into(), None),
+        State::Downloading(m) => (crate::localized_format!("正在后台下载 {}（{:.0}%）", "Downloading {} in the background ({:.0}%)", m.version, crate::update::progress(m) * 100.).into(), desc(tr("下载完成后会提示你重启。", "Quiet asks you to restart once it has downloaded."))),
         State::Ready(m, _) => (crate::localized_format!("{} 已准备好", "{} is ready to install", m.version).into(), desc(tr("重启后完成更新，打开的文档会先保存。", "Quiet restarts to finish; open documents are saved first."))),
         State::Installing(m) => (crate::localized_format!("{} 将在退出后安装", "{} installs when Quiet quits", m.version).into(), None),
         State::Failed(e) => (tr("更新失败", "Update failed").into(), Some(e.clone().into())),
@@ -2386,11 +2409,12 @@ fn update_row(cx: &mut Context<Workspace>) -> Div {
 }
 
 /// The app icon resampled once to 176px, its size at 88pt on a 2x screen.
-/// GPUI samples images bilinearly without mipmaps, so the 1024px file shrunk
-/// 5.8× on the GPU skips most of its pixels and the edges come out jagged.
+/// GPUI samples images bilinearly without mipmaps, so a large file shrunk on the
+/// GPU skips most of its pixels and the edges come out jagged. The embedded copy is
+/// 352px (`sips -z 352 352` of the 1024px source, which only packaging reads).
 /// On a 1x screen the 2:1 step is still an exact box filter.
 pub(crate) fn about_icon() -> ImageSource {
-    const PATH: &str = "branding/app-icon.png";
+    const PATH: &str = "branding/app-icon-352.png";
     static ICON: LazyLock<Option<Arc<RenderImage>>> = LazyLock::new(|| {
         let bytes = crate::assets::get(PATH)?;
         let mut buf = image::imageops::resize(&image::load_from_memory(bytes).ok()?.into_rgba8(), 176, 176, image::imageops::FilterType::Lanczos3);

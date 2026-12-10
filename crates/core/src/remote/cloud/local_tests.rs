@@ -1255,3 +1255,177 @@ fn folders_here_pair_with_the_clouds_copies() {
     let two = pair(&a.api(), &[("copy".into(), copy.root.clone(), "Notes".into()), ("same".into(), same.root.clone(), "Notes".into())], &free);
     assert_eq!((two.get("same"), two.get("copy")), (Some(&lib), None));
 }
+
+/// End-to-end encryption through the app's own path (cloud-e2ee.md): a folder synced into an
+/// encrypted library, a second computer locked out until it has the keys (the recovery key here),
+/// then both editing; the keys come back after a restart from what the device keeps; the service
+/// holds no names or contents.
+#[test]
+fn an_encrypted_folder_syncs_between_two_computers() {
+    use crate::remote::cloud::e2ee::account::{DeviceKeys, recover, setup};
+    let cloud = Arc::new(FakeCloud::new());
+    let (a, b) = (Pc::new(&cloud, "Mac"), Pc::new(&cloud, "PC"));
+    assert!(a.home.unlocked(&a.api()).unwrap().is_none(), "no keys before they are set up");
+    let (u, rk) = setup(&a.api(), DeviceKeys::generate(&a.id), "Mac").unwrap();
+    a.home.set_device_keys(&u.device).unwrap();
+    let u = a.home.keep_unlocked(u);
+    let (lib, _) = a.api().create_encrypted(&u.lock().unwrap(), "机密笔记").unwrap();
+    a.home.update(|c| c.encrypted.insert(lib.id.clone())).unwrap();
+    a.write("计划X/秘密文件.md", "绝密内容-alpha-7c1f");
+    a.write("b.md", "second");
+    a.on(Some(&lib.id));
+    assert!(synced(&a.state()), "{:?}", a.state());
+    assert!(a.home.floor(&lib.id).is_some(), "the highest commit seen is kept");
+
+    // The other computer joins the library; without the keys it can't read it.
+    b.on(Some(&format!("+{}", lib.id)));
+    assert!(b.home.is_encrypted(&lib.id), "joining an encrypted library marks it");
+    assert!(matches!(b.sync(), Err(Error::Locked(m)) if m == LOCKED));
+    let ub = recover(&b.api(), &rk, DeviceKeys::generate(&b.id), "PC").unwrap();
+    b.home.set_device_keys(&ub.device).unwrap();
+    b.home.keep_unlocked(ub);
+    assert!(synced(&b.state()), "{:?}", b.state());
+    assert_eq!(a.files(), b.files());
+    b.write("b.md", "edited on PC");
+    assert!(synced(&b.state()));
+    let r = a.sync();
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(a.files()["b.md"], "edited on PC");
+
+    // After a restart: the keys from what the device kept, the log checked against the entry it saw last.
+    let again = Home::at(&a.home.data, BASE);
+    assert!(again.unlocked(&a.api()).unwrap().is_some());
+    let stored = cloud.stored();
+    for s in ["绝密内容-alpha-7c1f", "秘密文件", "计划X", "机密笔记", "edited on PC"] {
+        assert!(!stored.windows(s.len()).any(|w| w == s.as_bytes()), "{s} is on the service");
+    }
+}
+
+/// A plaintext library encrypted from one computer (cloud-e2ee.md §8): its history copied, the
+/// head swapped; the other computer, synced before, finds out on its next sync and goes on from the
+/// copy of where it was, with no download and nothing lost on either side.
+#[test]
+fn a_plaintext_folder_is_encrypted_and_the_other_computer_goes_on() {
+    use crate::remote::cloud::e2ee::account::{DeviceKeys, recover, setup};
+    let cloud = Arc::new(FakeCloud::new());
+    let (a, b) = (Pc::new(&cloud, "Mac"), Pc::new(&cloud, "PC"));
+    a.write("a.md", "one");
+    let lib = a.on(None).library;
+    assert!(synced(&a.state()));
+    a.write("a.md", "two");
+    a.write("计划/b.md", "b");
+    assert!(synced(&a.state()));
+    b.write(".quiet/format.json", "{}");
+    b.on(Some(&format!("+{lib}")));
+    assert!(synced(&b.state()));
+    let (u, rk) = setup(&a.api(), DeviceKeys::generate(&a.id), "Mac").unwrap();
+    a.home.set_device_keys(&u.device).unwrap();
+    a.home.keep_unlocked(u);
+    let ub = recover(&b.api(), &rk, DeviceKeys::generate(&b.id), "PC").unwrap();
+    b.home.set_device_keys(&ub.device).unwrap();
+    b.home.keep_unlocked(ub);
+
+    let before = a.api().log(&lib, 100).unwrap().commits.len();
+    let steps = std::cell::Cell::new(0);
+    encrypt_folder(&a.run(), &a.link(), "Notes", &|_, _| steps.set(steps.get() + 1)).unwrap();
+    assert!(a.home.is_encrypted(&lib));
+    assert_eq!(steps.get(), before, "every commit copied");
+    let l = a.api().libraries().unwrap().into_iter().find(|l| l.id == lib).unwrap();
+    assert!(l.encrypted() && l.name.is_empty());
+    assert_eq!(a.api().log(&lib, 100).unwrap().commits.len(), before, "the history came along");
+    // Both carry on: A from its own swap, B from the copy of where it was.
+    a.write("a.md", "three");
+    let r = a.sync();
+    assert!(r.is_ok(), "{r:?}");
+    let r = b.sync();
+    assert!(r.is_ok(), "{r:?}");
+    assert!(b.home.is_encrypted(&lib), "the other computer finds out");
+    assert_eq!(a.files(), b.files());
+    assert_eq!(b.files()["a.md"], "three");
+    b.write("计划/b.md", "from PC");
+    assert!(b.sync().is_ok());
+    assert!(a.sync().is_ok());
+    assert_eq!(a.files()["计划/b.md"], "from PC");
+}
+
+/// iCloud Keychain / Block Store as the tests see them: one copy per service address.
+struct MapEscrow(std::sync::Mutex<BTreeMap<String, String>>);
+impl Escrow for MapEscrow {
+    fn get(&self, service: &str) -> Option<String> { self.0.lock().unwrap().get(service).cloned() }
+    fn put(&self, service: &str, text: &str) -> bool { self.0.lock().unwrap().insert(service.into(), text.into()); true }
+}
+
+/// Nothing asked of the person (cloud-e2ee.md §6.1–6.3, user 2026-12-10): with the service at
+/// `default`, the first computer sets the keys up by itself and its new folder is encrypted; a
+/// second device on the same Apple ID gets them from the system's sync; a third without it asks,
+/// and a tap of 允许 (with the four digits) on the first lets it in, the recovery words coming along.
+#[test]
+fn keys_come_with_nothing_asked() {
+    use crate::remote::cloud::e2ee::account::{self as acc, PairUi};
+    set_escrow(Box::new(MapEscrow(Default::default())));
+    let cloud = Arc::new(FakeCloud::new());
+    cloud.set_e2ee("default");
+    let at = |name: &str, base: &str| {
+        let pc = Pc { home: Home::at(&temp(&format!("{name}-home")), base), cloud: cloud.clone(), root: temp(name), name: name.into(), id: format!("id-{name}") };
+        sign_in(&pc.home, cloud.clone(), "fake:a@example.com", "macos").unwrap();
+        pc
+    };
+    // One service address shared by A and B (the same Apple ID's keychain); C's has no copy.
+    let (a, b, c) = (at("Mac", "https://escrow-a.fake.test"), at("iPhone", "https://escrow-a.fake.test"), at("PC", "https://escrow-c.fake.test"));
+    let dev = |p: &Pc| Device { id: p.id.clone(), name: p.name.clone() };
+    assert_eq!(a.home.ensure_keys(&a.api(), &dev(&a)).unwrap(), Keys::Ready, "set up with nothing asked");
+    a.write("计划.md", "只给自己看-91ac");
+    let lib = a.on(None).library;
+    assert!(a.home.is_encrypted(&lib), "a new folder is encrypted under default");
+    assert!(synced(&a.state()), "{:?}", a.state());
+    assert!(a.home.escrowed());
+
+    assert_eq!(b.home.ensure_keys(&b.api(), &dev(&b)).unwrap(), Keys::Ready, "the system's sync brought the recovery key");
+    b.on(Some(&format!("+{lib}")));
+    assert!(synced(&b.state()), "{:?}", b.state());
+    assert_eq!(b.files()["计划.md"], "只给自己看-91ac");
+
+    assert_eq!(c.home.ensure_keys(&c.api(), &dev(&c)).unwrap(), Keys::NeedsDevice);
+    struct Yes(std::sync::Mutex<Option<String>>);
+    impl PairUi for Yes {
+        fn show(&self, _: &str) {}
+        fn confirm(&self, digits: &str) -> bool { *self.0.lock().unwrap() = Some(digits.into()); true }
+    }
+    let (capi, cname, cid) = (c.api(), c.name.clone(), c.id.clone());
+    let cui = Arc::new(Yes(Default::default()));
+    let cui2 = cui.clone();
+    let asking = std::thread::spawn(move || acc::request(&capi, acc::DeviceKeys::generate(&cid), &cname, &*cui2));
+    let id = loop { if let Some(id) = a.home.join_requests(&a.api()).into_iter().next() { break id } std::thread::sleep(std::time::Duration::from_millis(20)) };
+    let aui = Yes(Default::default());
+    let u = a.home.unlocked(&a.api()).unwrap().unwrap();
+    let added = acc::allow(&a.api(), &mut u.lock().unwrap(), &id, &aui).unwrap();
+    a.home.note_trusted(&u.lock().unwrap());
+    let uc = asking.join().unwrap().unwrap();
+    assert_eq!(added, c.id);
+    assert_eq!(*aui.0.lock().unwrap(), *cui.0.lock().unwrap(), "both screens showed the same digits");
+    c.home.set_device_keys(&uc.device).unwrap();
+    c.home.keep_unlocked(uc);
+    assert_eq!(c.home.recovery_words(false), a.home.recovery_words(false), "the recovery words came along");
+    c.on(Some(&format!("+{lib}")));
+    assert!(synced(&c.state()), "{:?}", c.state());
+    assert_eq!(c.files()["计划.md"], "只给自己看-91ac");
+}
+
+/// Under `default`, a plaintext folder is due to be encrypted once this device has the keys; not before, and not after.
+#[test]
+fn a_plaintext_folder_is_due_for_encryption_under_default() {
+    let cloud = Arc::new(FakeCloud::new());
+    let a = Pc::new(&cloud, "Mac");
+    a.write("a.md", "x");
+    a.on(None);
+    assert!(synced(&a.state()));
+    assert!(!migration_due(&a.home, &a.api(), &a.link()), "the service says nothing: off");
+    cloud.set_e2ee("default");
+    let a = Pc { home: Home::at(&a.home.data, BASE), ..a };
+    assert!(!migration_due(&a.home, &a.api(), &a.link()), "no keys yet");
+    a.home.ensure_keys(&a.api(), &Device { id: a.id.clone(), name: a.name.clone() }).unwrap();
+    assert!(migration_due(&a.home, &a.api(), &a.link()));
+    encrypt_folder(&a.run(), &a.link(), "Notes", &|_, _| {}).unwrap();
+    assert!(!migration_due(&a.home, &a.api(), &a.link()));
+    assert!(synced(&a.state()));
+}

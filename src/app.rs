@@ -394,6 +394,8 @@ pub enum Confirm {
     ClearHistory(usize, u64),
     /// The web's 新建文件夹 (its 添加文件夹…): the name typed.
     NewFolder(Entity<crate::input::TextField>),
+    /// 设置 › 更新日志's 回滚到此版本: the version.
+    Rollback(String),
 }
 
 /// What a sidebar drop would import: files and folders from the Finder.
@@ -416,6 +418,7 @@ pub struct Rename {
 }
 
 pub struct Workspace {
+    pub agent: Entity<crate::agent::Panel>,
     pub quick_note: bool,
     /// Whose size this window's frame is written down as.
     pub frame: crate::quick_note::Frame,
@@ -462,8 +465,12 @@ pub struct Workspace {
     pub quick_name_field: Entity<TextField>,
     /// 设置 › 网络与隐私 › 网络代理, saved as typed once it reads as a proxy's address.
     pub sync_proxy_field: Entity<TextField>,
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    pub memos: Entity<crate::memos::Panel>,
     /// 设置 › 编辑 › 评论署名.
-    pub comment_author_field: Entity<TextField>,
+    pub profile_name_field: Entity<TextField>,
+    /// 你的资料 › 头像: the picture being cut (`settings::AvatarCrop`).
+    pub avatar_crop: Option<crate::profile_ui::AvatarCrop>,
     native_sidebar: crate::native_header::NativeSidebar,
     pub store: SharedStore,
     /// Changed only through `set` / `edit` / `take`, which move its `generation` (entries.rs).
@@ -490,9 +497,6 @@ pub struct Workspace {
     /// Narrowing the window hid the sidebar (not the user): widening it until
     /// the sidebar fits shows it again.
     pub(crate) sidebar_auto_hidden: bool,
-    /// A main window opened unseen to take Markdown files from outside the library (#523): it closes
-    /// once their own windows are up, and shows only for what belongs in it (`open_paths`).
-    pub(crate) for_files: bool,
     pub folder_current: Option<String>,
     /// The 新建 menu open: the folder it creates in, where it hangs, and the "+" it hangs from (its
     /// key), which shows open by that key rather than by matching where it now sits.
@@ -701,6 +705,8 @@ impl Workspace {
             f.placeholder_color = Theme::text_disabled();
             f
         });
+        let workspace = cx.weak_entity();
+        let agent = cx.new(|cx| crate::agent::Panel::new(workspace, cx));
         let quick_field = |placeholder: &'static str, text: &str, cx: &mut Context<Self>| cx.new(|cx| {
             let mut f = TextField::new(placeholder, cx);
             f.placeholder_color = Theme::text_disabled();
@@ -710,17 +716,28 @@ impl Workspace {
         let p = crate::settings::prefs();
         let (quick_path_field, quick_name_field) = (quick_field("YYYY/MM", &p.quick_note_path, cx), quick_field("YYYYMMDD", &p.quick_note_name, cx));
         let sync_proxy_field = quick_field(crate::settings::tr("跟随系统", "System"), &p.sync_proxy, cx);
-        let comment_author_field = quick_field(Box::leak(fdl_core::comments::system_author().into_boxed_str()), &p.comment_author, cx);
+        #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+        let memos = cx.new(crate::memos::Panel::new);
+        let profile_name_field = quick_field(Box::leak(fdl_core::comments::system_author().into_boxed_str()), &p.profile_name, cx);
+        crate::profile::sync_person();
         // #497: the disk is looked at again at once when a window can be seen again (`disk_poll`).
         let subs = vec![
+            cx.subscribe(&agent, |w, panel, _: &crate::agent::Toggled, cx| {
+                if panel.read(cx).open && w.view == View::Doc
+                    && let (Some(id), Some(editor)) = (w.current.clone(), w.editor.clone()) {
+                    let title = if let Some(preview) = &w.preview { display_title(&preview.core.doc.title.text) }
+                        else { display_title(&editor.read(cx).core.doc.title.text) };
+                    panel.update(cx, |p, cx| p.add_document(id, title, cx));
+                }
+                cx.notify();
+            }),
             cx.observe_window_visibility(window, |_, v, _, _| if v.is_visible() { crate::disk_poll::poke() }),
             cx.subscribe(&settings_filter, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
             cx.subscribe(&quick_path_field, |w, f, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { let t = f.read(cx).text.clone(); w.set_pref(|p| p.quick_note_path = t, cx); }),
             cx.subscribe(&quick_name_field, |w, f, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { let t = f.read(cx).text.clone(); w.set_pref(|p| p.quick_note_name = t, cx); }),
-            cx.subscribe(&comment_author_field, |w, f, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { let t = f.read(cx).text.trim().to_string(); w.set_pref(|p| p.comment_author = t, cx) }),
+            cx.subscribe(&profile_name_field, |w, f, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { let t = f.read(cx).text.trim().to_string(); w.set_pref(|p| p.profile_name = t, cx); crate::profile::sync_person(); }),
             cx.subscribe(&sync_proxy_field, |w, f, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { w.proxy_typed(f.read(cx).text.trim().to_string(), cx) }),
-            // One opened unseen for files (`for_files`) has no frame of its own yet: Windows places a window only when it shows.
-            cx.observe_window_bounds(window, |this, window, cx| if !this.for_files { crate::quick_note::remember(window, this.frame, cx) }),
+            cx.observe_window_bounds(window, |this, window, cx| crate::quick_note::remember(window, this.frame, cx)),
             // What had the keys is gone (a menu closed under them): back to whoever had them before it,
             // else the nearest thing around it, else the window's own keys (`sidebar_keys`).
             cx.on_focus_lost(window, |this, window, cx| if !crate::design::focus::restore(window, cx) {
@@ -817,6 +834,7 @@ impl Workspace {
         let (sidebar_open, sidebar_width) = if quick { crate::quick_note::new_window_sidebar(opener, settings.sidebar_width.unwrap_or(theme::SIDEBAR_WIDTH)) } else { (!crate::settings::prefs().sidebar_closed, settings.sidebar_width.unwrap_or(theme::SIDEBAR_WIDTH)) };
         let history_limit = store.history_limit();
         let mut ws = Workspace {
+            agent,
             quick_note: quick,
             frame,
             quick_made: None,
@@ -843,7 +861,10 @@ impl Workspace {
             quick_path_field,
             quick_name_field,
             sync_proxy_field,
-            comment_author_field,
+            #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+            memos,
+            profile_name_field,
+            avatar_crop: None,
             store,
             entries: entries.into(),
             current: None,
@@ -859,7 +880,6 @@ impl Workspace {
             widen_from: None,
             keyboard_inset: 0.,
             sidebar_auto_hidden: false,
-            for_files: false,
             sidebar_drag: false,
             folder_current: None,
             create_menu: None,
@@ -958,6 +978,9 @@ impl Workspace {
         ws.show_warnings(cx);
         ws
     }
+
+    /// Still to open what it starts on (`loaded`): files from outside wait, to open beside it.
+    pub(crate) fn starting(&self) -> bool { self.start_later || self.store.loading() }
 
     /// Where the main window starts: the document read last (#234), or the default folder
     /// when that is set; the site's live demo always starts there, so
@@ -1313,8 +1336,13 @@ impl Workspace {
                 this.search.update(cx, |s, cx| s.set_text(q, cx));
                 this.search_sel = this.default_search_sel(cx);
             }
+            EditorEvent::AskAgent => {
+                if this.focus_mode.on() { this.leave_focus(window, cx); }
+                this.agent.clone().update(cx, |p, cx| p.ask_selection(this, window, cx));
+                cx.notify();
+            }
             EditorEvent::OpenRelative(url) => this.open_relative(url, window, cx),
-            EditorEvent::OpenFile(path) => this.open_in_own_window(path, window, cx),
+            EditorEvent::OpenFile(path) => this.open_attachment(path, window, cx),
             EditorEvent::OpenDoc(id) => this.open(id, window, cx),
             EditorEvent::OpenDocAt(id, ordinal) => this.open_at(id, *ordinal, window, cx),
             EditorEvent::HideRefs => this.ask_refs(false, cx),
@@ -2018,11 +2046,11 @@ impl Workspace {
                 self.parked_unsaved(&id, &[], false);
                 for peer in Self::other_workspaces(cx) { peer.update(cx, |w, _| w.parked_unsaved(&id, &[], false)); }
                 self.sync_links(cx);
-                // A 本机文件 may be an attachment of a page open in another window: its card follows (size, preview).
+                // A 本机文件 may be an attachment of a page open in another tab or window: its card follows (size, preview).
                 if meta.local() {
-                    for peer in Self::other_workspaces(cx) {
-                        if let Some(ed) = peer.read(cx).editor.clone() { ed.update(cx, |e, cx| e.files_changed(cx)); }
-                    }
+                    let mut eds: Vec<_> = self.all_editors().into_iter().filter(|e| e != &ed).collect();
+                    for peer in Self::other_workspaces(cx) { eds.extend(peer.read(cx).all_editors()); }
+                    for e in eds { e.update(cx, |e, cx| e.files_changed(cx)); }
                 }
                 // a renamed 数据库's file moved with its title
                 let moved = (meta.kind == crate::store::DocKind::Table).then(|| self.store.file_path(&id)).flatten();
@@ -2690,6 +2718,7 @@ impl Render for Workspace {
         // a dialog holds the keyboard while open (Esc and ↩ go to it, not to the editor behind)
         self.dialog_focus.sync(self.export_md.is_some() || self.doc_info.is_some() || self.import_apps.is_some() || self.comments_page.is_some(), window, cx);
         let confirm = self.render_confirm(window, cx);
+        let avatar_crop = self.render_avatar_crop(cx);
         let trash_menu = self.render_trash_menu(cx);
         let page_menus = self.render_page_menus(window, cx);
         let theme_menu = self.render_theme_menu(window, cx);
@@ -2776,6 +2805,10 @@ impl Render for Workspace {
             .children(file_drop)
             .children(load_layer)
             .children(history);
+        let show_agent = !self.quick_note
+            && !self.focus_mode.on()
+            && self.history.is_none()
+            && !(self.view == View::Doc && self.editor.as_ref().is_some_and(|e| e.read(cx).board_open()));
         // Tab / ⇧Tab walk the window's controls; a key shows the focused one's ring, a click hides it
         crate::design::focus::root(div()
             .id("workspace")
@@ -2976,6 +3009,7 @@ impl Render for Workspace {
             .children(sidebar.map(|s| crate::regions::part(div().flex_none().h_full(), &self.parts.sidebar, &self.focus).child(s)))
             .children(back_layer)
             .child(note)
+            .when(show_agent, |d| d.child(self.agent.clone()))
             .child(nav_mouse)
             .children(drawer_el)
             .children(resize)
@@ -2998,6 +3032,7 @@ impl Render for Workspace {
             .children(pref_menu)
             .children(font_menu)
             .children(confirm)
+            .children(avatar_crop)
             .children(move_dlg)
             .children(export_md)
             .children(import_apps)

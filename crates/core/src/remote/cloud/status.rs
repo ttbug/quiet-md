@@ -140,7 +140,7 @@ pub enum SyncState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Phase { Checking, Uploading, Downloading, FirstUpload, FirstDownload }
+pub enum Phase { Checking, Uploading, Downloading, FirstUpload, FirstDownload, /** The folder's cloud copy being encrypted, by commits (cloud-e2ee.md §8). */ Encrypting }
 
 /// Why a folder needs the person, each with one sentence and one button in the interface.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +165,9 @@ pub enum Reason {
     /// A phone or tablet holds only the cloud's folders: this one is only on this device (left by an
     /// older build): upload it, or take it off the list (its files stay in the Files app).
     LocalOnly,
+    /// An end-to-end encrypted folder this device has no keys for: pair it with a device that has
+    /// them, or enter the recovery key.
+    Locked,
     /// The folder can't be read or written here.
     Local { message: String },
     /// Anything else, with the service's words.

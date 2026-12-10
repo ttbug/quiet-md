@@ -158,6 +158,7 @@ pub fn error_text(e: &fdl_core::remote::Error) -> String {
         E::Quota(_) => tr("云端空间不够了。", "Your cloud storage is full."),
         E::Upgrade => tr("请更新 Quiet 后继续同步。", "Update Quiet to keep syncing."),
         E::Local(_) => tr("这台设备上的文件读写失败。", "Files on this device couldn’t be read or written."),
+        E::Locked(_) => tr("这个文件夹已端到端加密，先在这台设备上解锁。", "This folder is end-to-end encrypted. Unlock it on this device first."),
         E::Rejected | E::Other(_) => tr("云端出了点问题，稍后再试。", "Something went wrong in the cloud. Try again later."),
     }.to_string()
 }
@@ -168,6 +169,7 @@ pub fn state_line(f: &FolderSync) -> String {
         SyncState::Off => tr("只在这台电脑上", "Only on this computer").to_string(),
         SyncState::Synced { at } => crate::localized_format!("已同步 · {}", "Synced · {}", ago(*at)),
         SyncState::Syncing { phase: Phase::Checking, .. } => tr("正在检查…", "Checking…").to_string(),
+        SyncState::Syncing { phase: Phase::Encrypting, done, total, .. } => crate::localized_format!("正在加密… {}%", "Encrypting… {}%", (*done * 100 / (*total).max(1)).min(99)),
         // Changes seen, how many not yet counted: no "0 of 0".
         SyncState::Syncing { phase: Phase::Uploading | Phase::FirstUpload, total: 0, bytes: None, .. } => tr("正在上传…", "Uploading…").to_string(),
         SyncState::Syncing { phase, done, total, bytes } => {
@@ -192,6 +194,7 @@ pub fn state_line(f: &FolderSync) -> String {
 /// The share of a first upload or download done, while one runs (None otherwise).
 pub fn progress(state: &SyncState) -> Option<f32> {
     match state {
+        SyncState::Syncing { phase: Phase::Encrypting, done, total, .. } => Some(*done as f32 / (*total).max(1) as f32),
         SyncState::Syncing { phase: Phase::FirstUpload | Phase::FirstDownload, done, total, bytes } => Some(match bytes { Some((a, b)) => *a as f32 / (*b).max(1) as f32, None => *done as f32 / (*total).max(1) as f32 }),
         SyncState::Paused { done, total } => Some(*done as f32 / (*total).max(1) as f32),
         _ => None,
@@ -228,6 +231,10 @@ pub fn reason(f: &FolderSync, r: &Reason, quota: Option<u64>) -> (String, Vec<Fi
                 [p] => crate::localized_format!("「{}」的名字在这台电脑上不能用，没有下载。在另一台电脑上给它改个名字就好。", "“{}” has a name this computer can’t use, so it wasn’t downloaded. Rename it on the other computer.", file_name(p)),
                 _ => crate::localized_count!(files.len(), "{} 个文件的名字在这台电脑上不能用，没有下载。在另一台电脑上给它们改个名字就好。", "{} file has a name this computer can’t use, so it wasn’t downloaded. Rename it on the other computer.", "{} files have names this computer can’t use, so they weren’t downloaded. Rename them on the other computer.", files.len()),
             },
+            vec![again()],
+        ),
+        Reason::Locked => (
+            tr("这个文件夹已端到端加密。和另一台设备配对，或输入恢复密钥，就能在这台设备上同步。", "This folder is end-to-end encrypted. Pair this device with another one, or enter your recovery key, to sync it here.").to_string(),
             vec![again()],
         ),
         Reason::SignIn => (
@@ -371,7 +378,10 @@ impl Workspace {
             Act::OpenFile(key, path) => {
                 if let Some((_, dir)) = self.store.top_keys_dirs().into_iter().find(|(k, _)| *k == key) {
                     let p = dir.join(&path);
-                    let id = self.entries.iter().map(|e| e.id.clone()).find(|id| self.store.file_path(id).is_some_and(|f| f == p));
+                    // a file under a top-level folder that is inside another one (Quiet Notes and Quiet Notes/Han Meimei) has
+                    // a row in each: the one of `key`'s, where its records and bars are
+                    let ids: Vec<String> = self.entries.iter().map(|e| e.id.clone()).filter(|id| self.store.file_path(id).is_some_and(|f| f == p)).collect();
+                    let id = ids.iter().find(|id| self.store.top_of(id).as_deref() == Some(key.as_str())).or(ids.first()).cloned();
                     match id { Some(id) => self.open(&id, window, cx), None => self.show_toast_kind(crate::ui::ToastKind::Info, tr("这个文件不在文档列表里", "That file isn’t in your documents"), cx) }
                 }
             }

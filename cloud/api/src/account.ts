@@ -10,7 +10,9 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { P, type ChangedFile } from "../../shared/api";
-import { BadObject, OBJECT_VERSION, decodeCommit, decodeTree, diff, encodeCommit, introduced, objectSha, type Item, type Kind } from "../../shared/objects";
+import { BadObject, OBJECT_VERSION, decodeCommit, decodeTree, diff, encodeCommit, introduced, introducedRefs, isSealed, objectSha, parseEnvelope, type Item, type Kind } from "../../shared/objects";
+import { closePair, listPairs, openPair, pairTables, postPair, readPair, type PairError } from "./keys";
+import type { PairBox, PairBoxes, PairMessages } from "../../shared/api";
 import type { Env } from "./env";
 import { JOBS, jobTables, type JobName, type Step } from "./jobs";
 import type { Zone } from "./zip";
@@ -21,7 +23,7 @@ export interface Small { sha: string; kind: Kind; bytes: ArrayBuffer }
 export interface PathChange { path: string; sha: string | null; size: number }
 
 export type Verified =
-  | { ok: true; time: number; device_name: string; message: string; parent: string | null; changes: PathChange[]; bytes: number; files: number }
+  | { ok: true; time: number; device_name: string; message: string; parent: string | null; changes: PathChange[]; bytes: number; files: number; sealed?: boolean }
   | { ok: false; code: "missing_objects" | "bad_object" | "upgrade_required"; message: string; missing?: string[] };
 
 /** `/changes` works out at most this many trees and files; past it the device compares the trees itself. */
@@ -64,6 +66,7 @@ export class Account extends DurableObject<Env> {
     if (!cols.has("epoch")) this.sql.exec("ALTER TABLE objects ADD COLUMN epoch INTEGER; ALTER TABLE objects ADD COLUMN cur INTEGER;");
     this.sql.exec("CREATE INDEX IF NOT EXISTS objects_created ON objects(created)");
     jobTables(this.sql);
+    pairTables(this.sql);
   }
 
   /** The bindings, for the jobs. */
@@ -184,6 +187,41 @@ export class Account extends DurableObject<Env> {
     return r ? new Uint8Array(r.bytes as ArrayBuffer) : null;
   }
 
+  /**
+   * The ids a stored object of an encrypted library names (its envelope's refs): `[]` for a leaf
+   * (a blob, here or in R2), null when it isn't stored (cloud-e2ee.md §7).
+   */
+  refsOf(sha: string): string[] | null {
+    const r = this.sql.exec("SELECT bytes FROM objects WHERE sha = ? AND state = 1", sha).toArray()[0];
+    if (!r) return null;
+    if (!r.bytes) return [];
+    const b = new Uint8Array(r.bytes as ArrayBuffer);
+    return isSealed(b) ? parseEnvelope(b).refs : [];
+  }
+
+  /** Whether commit `sha` is stored encrypted (cloud-e2ee.md). */
+  sealedCommit(sha: string): boolean {
+    const b = this.small(sha, "commit");
+    return !!b && isSealed(b);
+  }
+
+  /** Stored objects' sizes by id. */
+  sizes(shas: string[]): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (let i = 0; i < shas.length; i += 90) {
+      const part = shas.slice(i, i + 90);
+      for (const r of this.sql.exec(`SELECT sha, size FROM objects WHERE state = 1 AND sha IN (${part.map(() => "?").join(",")})`, ...part)) out[r.sha as string] = r.size as number;
+    }
+    return out;
+  }
+
+  // The pairing mailbox (keys.ts): in the account, gone with it, never in D1.
+  openPair(id: string): PairBox | PairError { return openPair(this.sql, id); }
+  postPair(id: string, msg: string): PairMessages | PairError { return postPair(this.sql, id, msg); }
+  readPair(id: string, after: number): PairMessages | PairError { return readPair(this.sql, id, after); }
+  closePair(id: string) { closePair(this.sql, id); }
+  listPairs(): PairBoxes { return listPairs(this.sql); }
+
   /** A stored tree's items; throws when it isn't here. */
   tree(sha: string): Item[] {
     const b = this.small(sha, "tree");
@@ -203,6 +241,7 @@ export class Account extends DurableObject<Env> {
     try {
       const cb = this.small(sha, "commit");
       if (!cb) return { ok: false, code: "missing_objects", message: "the commit isn't stored", missing: [sha] };
+      if (isSealed(cb)) return this.verifySealed(sha, expect, user);
       const c = decodeCommit(cb);
       if (c.parent !== expect) return { ok: false, code: "bad_object", message: "the commit's parent isn't the expected head" };
       if (c.format > P.format) return { ok: false, code: "upgrade_required", message: "the folder's format is newer than the service's" };
@@ -236,6 +275,44 @@ export class Account extends DurableObject<Env> {
       if (e instanceof BadObject) return { ok: false, code: "bad_object", message: e.message };
       throw e;
     }
+  }
+
+  /**
+   * `verify` for an encrypted library's commit, which can't be read: complete when everything it
+   * reaches that `expect` doesn't is stored. No paths (the index of versions comes from the device),
+   * the size by the new objects', the time the service's.
+   */
+  private async verifySealed(sha: string, expect: string | null, user?: string): Promise<Verified> {
+    const { added, missing } = await introducedRefs(sha, expect, async (s) => this.refsOf(s));
+    if (missing.length) return { ok: false, code: "missing_objects", message: `${missing.length} objects aren't stored`, missing: missing.slice(0, 100) };
+    for (let i = 0; i < added.length; i += 90) {
+      const part = added.slice(i, i + 90);
+      this.sql.exec(`UPDATE objects SET epoch = 0 WHERE epoch IS NULL AND sha IN (${part.map(() => "?").join(",")})`, ...part);
+    }
+    let bytes = 0;
+    for (let i = 0; i < added.length; i += 90) {
+      const part = added.slice(i, i + 90);
+      for (const r of this.sql.exec(`SELECT size FROM objects WHERE sha IN (${part.map(() => "?").join(",")})`, ...part)) bytes += r.size as number;
+    }
+    if (expect && user && this.get("history") === null) await this.scheduleGc(user, 10 * 60_000);
+    if (this.get("dirty") !== 1) this.set("dirty", 1);
+    return { ok: true, time: Date.now(), device_name: "", message: "", parent: expect, changes: [], bytes, files: 0, sealed: true };
+  }
+
+  /**
+   * `/changes` of an encrypted library: no files to name, only `to`'s commit and the trees and
+   * chunk lists it reaches that `from` doesn't (up to MAX_CHANGE_TREE_BYTES), then the device
+   * compares the trees itself; small new blobs come with them as contents.
+   */
+  async changesSealed(from: string | null, to: string): Promise<{ objects: Small[]; blobs: string[] }> {
+    const { added } = await introducedRefs(to, from, async (s) => this.refsOf(s));
+    const nodes = this.getSmall(added).filter((o) => o.kind !== "blob");
+    nodes.sort((a, b) => (a.sha === to ? -1 : b.sha === to ? 1 : a.bytes.byteLength - b.bytes.byteLength));
+    const objects: Small[] = [];
+    let size = 0;
+    for (const o of nodes) { if (o.sha !== to && size + o.bytes.byteLength > MAX_CHANGE_TREE_BYTES) continue; size += o.bytes.byteLength; objects.push(o); }
+    const kinds = this.kinds(added);
+    return { objects, blobs: added.filter((s) => kinds[s] === "blob") };
   }
 
   /**
@@ -294,6 +371,8 @@ export class Account extends DurableObject<Env> {
   async restoreCommit(target: string, parent: string | null, device: string, deviceName: string): Promise<{ ok: true; sha: string | null } | { ok: false; code: "not_found" | "bad_object"; message: string }> {
     const tb = this.small(target, "commit");
     if (!tb) return { ok: false, code: "not_found", message: "that version isn't stored" };
+    // An encrypted library's commits are written and signed by a device: it restores itself (cloud-e2ee.md §9).
+    if (isSealed(tb)) return { ok: false, code: "bad_object", message: "an encrypted library is restored by a device" };
     try {
       const t = decodeCommit(tb);
       if (parent) {
