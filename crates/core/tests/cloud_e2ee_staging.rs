@@ -17,6 +17,7 @@
 
 use fdl_core::remote::cloud::e2ee::account::{self as acc, DeviceKeys, PairUi};
 use fdl_core::remote::cloud::e2ee::{keys::Header, recovery::RecoveryKey};
+use fdl_core::remote::cloud::api;
 use fdl_core::remote::cloud::local::{self, Home, Keys, Link, Run};
 use fdl_core::remote::engine::{Dir, Folder};
 use fdl_core::remote::{Error, Http, Request, UreqHttp};
@@ -71,7 +72,7 @@ impl PairUi for Yes {
 fn dump(pc: &Pc, lib: &str) -> Vec<u8> {
     let token = pc.home.token().unwrap();
     let get = |path: &str| {
-        let headers = vec![("Quiet-Protocol".into(), "2".into()), ("Authorization".into(), format!("Bearer {token}"))];
+        let headers = vec![("Quiet-Protocol".into(), api::PROTOCOL.to_string()), ("Authorization".into(), format!("Bearer {token}"))];
         let r = curl().send(Request { method: "GET".into(), url: format!("{}{path}", base()), headers, body: None }).unwrap();
         assert!((200..300).contains(&r.status), "{path}: {}", r.status);
         r.body
@@ -128,9 +129,9 @@ fn encrypted_sync_end_to_end() {
     assert_eq!(b.home.ensure_keys(&b.api(), &dev(&b)).unwrap(), Keys::NeedsDevice, "no escrow in a test: another device or the words");
     b.on("k", &lib.id);
     assert!(matches!(b.sync("k"), Err(Error::Locked(_))), "locked until it has the keys");
-    let rk = RecoveryKey::parse(&a.home.recovery_words(false).unwrap()).unwrap();
+    // 导出恢复码 on A: a new code, shown once.
+    let rk = RecoveryKey::parse(&a.home.new_recovery_words(&a.api(), false).unwrap()).unwrap();
     let ub = acc::recover(&b.api(), &rk, DeviceKeys::generate(&dev(&b).id), "PC").unwrap();
-    b.home.set_device_keys(&ub.device).unwrap();
     b.home.keep_unlocked(ub);
     b.sync("k").unwrap();
     assert_eq!(a.files(), b.files(), "restored with the recovery key");
@@ -153,7 +154,6 @@ fn encrypted_sync_end_to_end() {
     let uc = asking.join().unwrap().unwrap();
     assert_eq!(*aui.0.lock().unwrap(), *cui.0.lock().unwrap());
     let c_id = uc.device.id.clone();
-    c.home.set_device_keys(&uc.device).unwrap();
     c.home.keep_unlocked(uc);
     c.on("k", &lib.id);
     c.sync("k").unwrap();
@@ -161,7 +161,7 @@ fn encrypted_sync_end_to_end() {
     eprintln!("pairing: ok");
 
     // C removed from A: what A writes next, C can't read, neither with the keys it holds in memory nor after a restart.
-    u.lock().unwrap().revoke(&a.api(), &c_id, std::slice::from_ref(&lib.id)).unwrap();
+    u.lock().unwrap().revoke(&a.api(), &c_id).unwrap();
     a.home.note_trusted(&u.lock().unwrap());
     a.write("after.md", &later_text);
     a.sync("k").unwrap();
@@ -174,19 +174,25 @@ fn encrypted_sync_end_to_end() {
     assert_eq!(b.files()["after.md"], later_text, "the others carry on");
     eprintln!("removed device: ok ({r:?})");
 
-    // A plaintext folder, encrypted: its history comes along, the plaintext goes.
-    let p = Pc { home: Home::at(&a.home.data, &base()), root: temp("plain") };
-    let plain = p.api().create("明文库").unwrap();
-    p.write("p.md", &plain_text);
+    // A plaintext folder made on a device without keys (an older app, say), then joined from A:
+    // A has the keys, so it encrypts the library, history and all, before anything of its own goes up.
+    let q = Pc::new(&email, "Old");
+    let plain = q.api().create("明文库").unwrap();
+    q.write("p.md", &plain_text);
+    local::turn_on(&q.home, &q.api(), "p", &q.root, "Plain", Some(&format!("+{}", plain.id))).unwrap();
+    q.sync("p").unwrap();
+    q.write("p.md", &format!("{plain_text} 2"));
+    q.sync("p").unwrap();
+    let before = q.api().log(&plain.id, 100).unwrap().commits.len();
+    let p = Pc { home: Home::at(&a.home.data, &base()), root: temp("plain-on-a") };
     local::turn_on(&p.home, &p.api(), "p", &p.root, "Plain", Some(&format!("+{}", plain.id))).unwrap();
     p.sync("p").unwrap();
-    p.write("p.md", &format!("{plain_text} 2"));
-    p.sync("p").unwrap();
-    let before = p.api().log(&plain.id, 100).unwrap().commits.len();
-    local::encrypt_folder(&p.run(), &p.home.load().link("p").cloned().unwrap(), "Plain", &|_, _| {}).unwrap();
-    assert_eq!(p.api().log(&plain.id, 100).unwrap().commits.len(), before);
+    assert!(p.home.is_encrypted(&plain.id), "encrypted before it synced");
+    assert_eq!(p.api().log(&plain.id, 100).unwrap().commits.len(), before, "the history came along");
+    assert_eq!(p.files()["p.md"], format!("{plain_text} 2"));
     p.write("p.md", &format!("{plain_text} 3"));
     p.sync("p").unwrap();
+    assert!(q.sync("p").is_err(), "the device without keys can't write plaintext into it any more");
     eprintln!("migration: ok");
 
     // What the service hands back holds none of it.

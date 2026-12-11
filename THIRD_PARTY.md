@@ -4,7 +4,7 @@ Quiet is distributed under the [MIT license](LICENSE). The following third-party
 
 ## Rust dependencies
 
-This table lists 886 packages from `cargo metadata` and their declared licenses, including MPL-2.0. Consult each component's license text for its terms.
+This table lists 896 packages from `cargo metadata` and their declared licenses, including MPL-2.0. Consult each component's license text for its terms.
 
 Run `scripts/licences.sh` to regenerate the table from the full dependency list.
 
@@ -75,7 +75,9 @@ GPUI and its Zed dependencies (the `gpui*`, `collections`, `refineable`, `derive
 | base64 | 0.23.1 | MIT OR Apache-2.0 |
 | base64ct | 1.8.3 | Apache-2.0 OR MIT |
 | bip39 | 2.2.2 | CC0-1.0 |
+| bit-set | 0.8.0 | Apache-2.0 OR MIT |
 | bit-set | 0.10.0 | Apache-2.0 OR MIT |
+| bit-vec | 0.8.0 | Apache-2.0 OR MIT |
 | bit-vec | 0.9.1 | Apache-2.0 OR MIT |
 | bit_field | 0.10.3 | Apache-2.0/MIT |
 | bitcoin_hashes | 0.14.101 | CC0-1.0 |
@@ -150,6 +152,7 @@ GPUI and its Zed dependencies (the `gpui*`, `collections`, `refineable`, `derive
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 |
 | crossbeam-deque | 0.8.8 | MIT OR Apache-2.0 |
 | crossbeam-epoch | 0.9.21 | MIT OR Apache-2.0 |
+| crossbeam-queue | 0.3.14 | MIT OR Apache-2.0 |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 |
 | crunchy | 0.2.4 | MIT |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 |
@@ -208,6 +211,7 @@ GPUI and its Zed dependencies (the `gpui*`, `collections`, `refineable`, `derive
 | exr | 1.74.2 | BSD-3-Clause |
 | fallible-iterator | 0.3.0 | MIT/Apache-2.0 |
 | fallible-streaming-iterator | 0.1.9 | MIT/Apache-2.0 |
+| fancy-regex | 0.20.2 | MIT |
 | faster-hex | 2.1.0 | MIT |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT |
 | fax | 0.2.7 | MIT |
@@ -372,6 +376,7 @@ GPUI and its Zed dependencies (the `gpui*`, `collections`, `refineable`, `derive
 | is-docker | 0.2.0 | MIT |
 | is-wsl | 0.4.0 | MIT |
 | itertools | 0.14.0 | MIT OR Apache-2.0 |
+| itertools | 0.15.0 | MIT OR Apache-2.0 |
 | itoa | 1.0.18 | MIT OR Apache-2.0 |
 | jiff | 1.1.0 | Unlicense OR MIT |
 | jiff-core | 1.1.0 | Unlicense OR MIT |
@@ -394,6 +399,7 @@ GPUI and its Zed dependencies (the `gpui*`, `collections`, `refineable`, `derive
 | khronos_api | 3.1.0 | Apache-2.0 |
 | kqueue | 1.2.1 | MIT |
 | kqueue-sys | 1.1.2 | MIT |
+| ksni | 0.3.8 | Unlicense |
 | kurbo | 0.13.1 | Apache-2.0 OR MIT |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 |
 | lebe | 0.5.3 | BSD-3-Clause |
@@ -505,6 +511,7 @@ GPUI and its Zed dependencies (the `gpui*`, `collections`, `refineable`, `derive
 | password-hash | 0.5.0 | MIT OR Apache-2.0 |
 | paste | 1.0.15 | MIT OR Apache-2.0 |
 | pastey | 0.1.1 | MIT OR Apache-2.0 |
+| pastey | 0.2.3 | MIT OR Apache-2.0 |
 | pathfinder_geometry | 0.5.1 | MIT/Apache-2.0 |
 | pathfinder_simd | 0.5.6 | MIT OR Apache-2.0 |
 | pbkdf2 | 0.12.2 | MIT OR Apache-2.0 |
@@ -554,6 +561,7 @@ GPUI and its Zed dependencies (the `gpui*`, `collections`, `refineable`, `derive
 | pulp | 0.22.3 | MIT |
 | pulp-wasm-simd-flag | 0.1.1 | MIT |
 | pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 |
+| qrcode | 0.14.1 | MIT OR Apache-2.0 |
 | quick-error | 2.0.1 | MIT/Apache-2.0 |
 | quick-xml | 0.37.5 | MIT |
 | quick-xml | 0.41.0 | MIT |
@@ -684,6 +692,7 @@ GPUI and its Zed dependencies (the `gpui*`, `collections`, `refineable`, `derive
 | sysinfo | 0.31.4 | MIT |
 | taffy | 0.15.0 | MIT |
 | tao-core-video-sys | 0.2.0 | MIT |
+| task-local | 0.1.1 | MIT OR Apache-2.0 |
 | tauri-winrt-notification | 0.8.1 | MIT OR Apache-2.0 |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 |
 | tendril | 0.4.3 | MIT/Apache-2.0 |
@@ -904,6 +913,7 @@ GPUI and its Zed dependencies (the `gpui*`, `collections`, `refineable`, `derive
 | zvariant | 5.15.1 | MIT |
 | zvariant_derive | 5.15.1 | MIT |
 | zvariant_utils | 4.2.0 | MIT |
+| zxcvbn | 3.1.2 | MIT |
 
 ## Ported source
 
@@ -989,11 +999,11 @@ Upstream distributes the Excalidraw board fonts as WOFF2 subsets by Unicode rang
 
 | Asset | License |
 |---|---|
-| `assets/editor-icons/` (177 editor and document icons) | 29 icons, the block types (block handle, slash menu, 转换为), the colour pickers' `palette`, 评论's `comment` and the table menu's four insert-row/column glyphs, are Nucleo UI Outline 18 (see the adjacent `LICENSE-nucleo`), under the same commercial Nucleo license as `assets/icons/` and **likewise excluded from the MIT license**; 19 of them are Nucleo icons not used elsewhere, which brings the project to 96 distinct Nucleo icons of the 100 the license allows. 60 are from Lucide (ISC, see the adjacent `LICENSE-lucide`): 54 unchanged, 6 adapted or from an earlier Lucide version. The other 89 were drawn by the project (MIT): `callout`, `divider`, `board` and `doc-table` to the Nucleo-matching rules in docs/ICONS.md, each opening with a comment saying so, the rest to Lucide's 24 px grid and 2 px stroke. Each icon’s source is listed in [docs/ICONS.md](docs/ICONS.md). |
+| `assets/editor-icons/` (178 editor and document icons) | 30 icons, the block types (block handle, slash menu, 转换为), the colour pickers' `palette`, 评论's `comment`, the agent panel's `ask-agent` and the table menu's four insert-row/column glyphs, are Nucleo UI Outline 18 (see the adjacent `LICENSE-nucleo`), under the same commercial Nucleo license as `assets/icons/` and **likewise excluded from the MIT license**; 20 of them are Nucleo icons not used elsewhere, which brings the project to 97 distinct Nucleo icons of the 100 the license allows. 58 are from Lucide (ISC, see the adjacent `LICENSE-lucide`): 52 unchanged, 6 adapted or from an earlier Lucide version. The other 90 were drawn by the project (MIT): `callout`, `divider`, `board` and `doc-table` to the Nucleo-matching rules in docs/ICONS.md, each opening with a comment saying so, the rest to Lucide's 24 px grid and 2 px stroke. Each icon’s source is listed in [docs/ICONS.md](docs/ICONS.md). |
 | `assets/icons/` (86 interface icons, including `doc-md.svg`, which adds MD lettering to a Nucleo icon, and the insert menu’s `whiteboard.svg` from Nucleo UI Essential Outline 18 under the same license) | Nucleo UI Outline / Fill 18; 86 files drawing on 77 distinct Nucleo icons, each listed with its Nucleo name in [docs/ICONS.md](docs/ICONS.md). The project holds a commercial license permitting up to 100 icons in an open-source project. **These icons are excluded from the MIT license.** If you fork the project, verify your own license coverage or replace the icons. You may not extract them to create an icon library or pack. See the [Nucleo license](https://nucleoapp.com/license). |
 | `packaging/ios/Assets.xcassets/shortcut-new.imageset/pen.svg`, `packaging/android/app/src/main/res/drawable/ic_shortcut_new_glyph.xml` | The Home Screen long press's 新建文档 icon on iOS and Android: Nucleo UI Outline 18's Pen, the same icon as `assets/icons/pen-line.svg` (so not counted again), redrawn at a quick action's 35pt and as an Android vector. Same commercial Nucleo license, **excluded from the MIT license**. |
-| `assets/icons/folder.svg`, `assets/icons/folder-open.svg`, `assets/icons/disclosure.svg`, `assets/icons/import.svg`, `assets/icons/globe.svg`, `assets/icons/doc-table.svg`, `assets/icons/board.svg`, `assets/icons/doc-blocks.svg`, `assets/icons/diamond.svg`, `assets/icons/view-masonry.svg`, and the ten data-table field-type icons `assets/icons/ft-*.svg` (`ft-attach`, `ft-check`, `ft-date`, `ft-link`, `ft-lock`, `ft-multi`, `ft-number`, `ft-person`, `ft-select`, `ft-text`), the sync status's spinning ring `assets/icons/sync-ring.svg`, the web account row's `assets/icons/chevrons-up-down.svg`, 用邮箱登录's envelope `assets/icons/mail.svg`, the header's Restart to update arrow `assets/icons/update-arrow.svg`, and the AI panel's `assets/icons/arrow-up.svg` and `assets/icons/sparkles.svg` | Drawn by the project and distributed under MIT; each SVG opens with a comment saying so. These 26 are counted separately from the 86 Nucleo icons. |
-| `assets/icons/excalidraw/` (96 board icons; the property panel and its pickers draw with them, showing what each option draws on the canvas; the toolbar, menus and footer use the Nucleo icons in `assets/icons/`) | From Excalidraw `packages/excalidraw/components/icons.tsx` at 3a317b5 (MIT, © Excalidraw), mostly adapted from tabler-icons (MIT, © Paweł Kuna). SVG headers identify upstream icons. Rendering preserves the upstream SVG except for replacing `var(--icon-fill-color)` with `currentColor`, converting root CSS rotation to an SVG transform, and masking the white group/ungroup handles for monochrome drawing. These are separate from the Nucleo set. |
+| `assets/icons/folder.svg`, `assets/icons/folder-open.svg`, `assets/icons/disclosure.svg`, `assets/icons/import.svg`, `assets/icons/globe.svg`, `assets/icons/doc-table.svg`, `assets/icons/board.svg`, `assets/icons/doc-blocks.svg`, `assets/icons/diamond.svg`, `assets/icons/view-masonry.svg`, and the ten data-table field-type icons `assets/icons/ft-*.svg` (`ft-attach`, `ft-check`, `ft-date`, `ft-link`, `ft-lock`, `ft-multi`, `ft-number`, `ft-person`, `ft-select`, `ft-text`), the sync status's spinning ring `assets/icons/sync-ring.svg`, the web account row's `assets/icons/chevrons-up-down.svg`, 用邮箱登录's envelope `assets/icons/mail.svg`, the header's Restart to update arrow `assets/icons/update-arrow.svg`, the AI panel's `assets/icons/arrow-up.svg` and `assets/icons/sparkles.svg`, and 从模板新建's `assets/icons/template.svg` | Drawn by the project and distributed under MIT; each SVG opens with a comment saying so. These 27 are counted separately from the 86 Nucleo icons. |
+| `assets/icons/excalidraw/` (113 board icons; the property panel and its pickers draw with them, showing what each option draws on the canvas, the canvas's link icons and the link popup's 链接到对象 use three, the more-tools menu's 嵌入网页, 画出形状, 激光笔 and 油漆桶 four, its Mermaid 至 Excalidraw (and the command palette's) the Mermaid logo, the color picker's eye dropper one and the library sidebar two, its trigger (`sidebar-right`) and tab (`library`) (no Nucleo match); the rest of the toolbar, the menus and the footer use the Nucleo icons in `assets/icons/`, but for the main menu's theme row (`moon`, `sun`) and the stats panel's section arrows) | From Excalidraw `packages/excalidraw/components/icons.tsx` at 3a317b5 (MIT, © Excalidraw), mostly adapted from tabler-icons (MIT, © Paweł Kuna). SVG headers identify upstream icons. Rendering preserves the upstream SVG except for replacing `var(--icon-fill-color)` with `currentColor`, converting root CSS rotation to an SVG transform, and masking the white group/ungroup handles for monochrome drawing. These are separate from the Nucleo set. |
 | `assets/branding/app-icon.png`, `assets/branding/app-icon-dev.png` | Owned by the project. The preview icon has a dev ribbon generated by `tools/branding/dev_icon.py`. |
 | `assets/branding/google-g.svg` (the iOS app's 用 Google 登录 button) | Google's "G" logo, a trademark of Google LLC, used as its Sign in with Google branding guidelines ask for the button. Not covered by this project's license. |
 

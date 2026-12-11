@@ -6,6 +6,10 @@
 </p>
 
 <p align="center">
+  <b>Synchronisez gratuitement avec votre propre compte Cloudflare</b> : sans carte bancaire, et le téléphone comme le web s’y connectent. <a href="../../cloud/selfhost/README.md">Auto-hébergement en un clic →</a>
+</p>
+
+<p align="center">
   <a href="../../README.md">English</a> · <a href="../../README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · Français
 </p>
 
@@ -82,6 +86,7 @@ Importer depuis une autre app… (dans le menu Fichier) cherche sur l'ordinateur
 - **Votre style** : quatre styles intégrés — Craft, Feishu, Notion et Obsidian —, chacun avec une variante sombre, ou votre propre CSS ([docs/THEMES.md](../../docs/THEMES.md)). Choisissez la police de l'interface et celle des documents.
 - **Vos touches** : appuyez sur `⌘ /` pour voir tous les raccourcis et réaffecter ou effacer n'importe lequel. Sous Windows et Linux, Ctrl remplace ⌘ et Alt remplace ⌥.
 - **Ligne de commande et agents** : l'outil `quiet`, fourni avec l'app, permet à des agents d'IA comme Claude Code ou Codex de lire et modifier votre bibliothèque avec le même moteur que l'app. Réglages › Connecteur d'agent donne une ligne à coller à votre agent, qui s'installe tout seul ; sur macOS, l'outil s'installe en un clic. Détails dans le [README en anglais](../../README.md#work-with-agents).
+- **Quiet dans Codex et Claude** : avec le plugin Quiet (`codex plugin marketplace add s1dashu/quiet-md` ; dans Claude Code, `claude plugin marketplace add s1dashu/quiet-md`), Quiet s'ouvre dans le panneau latéral de la conversation Codex et modifie les mêmes fichiers que l'app de bureau : documents, tables de données et tableaux blancs. Sélectionnez un passage, des lignes d'un tableau ou des formes d'un tableau blanc et cliquez sur « Demander à Codex » pour les citer dans le message, avec leur emplacement. Détails dans [integrations/codex](../../integrations/codex/README.md).
 - **Votre langue** : anglais, chinois simplifié, chinois traditionnel, japonais, coréen, espagnol, français, arabe et turc. L'arabe lie ses lettres et s'écrit de droite à gauche.
 - **Ménage** : le menu ⋯ de chaque dossier dans Réglages › Synchronisation repère les images et fichiers qu'aucune note n'utilise plus et les retire une fois que vous avez confirmé.
 - **Mises à jour** : les nouvelles versions s'installent depuis l'app après vérification de leur signature. Les vérifications automatiques peuvent être désactivées.
@@ -128,6 +133,15 @@ Vous pouvez aussi télécharger depuis [quiet.md](https://quiet.md/?lang=fr). Ch
 
 Au premier lancement, Quiet ouvre directement un dossier **Quiet Notes** dans vos Documents (ou le dossier `Quiet.md` qu'une version précédente y a créé), avec le guide **Getting started** : une visite de dix minutes des principales fonctionnalités. Les notes existantes ne sont jamais écrasées. Ajoutez d'autres dossiers ou importez les notes d'autres apps quand vous voulez, depuis le menu Fichier.
 
+## Synchroniser via votre propre serveur
+
+Vous préférez ne pas utiliser de compte Quiet ? Installez le service de synchronisation de Quiet sur votre propre compte Cloudflare. L'offre gratuite suffit, il n'y a ni compte Quiet ni connexion Google, et vos fichiers ne passent que par votre compte.
+
+1. Dans Quiet sur un ordinateur, ouvrez Réglages › Synchronisation › **Votre propre serveur** › Déployer sur Cloudflare. **Ouvrir Cloudflare** crée un jeton d'API avec les bonnes autorisations déjà remplies. Collez-le et choisissez **Déployer**. Une vingtaine de secondes plus tard, cet ordinateur est connecté.
+2. Pour un téléphone, choisissez **Ajouter un appareil** sur l'ordinateur et scannez le QR code avec l'appareil photo. Sur un autre ordinateur, collez le lien d'Ajouter un appareil dans la même page.
+
+En Chine continentale, `workers.dev` est inaccessible : au déploiement, indiquez un nom d'hôte d'un domaine que vous avez sur Cloudflare. En ligne de commande : `quiet sync deploy --token-stdin < token.txt`, puis `quiet sync pair`. Il existe aussi un bouton [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/s1dashu/quiet-md/tree/main/cloud/selfhost), et les détails sont dans [cloud/selfhost](../../cloud/selfhost/README.md).
+
 ## Performances
 
 Temps de traitement par image sur 100 opérations consécutives dans un document mixte d'**un million de caractères** et 549 chapitres :
@@ -156,14 +170,14 @@ Merci à toutes les personnes qui ont contribué à construire Quiet. Les issues
 
 ## Dernières mises à jour
 
+- **0.2.7** (11 déc) : zone de notification sous Windows et Linux ; emoji Fluent 3D sur tous les ordinateurs ; votre nom et votre photo ; un volet des commentaires qui s'ouvre au besoin, avec les commentaires au survol ; les nouveautés et le retour à une version précédente ; les fichiers Markdown ouverts de l'extérieur s'ouvrent dans un onglet.
+  - **Zone de notification (Windows, Linux)** : fermer la dernière fenêtre laisse Quiet dans la zone de notification, qui continue de synchroniser et de chercher les mises à jour ; son menu ouvre une fenêtre, crée un document ou quitte ; Réglages › Général › Rester dans la zone de notification à la fermeture des fenêtres le désactive ; relancer Quiet ramène la copie en cours au premier plan.
+  - **Emoji Fluent** : les 350 emoji les plus utilisés ont le même aspect sur Mac, Windows et Linux, sans changer la largeur des lignes ; Réglages › Apparence revient à ceux du système ; les documents gardent de l'Unicode ordinaire.
+  - **Profil** : un nom et une photo en haut de Réglages › Général, avec ou sans synchronisation, utilisés par les commentaires, les réactions et l'historique des versions.
+  - **Commentaires** : Réglages › Édition › Volet des commentaires › Au besoin ouvre les pages volet replié ; laissez le pointeur sur un texte commenté pour voir le commentaire, y répondre ou le résoudre.
+  - **Mises à jour** : Réglages › Nouveautés liste les notes de chaque version et permet de revenir aux deux précédentes ; Quiet vérifie toutes les heures au premier plan, toutes les 6 heures en arrière-plan et au réveil, et propose de redémarrer une fois le téléchargement fini.
+  - **Et aussi** : les fichiers Markdown ouverts depuis le Finder ou l'Explorateur, et les pièces jointes Markdown, s'ouvrent dans un nouvel onglet de la fenêtre au premier plan ; sous Windows et Linux, une fenêtre fermée agrandie se rouvre agrandie ; aperçu gris pour diviser les volets ; paquets plus légers d'environ 1 Mo ; corrections de l'ordre de l'historique et des tableaux de dossier ; défilement fluide en mode économie d'énergie (#655) ; l'app Android s'ouvre de nouveau sous Android 12 et antérieur (#663).
 - **0.2.6** (10 déc) : une vue tableau pour les dossiers ; les propriétés gagnent étiquettes, alias et un sélecteur de date ; les blocs HTML et les fichiers .mdx restent tels quels ; lignes et colonnes de tableau à glisser ; vidéos et images améliorées ; diagrammes Mermaid agrandissables ; mise en forme JSON ; une largeur de page par défaut ; de nombreuses corrections.
-  - **Tableaux de dossier** : Afficher › Affichage › Tableau sur la page d'un dossier : une ligne par page, une colonne par propriété, à modifier, filtrer, trier et grouper sur place ; une nouvelle ligne est une nouvelle page ; renommer ou supprimer une propriété indique combien de pages changent et s'annule d'un coup.
-  - **Propriétés** : recherche par `tag:` et `#étiquette` ; les alias se retrouvent par la recherche, `@` et `[[alias]]` ; les #étiquettes du texte sont des liens et la recherche complète les étiquettes ; un même nouveau calendrier pour les propriétés, tables de données, rappels et comptes à rebours ; un front matter plus solide ; `quiet props` en ligne de commande.
-  - **Markdown** : les blocs HTML et les balises en ligne reviennent tels qu'écrits ; les fichiers .mdx s'ouvrent et s'importent sans être réécrits (#612) ; les cellules fusionnées d'un tableau le restent (#615).
-  - **Tableaux, images, vidéo** : glissez lignes et colonnes par une poignée ; transformez des cellules en équations ; images côte à côte et largeur par défaut pour les nouvelles ; les vidéos montrent leur première image ; les images des pages à chargement différé se collent entières (#607).
-  - **Historique des versions** : stocké autrement, activé par défaut ; l'ancien historique est importé en arrière-plan et l'original conservé ; les versions suivent un fichier renommé ou converti entre Markdown et document Quiet ; les séries d'un agent et les modifications synchronisées sont enregistrées ; une limite de taille (le plus grand de 200 Mo et la moitié du dossier).
-  - **Commentaires, synchronisation, informations sur le document** : cartes de commentaire redessinées (la colonne sur le fond de la page, une ombre plus légère, un soulignement à la Feishu, ouverture sur place, texte sélectionnable), chacune avec son menu pour supprimer et annuler ; en ligne, un conflit garde la modification la plus récente (l'autre reste dans l'historique) et seules de longues séries hors ligne le signalent ; Informations sur le document est désactivé par défaut et, une fois activé, n'affiche que la dernière modification.
-  - **Et aussi** : les diagrammes Mermaid s'ouvrent en grand (#614) ; mettre en forme ou compacter du JSON (#590) ; une largeur de page par défaut (#585) ; désactiver les versions gardées sur cet ordinateur (#611) ; du gras dans les polices sans graisse grasse ; corrections pour les paragraphes en retrait (#625), le texte collé pris pour du code (#619) et les noms de dossier de la barre latérale (#623), le collage sur une sélection (#632) et les images de sites protégés contre le hotlinking (#626) ; une app mobile plus fluide (#620, #624).
 - **0.2.5** (9 déc) : Réglages › Synchronisation simplifié, des conflits qu'on retrouve et règle au même endroit, un historique des versions qui dit qui a fait chaque modification, et une synchronisation plus rapide.
 - **0.2.4** (9 déc) : onglets et volets côte à côte, commentaires, correcteur orthographique, une ligne d'informations sur le document, propriétés Markdown et une vue en mosaïque pour les images ; une première synchronisation plusieurs fois plus rapide, connexion par code reçu par e-mail ou avec Apple, et de nombreuses corrections de synchronisation.
 - **0.2.3** (5 déc) : corrige la connexion avec Google pour la synchronisation sur le bureau, qui échouait en 0.2.2.

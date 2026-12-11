@@ -382,6 +382,8 @@ pub enum Confirm {
     ClearBrowser(Vec<String>),
     /// Settings › Sync's 注销账号 (the account's email): everything in the cloud is deleted.
     DeleteAccount(String),
+    /// Settings › Sync's 更换密钥 for a server of one's own: the old link stops working.
+    RotateKey,
     /// 转换为 Markdown / 转换为 Quiet 文档 when the other format drops something.
     Convert { id: String, markdown: bool, losses: Vec<crate::markdown::Loss> },
     /// Dropped on the sidebar from outside: import it into the library there?
@@ -390,12 +392,19 @@ pub enum Confirm {
     AddFolder(Vec<(std::path::PathBuf, fdl_core::shown::Survey)>),
     /// 设置 › 版本历史's 保存本机历史版本 turned off (#611): what that means, then off.
     HistoryOff,
+    /// A link to a file that would run a program (`local_files::runs_program`): 运行 / 在访达中显示 / 取消.
+    RunFile(std::path::PathBuf),
+    /// Another app's link (`external_link`), its scheme not allowed yet: 打开, with 始终允许.
+    OpenApp { url: String, scheme: String, always: bool },
     /// 设置 › 版本历史's 清除本机历史版本: how many versions and bytes go.
     ClearHistory(usize, u64),
     /// The web's 新建文件夹 (its 添加文件夹…): the name typed.
     NewFolder(Entity<crate::input::TextField>),
     /// 设置 › 更新日志's 回滚到此版本: the version.
     Rollback(String),
+    /// First launch couldn't make the library in Documents (#660: Windows' 受控文件夹访问 or an antivirus
+    /// refusing the write): where, why, and whether it was refused. 选择其他位置… / 稍后.
+    LibraryFailed { at: std::path::PathBuf, why: String, denied: bool },
 }
 
 /// What a sidebar drop would import: files and folders from the Finder.
@@ -550,8 +559,12 @@ pub struct Workspace {
     pub doc_info: Option<DocInfo>,
     /// 所有评论 (`comments_page.rs`).
     pub comments_page: Option<crate::comments_page::CommentsPage>,
+    /// 图片与附件 of a top-level folder (`assets_page.rs`, #586).
+    pub assets_page: Option<crate::assets_page::AssetsPage>,
     /// 用邮箱登录 under way (`cloud::ui::email`).
     pub email_login: Option<crate::cloud::ui::email::EmailLogin>,
+    /// 用恢复码找回 or 设置恢复密码, while its dialog is open (`cloud::ui::e2ee`).
+    pub e2ee_recover: Option<crate::cloud::ui::e2ee::Form>,
     /// 版本历史 drawer, open for `HistoryView::id`.
     pub history: Option<crate::history::HistoryView>,
     /// A snapshot is on screen: the editor state to put back, and which one.
@@ -748,6 +761,8 @@ impl Workspace {
             cx.observe_window_appearance(window, |this, _, cx| if crate::settings::sync_dark(cx) { crate::settings::refresh_all(this, cx); }),
             cx.observe_window_activation(window, |this, window, cx| {
                 let _s = crate::devtools::span("activate");
+                #[cfg(not(target_family = "wasm"))]
+                crate::cloud::e2ee::FRONT.store(window.is_window_active(), std::sync::atomic::Ordering::Relaxed);
                 if window.is_window_active() {
                     if let Some(id) = &this.current { crate::quick_note::used(id, cx); }
                     // Several windows share one top-level folder in front: the one coming forward
@@ -908,7 +923,9 @@ impl Workspace {
             doc_sub_bounds: Rc::new(Cell::new(None)),
             doc_info: None,
             comments_page: None,
+            assets_page: None,
             email_login: None,
+            e2ee_recover: None,
             history: None,
             preview: None,
             version_rename: None,
@@ -1291,17 +1308,21 @@ impl Workspace {
         let modified = meta.as_ref().map_or_else(crate::time::now, |m| m.modified);
         let width = meta.as_ref().and_then(|m| m.width);
         let pinned = meta.as_ref().is_some_and(|m| !m.catalogue_closed);
+        let html_path = meta.as_ref().filter(|m| m.html()).and_then(|_| self.store.file_path(id));
         let editor = cx.new(|cx| {
             let mut e = Editor::new(doc, modified, width, window, cx);
             e.cat_pinned = pinned;
             e.markdown = meta.as_ref().is_some_and(|m| m.markdown);
             e.core.markdown = e.markdown;
             e.board_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Board);
-            e.table_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Table);
+            e.doc_id = id.to_string();
+            // an Obsidian `.base` is a table of its folder's pages, over the pane as a 数据表 file is
+            e.table_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Table || m.obsidian_base());
+            e.html_file = html_path;
             if let Some(m) = &meta {
                 e.created = m.created;
                 e.info = m.info;
-                if !e.board_file && !e.table_file { e.set_read_only(m.reading, cx); }
+                if !e.board_file && !e.table_file { e.set_read_only(m.reading || m.html(), cx); }
                 // a build without 数据库 shows a table file's page as a placeholder, not to be edited
             }
             e
@@ -1343,6 +1364,8 @@ impl Workspace {
             }
             EditorEvent::OpenRelative(url) => this.open_relative(url, window, cx),
             EditorEvent::OpenFile(path) => this.open_attachment(path, window, cx),
+            EditorEvent::OpenPath(path) => this.open_local_path(path, "", window, cx),
+            EditorEvent::FolderOps(dir, state, ops) => this.base_table_ops(dir, state, ops.clone(), window, cx),
             EditorEvent::OpenDoc(id) => this.open(id, window, cx),
             EditorEvent::OpenDocAt(id, ordinal) => this.open_at(id, *ordinal, window, cx),
             EditorEvent::HideRefs => this.ask_refs(false, cx),
@@ -1950,6 +1973,8 @@ impl Workspace {
     /// All live views share the store's save baseline, so install the accepted
     /// revision in each of them before a sibling's pending autosave can run.
     fn adopt_external(&mut self, id: &str, doc: crate::model::Document, cx: &mut Context<Self>) {
+        #[cfg(target_family = "wasm")]
+        let before = self.editor.as_ref().map(|e| e.read(cx).core.doc.clone());
         let core = crate::editor::core::Core::new(doc);
         let install = |w: &mut Self, cx: &mut Context<Self>| {
             if let Some(p) = &mut w.preview { p.core = core.clone(); }
@@ -1980,6 +2005,8 @@ impl Workspace {
         for peer in Self::other_workspaces(cx) { parked.extend(peer.read(cx).parked_editors(id)); peer.update(cx, |w, _| w.parked_unsaved(id, &[], false)); }
         for ed in parked { ed.update(cx, |e, cx| e.receive_markdown(&core, cx)); }
         for ed in crate::table::note_editors(id, None) { ed.update(cx, |e, cx| e.receive_markdown(&core, cx)); }
+        #[cfg(target_family = "wasm")]
+        if let Some(before) = before { self.offer_undo_external(id, before, cx); }
     }
 
     /// Write the open document to disk if it has unsaved changes. False when
@@ -2213,6 +2240,8 @@ impl Workspace {
             return;
         }
         let Some(ed) = self.editor.clone() else { return };
+        // a 数据库's record (its 笔记 cell points here): the table, at that record
+        if self.entries.iter().any(|e| e.id == id && e.meta.kind == crate::store::DocKind::Table) { return ed.update(cx, |e, cx| e.reveal_record(ordinal, window, cx)); }
         ed.update(cx, |e, cx| {
             let mut n = 0;
             let mut target = None;
@@ -2484,7 +2513,7 @@ impl Workspace {
                     )
                     // 评论 (comments.md 5): the column beside the page (a phone's sheet), with how many are open
                     .when_some(self.current.is_some().then(|| self.editor.as_ref().map(|e| { let e = e.read(cx); (e.open_comments(), e.comments_shown()) })).flatten(), |d, (n, shown)| d.child(
-                        seg("doc-comments", "comment").selected(shown).when(n > 0, |b| b.label(n.to_string()).px(crate::ui::header_label_px()))
+                        seg("doc-comments", "comment").selected(shown).children(crate::devtools::anchor_probe("doc-comments")).when(n > 0, |b| b.label(n.to_string()).px(crate::ui::header_label_px()))
                             .tip(if shown { crate::settings::tr("收起评论", "Hide comments") } else if n > 0 { crate::settings::tr("展开评论", "Show comments") } else { crate::settings::tr("评论", "Comments") }, None)
                             .on_click(cx.listener(|w, _, window, cx| if let Some(e) = w.editor.clone() { e.update(cx, |e, cx| e.toggle_comments(window, cx)); })),
                     ))
@@ -2652,6 +2681,7 @@ impl Render for Workspace {
         let keyboard = f32::from(insets.ime.bottom);
         if keyboard > self.keyboard_inset + 0.5 && let Some(ed) = &self.editor { ed.update(cx, |e, cx| { e.autoscroll = true; cx.notify(); }); }
         self.keyboard_inset = keyboard;
+        crate::design::set_keyboard(keyboard);
         if self.widen_from.is_some_and(|w| (w - vw).abs() > 0.5) { self.widen_from = None; }
         // The web build's window is the page: never resized from here.
         // Opened by hand: no longer waiting to come back by itself.
@@ -2683,16 +2713,18 @@ impl Render for Workspace {
         let phone_held = self.render_phone_held(window, cx);
         let resize = (self.sidebar_open && !drawer).then(|| self.render_resize_handle(window, cx));
         let resize_overlay = self.render_resize_overlay(cx);
-        let folder_drag_overlay = self.render_folder_drag_overlay(cx);
+        let folder_drag_overlay = self.render_folder_drag_overlay(window, cx);
         let card_drag_overlay = self.render_card_drag_overlay(window, cx);
         let file_drop = self.render_file_drop(window, cx);
         let create_menu = self.render_create_menu(window, cx);
         let crumb_menu = self.render_crumb_menu(cx);
         let search = self.render_search(window, cx);
         let doc_menu = self.render_doc_menu(window, cx);
-        let doc_info = self.render_doc_info(cx);
+        let doc_info = self.render_doc_info(window, cx);
         let comments_page = self.render_comments_page(window, cx);
+        let assets_page = self.render_assets_page(window, cx);
         let email_login = self.render_email_login(window, cx);
+        let e2ee_recover = self.render_e2ee_recover(window, cx);
         let history = self.render_history(cx);
         // The mouse's back / forward side buttons (and on a Mac the system's swipe between pages,
         // which GPUI reports as the same buttons): the same 后退 / 前进 as the 前往 menu and ⌘[ / ⌘].
@@ -2716,7 +2748,7 @@ impl Render for Workspace {
             }
         }).absolute().inset_0();
         // a dialog holds the keyboard while open (Esc and ↩ go to it, not to the editor behind)
-        self.dialog_focus.sync(self.export_md.is_some() || self.doc_info.is_some() || self.import_apps.is_some() || self.comments_page.is_some(), window, cx);
+        self.dialog_focus.sync(self.export_md.is_some() || self.doc_info.is_some() || self.import_apps.is_some() || self.comments_page.is_some() || self.assets_page.is_some(), window, cx);
         let confirm = self.render_confirm(window, cx);
         let avatar_crop = self.render_avatar_crop(cx);
         let trash_menu = self.render_trash_menu(cx);
@@ -2862,6 +2894,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &CheckForUpdates, _, cx| { w.open_settings(crate::settings::Page::About, cx); crate::update::check(true, cx); }))
             .on_action(cx.listener(|w, _: &crate::nav_history::GoBack, window, cx| w.go(crate::nav_history::Dir::Back, window, cx)))
             .on_action(cx.listener(|w, _: &crate::nav_history::GoForward, window, cx| w.go(crate::nav_history::Dir::Forward, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::nav_history::GoUp, window, cx| w.go_up(window, cx)))
             .on_action(cx.listener(|w, _: &NewDoc, window, cx| w.new_doc(window, cx)))
             .on_action(cx.listener(|w, _: &ImportDoc, window, cx| w.open_import(window, cx)))
             .on_action(cx.listener(|w, _: &OpenFile, window, cx| w.open_file_dialog(window, cx)))
@@ -3024,7 +3057,9 @@ impl Render for Workspace {
             .child(self.tab_drag_watch())
             .children(doc_info)
             .children(comments_page)
+            .children(assets_page)
             .children(email_login)
+            .children(e2ee_recover)
             .children(trash_menu)
             .children(page_menus)
             .children(theme_menu)

@@ -30,6 +30,14 @@ pub enum Ask {
     Separate { key: String, name: String },
     /// 取消同步 folder `key` (named `name`): its files stay here, the cloud's copy stays there.
     Unsync { key: String, name: String },
+    /// Take device `id` (named `name`) off the ones that can open the end-to-end encrypted folders.
+    RemoveDevice { id: String, name: String },
+    /// 导出恢复码, asked first: each export makes a new code, and the one exported before stops working.
+    NewRecovery,
+    /// 恢复密码 off: asked first.
+    PasswordOff,
+    /// 导出恢复码: the words shown, 拷贝 puts them on the clipboard (and the reminder goes).
+    Recovery { words: String },
 }
 
 impl Ask {
@@ -37,6 +45,22 @@ impl Ask {
     pub fn text(&self) -> (String, String, &'static str, bool) {
         let days = |w: &ClearHistory| w.before.map(|b| (crate::time::now_ms().saturating_sub(b) + 3_600_000) / 86_400_000).unwrap_or(0);
         match self {
+            Ask::RemoveDevice { name, .. } => (
+                crate::localized_format!("移除「{}」？", "Remove “{}”?", if name.is_empty() { tr("这台设备", "this device") } else { name }),
+                tr("它不能再打开同步的文件夹，以后的改动它也看不到。要再用它，重新登录并在这里允许。", "It can no longer open your synced folders, and won’t see changes from now on. To use it again, sign in there and allow it here.").to_string(),
+                tr("移除", "Remove"), true),
+            Ask::NewRecovery => (
+                tr("导出新的恢复码？", "Export a new recovery code?").to_string(),
+                tr("每次导出都会生成一份新的恢复码，之前导出的那份会失效。", "Each export makes a new recovery code, and the one you exported before stops working.").to_string(),
+                tr("导出", "Export"), false),
+            Ask::PasswordOff => (
+                tr("关闭恢复密码？", "Turn off the recovery password?").to_string(),
+                tr("关闭后，这个密码就不能再用来找回文件了。恢复码和你的设备不受影响。", "Once it’s off, the password can no longer get your files back. Your recovery code and devices aren’t affected.").to_string(),
+                tr("关闭密码", "Turn Off"), false),
+            Ask::Recovery { words } => (
+                tr("恢复码", "Recovery code").to_string(),
+                format!("{words}\n\n{}", tr("所有设备都丢了时，在新设备上用它找回云端的文件。抄下来放在安全的地方，不要给别人看。", "If you ever lose every device, use it on a new one to get your files back from the cloud. Write it down, keep it somewhere safe, and don’t show it to anyone.")),
+                tr("拷贝", "Copy"), false),
             Ask::Clear { name, what, bytes, .. } if what.all() => (
                 crate::localized_format!("清除「{}」的历史版本？", "Clear the version history of “{}”?", name),
                 crate::localized_format!("云端会只保留这个文件夹现在的文件，旧版本和删掉的文件（{}）会立即删除，无法找回；各设备上的文件不受影响。", "The cloud keeps only the folder’s files as they are now; older versions and deleted files ({}) are removed at once and can’t be restored. Files on your devices are not affected.", size_exact(*bytes)),
@@ -93,6 +117,13 @@ impl Ask {
             Ask::Remove { lib, .. } => Cloud::remove_library(&lib, cx),
             Ask::Separate { key, .. } => Cloud::separate(&key, cx),
             Ask::Unsync { key, .. } => Cloud::set_folder(&key, false, cx),
+            Ask::RemoveDevice { id, .. } => Cloud::e2ee(crate::cloud::E2eeAct::Remove(id), cx),
+            Ask::NewRecovery => Cloud::export_recovery(cx),
+            Ask::PasswordOff => {
+                let t = Cloud::set_recovery_password(None, cx);
+                cx.spawn(async move |cx| if let Err(e) = t.await { cx.update(|cx| crate::cloud::failed(crate::localized_format!("没能关闭恢复密码：{}", "Couldn’t turn off the recovery password: {}", e), cx)); }).detach();
+            }
+            Ask::Recovery { words } => { cx.write_to_clipboard(ClipboardItem::new_string(words)); Cloud::e2ee(crate::cloud::E2eeAct::Dismiss, cx) }
         }
     }
 }
@@ -252,7 +283,9 @@ pub fn usage(u: &Usage, sp: Option<&fdl_core::remote::cloud::api::Space>, warn: 
         None => parts.push((color::primary(), tr("当前文件", "Current files").into(), u.current)),
     }
     parts.push((alpha(color::warning(), 0.7), tr("历史版本", "Version history").into(), u.history));
-    let bar = div().w_full().h(px(8.)).rounded_full().bg(color::muted()).overflow_hidden().flex()
+    // What is free: the bar's track and its legend dot, a grey that stands out on the card (light and dark; the dot 3:1 or more).
+    let (track, free) = (color::ring(), color::muted_foreground());
+    let bar = div().w_full().h(px(8.)).rounded_full().bg(track).overflow_hidden().flex()
         .children(parts.iter().filter(|p| p.2 > 0).map(|(c, _, b)| div().h_full().w(relative((*b as f32 / q).clamp(0., 1.))).bg(*c)));
     let legend = |c: Hsla, label: String| div().flex().items_center().gap(px(6.)).child(div().size(px(8.)).rounded_full().bg(c)).child(label);
     let left = u.quota.saturating_sub(used);
@@ -261,18 +294,23 @@ pub fn usage(u: &Usage, sp: Option<&fdl_core::remote::cloud::api::Space>, warn: 
     } else if share >= 0.8 {
         Some(tr("云端空间快满了。清除历史版本或下面的快速释放能马上腾出空间。", "Your cloud storage is almost full. Clearing version history or anything under Free up space makes room at once."))
     } else { None };
+    let used_text = || div().text_size(px(g.text)).line_height(px(g.text * 1.5)).text_color(if share >= 0.8 { color::warning_foreground() } else { color::muted_foreground() })
+        .child(crate::localized_format!("已用 {} / {}（{}%）", "{} of {} used ({}%)", size_exact(used), size(u.quota), (share * 100.).round().min(999.) as u32));
+    // The name and its ❓ keep their width (squeezed, the ❓ lay over 已用); a phone puts 已用 on a line of its own.
+    let title = div().flex_none().flex().items_center().gap(px(4.))
+        .child(div().text_size(px(g.text)).line_height(px(g.text * 1.375)).text_color(color::foreground()).child(tr("云空间", "Cloud storage")))
+        .child(help(u.quota));
+    let narrow = cfg!(mobile);
     div().w_full().flex().flex_col().gap(px(10.))
         .child(div().flex().items_center().gap(px(12.))
-            .child(div().flex_1().min_w_0().flex().items_center().gap(px(4.))
-                .child(div().min_w_0().truncate().text_size(px(g.text)).line_height(px(g.text * 1.375)).text_color(color::foreground()).child(tr("云空间", "Cloud storage")))
-                .child(help(u.quota)))
-            .child(div().text_size(px(g.text)).line_height(px(g.text * 1.5)).text_color(if share >= 0.8 { color::warning_foreground() } else { color::muted_foreground() })
-                .child(crate::localized_format!("已用 {} / {}（{}%）", "{} of {} used ({}%)", size_exact(used), size(u.quota), (share * 100.).round().min(999.) as u32)))
+            .child(title)
+            .child(div().flex_1().min_w_0().flex().justify_end().when(!narrow, |d| d.child(used_text())))
             .children(manage.map(|m| div().flex_none().my(px(-4.)).child(m))))
+        .when(narrow, |d| d.child(div().mt(px(-6.)).child(used_text())))
         .child(bar)
         .child(div().flex().flex_wrap().gap_x(px(16.)).gap_y(px(4.)).text_size(px(g.text_xs)).line_height(px(16.)).text_color(color::muted_foreground())
             .children(parts.iter().filter(|p| p.2 > 0 || sp.is_none()).map(|(c, name, b)| legend(*c, format!("{name} {}", size_exact(*b)))))
-            .child(legend(color::muted(), crate::localized_format!("可用 {}", "Free {}", size_exact(left)))))
+            .child(legend(free, crate::localized_format!("可用 {}", "Free {}", size_exact(left)))))
         .children(warn.map(|w| Notice::new(w.to_string())))
 }
 

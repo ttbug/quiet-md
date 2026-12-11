@@ -395,7 +395,7 @@ impl Workspace {
             .child(fixed)
             .child(self.sidebar_drop_zone(div().id("doc-list").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.list_scroll).child(list).child(crate::design::scroll::bar("doc-list", &self.list_scroll, 0.)), cx))
             // A phone's drawer leaves the notes out: iOS tells what is new on the App Store.
-            .when(!self.drawer(window), |d| d.children(crate::changelog::card(cx.listener(|_, _, _, cx| cx.notify()))))
+            .when(!self.drawer(window), |d| d.children(crate::changelog::card(cx.listener(|_, _, _, cx| cx.notify()), cx.listener(|w, _, _, cx| w.open_settings(crate::settings::Page::Changelog, cx)))))
             .child(footer)
             .into_any_element()
     }
@@ -932,9 +932,9 @@ impl Workspace {
         let doc = self.note_or(&m.id);
         // iOS offers no 新建子文档: child pages are kept low-key, for Feishu's documents (#357)
         let child = !m.batch && !cfg!(mobile) && self.takes_children(&m.id);
-        let Some((pinned, kind, markdown)) = self.entries.iter().find(|e| e.id == doc).map(|e| (e.meta.pinned, e.meta.kind, e.meta.markdown)) else { return vec![] };
-        // 转换为 Markdown / 转换为 Quiet 文档: documents only, not a 画板, a 数据表 or a folder's 正文.
-        let convertible = !m.batch && kind.is_doc() && doc == m.id;
+        let Some((pinned, kind, markdown, html)) = self.entries.iter().find(|e| e.id == doc).map(|e| (e.meta.pinned, e.meta.kind, e.meta.markdown, e.meta.html())) else { return vec![] };
+        // 转换为 Markdown / 转换为 Quiet 文档: documents only, not a 画板, a 数据表, a folder's 正文 or an HTML page.
+        let convertible = !m.batch && kind.is_doc() && !html && doc == m.id;
         let item = |id: &'static str, ic: &'static str, label: &'static str| MenuItem::new(id).icon(ic).label(crate::settings::label(label));
         let divider = MenuSeparator::new;
         if m.batch {
@@ -968,6 +968,7 @@ impl Workspace {
             }))
         };
         let (dup, mv, path, pin, dl, ren, del) = (doc.clone(), m.id.clone(), doc.clone(), doc.clone(), doc.clone(), m.id.clone(), m.id.clone());
+        let tpl = doc.clone();
         let pdf = doc.clone();
         let new_window = doc.clone();
         let sub_doc = m.id.clone();
@@ -1006,6 +1007,11 @@ impl Workspace {
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, window, cx| w.duplicate_doc(&dup, window, cx))),
             )
+            .when(self.can_save_as_template(&tpl), |d| d.child(
+                item("rm-template", "template", crate::settings::tr("存为模板", "Save as Template"))
+                    .on_hover(set_sub(false))
+                    .on_click(cx.listener(move |w, _, _, cx| w.save_as_template(&tpl, cx))),
+            ))
             .child(
                 item("rm-move", "folder-input", crate::settings::text("移动到"))
                     .on_hover(set_sub(false))

@@ -2,9 +2,11 @@
 
 ## 当前阶段
 
-已按 main（`c3d64c05`，0.2.5）恢复基础代码并保留 Agent 会话与 Memos 功能。Agent 面板支持双后端、文档写作闭环、引用预算及笔记库 CLI 上下文；Memos 支持手动单向增量导入、同步范围及子目录目标。全量测试、编译、Clippy 和界面回放通过；真实 Memos 实例联调待确认。
+已解决 main（`366d03b8`，0.2.7）合并冲突，保留 Agent 会话与 Memos 功能，并接入上游同步页自托管输入和插件说明。workspace 测试与 devtools 全目标 Clippy 通过；本次未运行桌面界面回放。Agent 面板支持双后端、文档写作闭环、引用预算及笔记库 CLI 上下文；Memos 支持手动单向增量导入、同步范围及子目录目标。真实 Memos 实例联调待确认。
 
 ## 已完成
+
+- 2026-12-11 解决 main（`366d03b8`）的 5 个文件冲突：同步页与组件预览采用上游新增的自托管输入参数，保留 Memos 卡片、目标目录更新及打开笔记保护；中文 README 同时保留本地 AI 写作与上游插件说明。图标文档按实际清单统一为 86 个 Nucleo 界面图标、27 个自绘界面图标、178 个编辑器图标（30 个 Nucleo、58 个 Lucide、90 个自绘）及 113 个 Excalidraw 图标。Memos 测试数据补齐上游 `Entry::props`。临时库 workspace 测试 2404 项通过、34 项忽略，devtools 全目标 Clippy 零警告，图标清单、冲突标记与暂存内容空白检查通过；未运行桌面回放、未连接真实 Memos，未创建合并提交。
 
 - 2026-12-10 解决 main（`c3d64c05`）合并冲突：以 main 为基准恢复无关历史差异，包括版本号、CI、CLI、云服务、指南和 vendor 文件；从 `c8c82359` 迁回 Agent／Memos 的模块声明、Workspace 生命周期、持久化设置、选区「问 AI」、同步设置页、组件预览及回归入口，修复源码存在但功能未接入的问题。Memos 测试适配 main 新增的 Entry 别名和标签字段。workspace 编译、2078 项测试、普通／devtools 全目标 Clippy、中英文指南往返及 Agent／Memos 界面回归通过；34 项测试按项目配置忽略，未调用真实 Agent 或 Memos，未创建合并提交。
 
@@ -85,6 +87,8 @@
 - 指南重拍脚本的桌面捕获返回 `CGWindowListCreateImage returned null`，且系统返回的壁纸路径已失效；需要可用的系统屏幕捕获环境。面板本身已使用应用内部截图回放验证。
 
 ## 最近验证
+
+- 2026-12-11 main 合并：`MACOSX_DEPLOYMENT_TARGET=13.0 cargo test --profile quick --workspace --locked --offline --no-fail-fast --features gpui_platform/runtime_shaders,devtools` 在沙箱外独立临时 `QUIET_MD_HOME` 下完成，2404 项通过、0 项失败、34 项忽略；同 profile、features 的 workspace 全目标 Clippy（`-D warnings`）通过。图标文档与实际 SVG 清单、无未解决索引项、源码与文档无冲突标记、暂存内容空白检查通过。依赖下载后离线完成验证；本次未运行桌面界面回放或真实服务联调。
 
 - 2026-12-10 main 合并：`cargo check --workspace --locked --features gpui_platform/runtime_shaders,devtools`、`cargo build --profile quick --workspace --locked --features gpui_platform/runtime_shaders,devtools --offline` 通过；quick profile 下普通／devtools 两种配置的 workspace 全目标 Clippy（`-D warnings`）通过。沙箱内全量测试的本地端口、系统 API 和部分文件操作被拒绝，使用独立临时 `QUIET_MD_HOME` 在沙箱外复跑同一 workspace 测试，2078 项通过、34 项忽略；两套内置指南的 `library_round_trips -- --ignored` 分别通过。`memos_windows.py` 与 `agent_panel.py` 使用临时库和模拟后端通过，覆盖双窗口保护、设置持久化、双后端独立会话、折叠／停止／审批、文档引用与写回、引用预算和笔记库 CLI 上下文。相对 main 的差异空白检查通过，CI／vendor／指南／云服务／CLI 等范围与 main 一致；未进行真实服务联调及跨平台实机验证。
 

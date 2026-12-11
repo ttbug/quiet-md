@@ -118,13 +118,23 @@ fn recovery_words_round_trip_in_either_list() {
     let zh = r.words(true);
     assert!(RecoveryKey::parse(&zh.concat()).unwrap().recipient().public() == r.recipient().public(), "Chinese typed without spaces");
     assert!(RecoveryKey::parse(&format!("  {}  ", en.join(",  "))).is_ok());
-    // A word off the list says which; a swapped word fails the check.
+    // A word off the list says which. Two words swapped: the check (8 bits, in the last word) fails, or
+    // (about 1 in 256) they make another key, which the account's device log doesn't name, so a
+    // recovery with it is refused (account::recover); never the account's key from the wrong words.
     let mut typo = en.clone();
     typo[4] = "notaword".into();
     assert_eq!(RecoveryKey::parse(&typo.join(" ")).err().unwrap().0, "word 5 isn't on the list");
+    // On fixed keys: the check is 8 bits, so a random key's swap passes it one time in 256 (it did on CI).
+    for i in 1..=16u8 {
+        let w = RecoveryKey::from_bytes([i; 32]).words(false);
+        let mut swapped = w.clone();
+        swapped.swap(0, 1);
+        if swapped != w { assert!(RecoveryKey::parse(&swapped.join(" ")).is_err(), "key {i}") }
+    }
+    // A random key: a swap that passes the check makes another key (the account refuses it).
     let mut swapped = en.clone();
     swapped.swap(0, 1);
-    if swapped != en { assert!(RecoveryKey::parse(&swapped.join(" ")).is_err()) }
+    if swapped != en && let Ok(k) = RecoveryKey::parse(&swapped.join(" ")) { assert!(k.bytes() != r.bytes()) }
     assert!(RecoveryKey::parse(&en[..23].join(" ")).is_err());
 }
 
@@ -156,7 +166,7 @@ fn the_device_log_checks_every_link_and_signature() {
     let r = RecoveryKey::generate();
     let rs = r.signer();
     let rsign = hex(rs.verifying_key().as_bytes());
-    let recovery = Recipient { kind: "recovery".into(), sign: rsign.clone(), xwing: b64::enc(&r.recipient().public().to_bytes()) };
+    let recovery = Recipient { kind: "recovery".into(), sign: rsign.clone(), xwing: b64::enc(&r.recipient().public().to_bytes()), params: None };
     let mut log = vec![Record::sign(&body(0, "", &rs, Action::Genesis { recovery, check: "c".into() }), &rs)];
     let (a, add_a) = device("a");
     log.push(Record::sign(&body(1, &log[0].hash(), &rs, add_a), &rs));
@@ -187,7 +197,7 @@ fn the_device_log_checks_every_link_and_signature() {
     broken.remove(2);
     assert!(verify(&broken, None, None).is_err());
     let mut forged = log.clone();
-    forged[3] = Record { body: forged[3].body.replace("\"b\"", "\"a\""), sig: forged[3].sig.clone() };
+    forged[3] = Record { body: forged[3].body.replace("\"b\"", "\"a\""), sig: forged[3].sig.clone(), cosig: None };
     assert!(verify(&forged, None, None).is_err());
     assert!(verify(&log, Some(&hex(SigningKey::from_bytes(&random()).verifying_key().as_bytes())), None).is_err());
     let mut skip = log[..4].to_vec();
@@ -198,6 +208,62 @@ fn the_device_log_checks_every_link_and_signature() {
     let x = SigningKey::from_bytes(&random());
     outsider.push(Record::sign(&body(5, &log[4].hash(), &x, Action::Revoke { device: "a".into() }), &x));
     assert!(verify(&outsider, None, None).is_err());
+}
+
+/// A key held off the devices comes onto the log only with its own signature on the entry (cloud-
+/// sec-review 2026-12-10, finding 2): the service forging a log that starts with a recovery key of
+/// its own and then names the real one gets nowhere, and the escrow key signs nothing but its own
+/// device's AddDevice.
+#[test]
+fn a_held_key_comes_onto_the_log_only_by_its_own_signature() {
+    let held = |k: &RecoveryKey, kind: &str| Recipient { kind: kind.into(), sign: hex(k.signer().verifying_key().as_bytes()), xwing: b64::enc(&k.recipient().public().to_bytes()), params: None };
+    let real = RecoveryKey::generate();
+    // The service's own log: its genesis, then the real key named, signed only by the service's key.
+    let mine = RecoveryKey::generate();
+    let ms = mine.signer();
+    let mut forged = vec![Record::sign(&body(0, "", &ms, Action::Genesis { recovery: held(&mine, "recovery"), check: "c".into() }), &ms)];
+    forged.push(Record::sign(&body(1, &forged[0].hash(), &ms, Action::Recipient { recipient: held(&real, "recovery") }), &ms));
+    assert!(verify(&forged, None, None).is_err(), "the real key never signed it");
+    // Its signature lifted from another log doesn't fit: it covers that log's entry (its seq, its prev).
+    let elsewhere = Record::sign(&body(1, "other", &ms, Action::Recipient { recipient: held(&real, "recovery") }), &ms).cosign(&real.signer());
+    forged[1].cosig = elsewhere.cosig.clone();
+    assert!(verify(&forged, None, None).is_err());
+    // The honest way: the key brought in signs for itself.
+    forged[1] = Record::sign(&body(1, &forged[0].hash(), &ms, Action::Recipient { recipient: held(&real, "recovery") }), &ms).cosign(&real.signer());
+    let m = verify(&forged, None, None).unwrap();
+    assert_eq!(m.recovery.unwrap().sign, held(&real, "recovery").sign);
+
+    // The escrow key: on the log with its signature, may add a device, nothing else.
+    let rk = RecoveryKey::generate();
+    let rs = rk.signer();
+    let mut log = vec![Record::sign(&body(0, "", &rs, Action::Genesis { recovery: held(&rk, "recovery"), check: "c".into() }), &rs)];
+    let (a, add_a) = device("a");
+    log.push(Record::sign(&body(1, &log[0].hash(), &rs, add_a), &rs));
+    let esc = RecoveryKey::generate();
+    log.push(Record::sign(&body(2, &log[1].hash(), &a, Action::Recipient { recipient: held(&esc, "escrow") }), &a).cosign(&esc.signer()));
+    let (_, add_b) = device("b");
+    let mut ok = log.clone();
+    ok.push(Record::sign(&body(3, &log[2].hash(), &esc.signer(), add_b), &esc.signer()));
+    let m = verify(&ok, None, None).unwrap();
+    assert_eq!(m.devices["b"].via, "escrow");
+    assert_eq!(m.recipients().len(), 3, "a, b, the recovery key: the escrow key is spent");
+    let (_, add_d) = device("d");
+    let mut twice = ok.clone();
+    twice.push(Record::sign(&body(4, &ok[3].hash(), &esc.signer(), add_d), &esc.signer()));
+    assert!(verify(&twice, None, None).is_err(), "an escrow key lets in one device only");
+    assert_eq!(m.devices["a"].via, "device", "the first device, right after the genesis");
+    for action in [Action::Revoke { device: "a".into() }, Action::Rotate { epoch: 2, check: "h".into() }, Action::Recipient { recipient: held(&RecoveryKey::generate(), "recovery") }] {
+        let mut bad = log.clone();
+        bad.push(Record::sign(&body(3, &log[2].hash(), &esc.signer(), action), &esc.signer()).cosign(&esc.signer()));
+        assert!(verify(&bad, None, None).is_err(), "the escrow key may only add a device");
+    }
+    // Turned off (no second signature needed): it signs nothing more and gets no new epoch.
+    let mut off = log.clone();
+    off.push(Record::sign(&body(3, &log[2].hash(), &a, Action::Recipient { recipient: Recipient { kind: "escrow".into(), sign: String::new(), xwing: String::new(), params: None } }), &a));
+    assert_eq!(verify(&off, None, None).unwrap().recipients().len(), 2);
+    let (_, add_c) = device("c");
+    off.push(Record::sign(&body(4, &off[3].hash(), &esc.signer(), add_c), &esc.signer()));
+    assert!(verify(&off, None, None).is_err());
 }
 
 fn finish_pairing(holder_base: Base, newcomer_base: Base) -> (Channel, Channel) {
@@ -250,6 +316,57 @@ fn pairing_by_typed_code() {
     let (ka, kb) = (a.finish(&mb).unwrap(), b.finish(&ma).unwrap());
     let (msg, _) = kb.newcomer();
     assert!(ka.holder(&msg).is_err());
+}
+
+/// The service in the middle of a 允许 pairing (cloud-sec-review 2026-12-10, finding 1): it plays the
+/// newcomer to the holder H (so it learns H's digits) and the holder to the real newcomer N, and
+/// then re-encapsulates to N's ML-KEM key looking for a channel that shows N the same digits. The
+/// digits are the base key's, fixed once N reveals the key it committed to: grinding the ML-KEM
+/// step moves nothing, and the base keys are out of its hands (it commits before it sees H's key,
+/// and gives N its key before N reveals).
+#[test]
+fn the_service_in_the_middle_of_an_allow_pairing_cant_grind_the_digits() {
+    // The honest pairing first: both see the same digits.
+    let (req, commit) = Request::new("p_a");
+    let (ans, hkey) = Answer::new("p_a", &commit).unwrap();
+    let (revealed, nb) = req.reveal(&hkey).unwrap();
+    let hb = ans.finish(&revealed).unwrap();
+    assert_eq!(hb.digits(), nb.digits());
+    let (h, n) = finish_pairing(hb, nb);
+    assert_eq!(h.digits(), n.digits());
+
+    // To H the service is a newcomer: H's digits come out of a base key it can't steer.
+    let (sreq, scommit) = Request::new("p_h");
+    let (hans, hkey) = Answer::new("p_h", &scommit).unwrap();
+    let (srev, _) = sreq.reveal(&hkey).unwrap();
+    let shown_on_h = hans.finish(&srev).unwrap().digits();
+    // To N it is the holder: once N has revealed, N's digits are fixed whatever comes back.
+    let (nreq, ncommit) = Request::new("p_n");
+    let (sans, skey) = Answer::new("p_n", &ncommit).unwrap();
+    let (nrev, nbase) = nreq.reveal(&skey).unwrap();
+    let sbase = sans.finish(&nrev).unwrap();
+    let on_n = nbase.digits();
+    let (kem, _newcomer) = nbase.newcomer();
+    let mut sbase = Some(sbase);
+    let mut tried = std::collections::BTreeSet::new();
+    for _ in 0..3000 {
+        // The holder half consumes the base key; rebuild the same one each time from a clone of its parts.
+        let b = sbase.take().unwrap();
+        let again = b.clone_for_test();
+        let (ch, _) = b.holder(&kem).unwrap();
+        tried.insert(ch.digits());
+        sbase = Some(again);
+    }
+    assert_eq!(tried.len(), 1, "re-encapsulating changed the digits");
+    assert_eq!(tried.into_iter().next().unwrap(), on_n);
+    // The two are equal only by chance, one in ten thousand.
+    let _ = shown_on_h;
+    // A key that isn't the committed one is refused outright.
+    let (req, commit) = Request::new("p_c");
+    let (ans, hkey) = Answer::new("p_c", &commit).unwrap();
+    let _ = req.reveal(&hkey).unwrap();
+    let (other, _) = Request::new("p_c").0.reveal(&hkey).unwrap();
+    assert!(ans.finish(&other).is_err());
 }
 
 /// The draft's own vectors (draft-connolly-cfrg-xwing-kem, spec/test-vectors.json, as RustCrypto's x-wing ships them).

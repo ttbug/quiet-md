@@ -25,7 +25,7 @@ pub use shape::FolderShape;
 use layout::{parent_rel, base_name, stem_of, join_rel};
 #[path = "migrate.rs"] mod migrate;
 #[path = "meta.rs"] mod meta;
-pub use meta::{Device, DeviceInfo, device, set_device_name, origins};
+pub use meta::{Device, DeviceInfo, device, set_device_name, set_device_platform, origins};
 pub use migrate::{MigrationState, ConsentReason, DeviceHint, MigrationReport, RestoreReport, SyncService, sync_of, sync_drive, set_ubiquity_probe};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -140,7 +140,14 @@ impl Meta {
     pub fn attachment(&self) -> bool { self.path.as_deref().is_some_and(|p| Path::new(p).components().any(|c| c.as_os_str() == ASSETS)) }
     /// Titled by its file name, not by a title inside it: Markdown and
     /// everything that is not a document.
-    pub fn named_by_file(&self) -> bool { self.markdown || !self.kind.is_doc() }
+    pub fn named_by_file(&self) -> bool { self.markdown || !self.kind.is_doc() || self.read_only_file() }
+    /// An `.html` page (#438): read, never written (`html_page`).
+    pub fn html(&self) -> bool { self.kind.is_doc() && !self.markdown && crate::html_page::is_html_name(self.file_name()) }
+    /// An Obsidian `.base` (#498): a folder's pages as a table, the file read, never written (`table::obsidian_base`).
+    pub fn obsidian_base(&self) -> bool { self.kind.is_doc() && !self.markdown && crate::table::obsidian_base::is_base_name(self.file_name()) }
+    /// A page of another program's file that Quiet reads and never writes: an `.html`, a `.base`.
+    pub fn read_only_file(&self) -> bool { self.kind.is_doc() && !self.markdown && read_only_name(self.file_name()) }
+    fn file_name(&self) -> &str { base_name(self.path.as_deref().unwrap_or(&self.rel)) }
     /// An older build's 收藏 is 置顶 (the maintainer, 2026-11-26): the next
     /// write says `pinned` and drops `starred`, so taking it again changes nothing.
     pub(crate) fn take_star(&mut self) { if self.starred > 0 { if !self.pinned { self.pinned_at = self.starred; } self.pinned = true; self.starred = 0; } }
@@ -178,6 +185,9 @@ impl DocKind {
     /// skip `.excalidraw` the same way). By name only: `shown::ours` looks inside.
     pub fn of_name(name: &str) -> Option<(DocKind, bool)> { crate::shown::kind_of_name(name) }
 }
+
+/// A file name nothing here writes, only reads: an `.html` page, an Obsidian `.base`.
+pub fn read_only_name(name: &str) -> bool { crate::html_page::is_html_name(name) || crate::table::obsidian_base::is_base_name(name) }
 
 /// A 数据表 file, by its name.
 fn table_file(p: &Path) -> bool { p.file_name().and_then(|n| n.to_str()).and_then(DocKind::of_name).is_some_and(|k| k.0 == DocKind::Table) }
@@ -317,6 +327,9 @@ pub struct Settings {
     /// A phone shows folder pages as cards whatever `page_list` says; this asks for its list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub page_phone_list: bool,
+    /// The list's time columns turned off (显示 › 列: "modified", "created", "visited"); 标题 always shows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_hidden_cols: Vec<String>,
     #[serde(default, rename = "home_sort", skip_serializing_if = "Option::is_none")]
     pub page_sort: Option<String>,
     /// 升序 / 降序 for `page_sort`; absent in settings from before it existed.
@@ -412,6 +425,9 @@ pub struct Entry {
     pub icon: Option<String>,
     /// Plain text body, used for search and the list snippet.
     pub body: std::sync::Arc<str>,
+    /// Its 属性: the YAML between a Markdown file's `---` lines (a Quiet page's
+    /// `<properties>`), as `props::parse` reads it. None for anything else.
+    pub props: Option<std::sync::Arc<str>>,
     /// Its 日期提醒, for the system notifications.
     pub reminders: Vec<crate::model::InlineReminder>,
     /// Its @文档 mentions, for the 反向引用 of the documents they point at.
@@ -565,7 +581,7 @@ pub struct ListProgress { pub done: std::sync::atomic::AtomicUsize, pub total: s
 
 /// The parts of an `Entry` that come from the document file.
 #[derive(Clone, Default)]
-struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, reminders: Vec<crate::model::InlineReminder>, links: Vec<crate::model::DocLink>,
+struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, props: Option<std::sync::Arc<str>>, reminders: Vec<crate::model::InlineReminder>, links: Vec<crate::model::DocLink>,
     /// Plain links to files, as written (`layout::file_link`), and the pictures and attachments
     /// a move can break, as paths from the file (`Store::file_refs`): what a move may have to rewrite.
     files: Vec<String>,
@@ -578,7 +594,7 @@ struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, 
 /// are this machine's mtimes, so it lives in the cache folder, not in the
 /// (possibly synced) library. Bump `PARSED_CACHE` when what `list` takes from
 /// a file changes; a release discards it anyway.
-const PARSED_CACHE: u32 = 9;
+const PARSED_CACHE: u32 = 10;
 
 #[derive(Serialize, Deserialize)]
 struct ParsedCache { version: String, docs: HashMap<PathBuf, CachedDoc> }
@@ -596,6 +612,8 @@ struct CachedDoc {
     files: Vec<String>,
     #[serde(default)]
     comments: usize,
+    #[serde(default)]
+    props: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
@@ -621,7 +639,7 @@ fn parsed_cache_version() -> String { format!("{}-{PARSED_CACHE}", env!("CARGO_P
 /// Beside the other things this computer keeps about `root` (named by `key`), in the cache folder.
 fn parsed_cache_path(root: &Path, key: &str) -> PathBuf {
     let tmp = crate::vfs::temp_dir();
-    let base = if cfg!(test) || root.starts_with(&tmp) { tmp.join("quiet-md-local") } else { dirs::cache_dir().unwrap_or(tmp).join("quiet-md") };
+    let base = if cfg!(test) || root.starts_with(&tmp) { tmp.join("quiet-md-local") } else { crate::app_dirs::cache().unwrap_or(tmp).join("quiet-md") };
     base.join("list").join(format!("{key}.json"))
 }
 
@@ -835,6 +853,9 @@ pub struct OutsideMerge {
 
 /// The library this run uses once first launch has picked it.
 static ROOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+/// The web build in an agent's panel: where its server shows Quiet's preferences (read only).
+#[cfg(target_family = "wasm")]
+static WEB_SETTINGS: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
 /// Rename `tmp` over `path`. On Windows a file another program has just
 /// opened (the virus scanner or the search indexer looking at what was
@@ -1200,7 +1221,7 @@ fn local_base(root: &Path) -> PathBuf {
         return tmp.join("quiet-md-local").join("homes").join(library_key(&home.fs_canonicalize().unwrap_or(home)));
     }
     if cfg!(test) || (!root.as_os_str().is_empty() && (root.starts_with(&tmp) || tmp.fs_canonicalize().is_ok_and(|t| root.starts_with(t)))) { tmp.join("quiet-md-local") }
-    else { dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md") }
+    else { crate::app_dirs::data_local().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md") }
 }
 
 /// This computer's application data folder (`quiet-md/`), a temporary one
@@ -1237,7 +1258,7 @@ fn listed(key: &str) -> bool {
 fn unlisted_part(p: &str) -> bool { p.is_empty() || p.starts_with('.') || (cfg!(windows) && p.contains(['\\', ':'])) }
 
 /// The recovery copies (`Store::recover_later`) of library `key`.
-fn recovery_dir_for(key: &str) -> PathBuf { dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md/recovery").join(key) }
+fn recovery_dir_for(key: &str) -> PathBuf { crate::app_dirs::data_local().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md/recovery").join(key) }
 
 /// The id, name and parent of every library entry, from where it is.
 fn derive_tree(index: &mut HashMap<String, Meta>) {
@@ -1270,6 +1291,10 @@ impl Store {
         if let Some(p) = ROOT.read().unwrap().clone() { return p }
         Self::legacy_dir()
     }
+
+    /// The web build's `settings_dir`, in place of the one beside its library (an agent's panel).
+    #[cfg(target_family = "wasm")]
+    pub fn set_web_settings_dir(d: PathBuf) { *WEB_SETTINGS.write().unwrap() = Some(d); }
 
     /// Make `root` the one `active_dir` names: the top-level folder of the document in front.
     pub fn set_active_dir(root: &Path) {
@@ -1319,12 +1344,14 @@ impl Store {
     /// them from the library that held them; that copy stays for older builds.
     pub fn settings_dir() -> PathBuf {
         let legacy = || { let root = Self::legacy_dir(); if Self::flat_at(&root) { root } else { root.join(INTERNAL) } };
+        #[cfg(target_family = "wasm")]
+        if let Some(d) = WEB_SETTINGS.read().unwrap().clone() { return d }
         if std::env::var_os("QUIET_MD_HOME").is_some() || cfg!(target_family = "wasm") {
             let d = legacy();
             let _ = crate::vfs::create_dir_all(&d);
             return d;
         }
-        let d = dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join("settings");
+        let d = crate::app_dirs::data_local().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join("settings");
         if !d.fs_is_dir() {
             let from = legacy();
             let _ = crate::vfs::create_dir_all(&d);
@@ -1454,10 +1481,8 @@ impl Store {
         }
         /// A 数据表's values, a line each.
         fn table_text(path: &Path) -> Result<String> {
-            #[cfg(not(target_family = "wasm"))]
-            return crate::table::sqlite::all_text(path);
-            #[cfg(target_family = "wasm")]
-            anyhow::bail!("{} is a 数据库, not readable here", path.display())
+            anyhow::ensure!(crate::table::sqlite::available(), "{} is a 数据库, not readable here", path.display());
+            crate::table::sqlite::all_text(path)
         }
         let flat = Self::flat_at(&root);
         let internal = if flat { root.clone() } else { root.join(INTERNAL) };
@@ -1678,7 +1703,7 @@ impl Store {
 
     /// The pointer to a library outside Documents; per user, never synced.
     pub fn location_file() -> PathBuf {
-        dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join("library.json")
+        crate::app_dirs::data_local().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join("library.json")
     }
 
     /// Use `root` for the rest of this run, and from now on unless
@@ -2471,6 +2496,10 @@ impl Store {
     pub fn is_markdown(&self, id: &str) -> bool { self.index.get(id).is_some_and(|m| m.markdown) }
     pub fn kind(&self, id: &str) -> DocKind { self.index.get(id).map_or(DocKind::Doc, |m| m.kind) }
     fn named_by_file(&self, id: &str) -> bool { self.index.get(id).is_some_and(Meta::named_by_file) }
+    /// An `.html` page, which nothing here writes (`Meta::html`).
+    pub fn is_html(&self, id: &str) -> bool { self.index.get(id).is_some_and(Meta::html) }
+    /// A page nothing here writes: an `.html`, a `.base` (`Meta::read_only_file`).
+    pub fn is_read_only_file(&self, id: &str) -> bool { self.index.get(id).is_some_and(Meta::read_only_file) }
 
     /// The folder of a 本机文件, which its images are relative to.
     fn base(&self, id: &str) -> Option<PathBuf> {
@@ -2513,6 +2542,16 @@ impl Store {
         });
     }
 
+    /// A 数据表 file's 笔记 cells as links to their notes (`table::note_links`), so a note's 反向引用
+    /// lists the records pointing at it: `block` is the record's place in its table, the line its title.
+    fn table_links(&self, p: &Path) -> Vec<crate::model::DocLink> {
+        let Ok(rel) = p.strip_prefix(&self.top_dir) else { return vec![] };
+        let cells = crate::table::note_links(&self.top_dir, &rel.to_string_lossy().replace('\\', "/"));
+        if cells.is_empty() { return vec![] }
+        let by_rel: HashMap<&str, &str> = self.index.iter().filter(|(_, m)| !m.local() && m.folder.is_none()).map(|(k, m)| (m.rel.as_str(), k.as_str())).collect();
+        cells.into_iter().filter_map(|(note, block, title)| Some(crate::model::DocLink { target: by_rel.get(note.as_str())?.to_string(), block, line: vec![(title, None)] })).collect()
+    }
+
     /// The other way: mentions of documents in the library (or in the 回收站,
     /// by where they were) as paths relative to `dir`.
     fn links_to_paths(&self, dir: &str, doc: &mut Document) {
@@ -2547,6 +2586,14 @@ impl Store {
     fn parse_doc(&self, id: &str, text: &str) -> Result<Document> {
         if self.kind(id) == DocKind::Board { return crate::whiteboard::parse_file(text, &self.markdown_title(id)); }
         if self.kind(id) == DocKind::Table { return Ok(crate::table::file_doc(&self.markdown_title(id), &self.index[id].rel)); }
+        // an Obsidian Base: a table of its folder's pages, as its views say (the editor reads them)
+        if self.index.get(id).is_some_and(Meta::obsidian_base) { return Ok(crate::table::file_doc(&self.markdown_title(id), &self.index[id].rel)); }
+        if self.is_html(id) {
+            // named by its file, as a Markdown page is
+            let mut doc = crate::html_page::read(text, "", self.path(id).parent());
+            doc.title = crate::model::RichText::plain(self.markdown_title(id));
+            return Ok(doc);
+        }
         if !self.is_markdown(id) {
             let mut doc = docxml::parse(text)?;
             if text.contains("href=") { self.links_to_ids(&self.doc_dir(id), &mut doc); }
@@ -2849,10 +2896,13 @@ impl Store {
         r
     }
 
-    /// Write a document's file; in a batch its folder is synced at the end.
+    /// Write a document's file; in a batch its folder is synced at the end. A batch orders each file
+    /// before its rename (`Flush::Ordered`: never torn) and leaves the drive's cache to the one full
+    /// sync of each folder in `end_batch`, which flushes every file written before it: importing
+    /// 1,500 notes waited on the drive 1,500 times (docs/performance/import-2026-12-11.md).
     fn write_file(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         if self.batch.lock.is_none() { return write_atomic(path, bytes); }
-        write_atomic_then(path, bytes, false)?;
+        write_atomic_with(path, bytes, false, Flush::Ordered)?;
         if let Some(dir) = path.parent() {
             let mut dirs = self.batch.dirs.borrow_mut();
             if !dirs.iter().any(|d| d == dir) { dirs.push(dir.to_path_buf()); }
@@ -2938,7 +2988,7 @@ impl Store {
                     let Ok(text) = (if table { Ok(String::new()) } else { crate::vfs::read_to_string(&p) }) else { continue };
                     let doc = if table { Document::default() } else { self.parse_doc(&id, &text).unwrap_or_default() };
                     let body = if table { crate::table::block_text(&self.top_dir, &crate::table::TableRef::new(p.strip_prefix(&self.top_dir).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default())) } else { doc.plain_text() };
-                    let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: body.into(), reminders: doc.reminders(), links: doc.doc_links(), files: self.file_refs(&id, &doc), comments: doc.comments.len(), tags: doc.tags(), aliases: doc.aliases() };
+                    let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: body.into(), props: doc.props.clone().map(Into::into), reminders: doc.reminders(), links: if table { self.table_links(&p) } else { doc.doc_links() }, files: self.file_refs(&id, &doc), comments: doc.comments.len(), tags: doc.tags(), aliases: doc.aliases() };
                     if let Some((t, len)) = stamp { self.parsed.insert(id.clone(), (t, len, parsed.clone())); }
                     parsed
                 }
@@ -2948,14 +2998,14 @@ impl Store {
                 self.index.insert(id.clone(), Meta { created: t, modified: t, ..Default::default() });
                 dirty = true;
             }
-            let Parsed { mut title, icon, body, reminders, links, tags, aliases, .. } = parsed;
+            let Parsed { mut title, icon, body, props, reminders, links, tags, aliases, .. } = parsed;
             if self.index[&id].named_by_file() { title = self.markdown_title(&id); }
-            out.push(Entry { id: id.clone(), meta: self.index[&id].clone(), title, icon, body, reminders, links, note: None, top: String::new(), tags, aliases });
+            out.push(Entry { id: id.clone(), meta: self.index[&id].clone(), title, icon, body, props, reminders, links, note: None, top: String::new(), tags, aliases });
         }
         let mut folders: Vec<(&String, &Meta)> = self.index.iter().filter(|(_, m)| m.folder.is_some()).collect();
         folders.sort_by(|a, b| a.0.cmp(b.0));
         for (id, meta) in folders {
-            out.push(Entry { id: id.clone(), meta: meta.clone(), title: meta.folder.clone().unwrap_or_default(), icon: None, body: Default::default(), reminders: vec![], links: vec![], note: None, top: String::new(), tags: vec![], aliases: vec![] });
+            out.push(Entry { id: id.clone(), meta: meta.clone(), title: meta.folder.clone().unwrap_or_default(), icon: None, body: Default::default(), props: None, reminders: vec![], links: vec![], note: None, top: String::new(), tags: vec![], aliases: vec![] });
         }
         let seen: HashSet<&str> = out.iter().map(|e| e.id.as_str()).collect();
         self.parsed.retain(|id, _| seen.contains(id.as_str()));
@@ -3089,6 +3139,8 @@ impl Store {
         // Each page whose links are rewritten keeps what it was as a version (#488).
         let mut kept = false;
         for (k, text, mut doc, was, wiki) in docs {
+            // (an HTML page's links are its own: never rewritten)
+            if self.is_read_only_file(&k) { continue }
             let dir = parent_rel(&self.index[&k].rel).to_string();
             let relinked = doc.map_links(&mut |h| layout::rebase_link(&was, &dir, h, &moved));
             let relinked = (!wiki.is_empty() && crate::markdown::retarget_wiki(&mut doc.blocks, &mut |t| wiki.get(t.trim()).cloned())) | relinked;
@@ -3126,8 +3178,7 @@ impl Store {
         }
         // 数据表's 笔记 cells are paths too, relative to the table's file: they follow a note
         // that moved, and a table that did.
-        #[cfg(not(target_family = "wasm"))]
-        {
+        if crate::table::sqlite::available() {
             let was: HashMap<&str, &str> = old_rel.iter().map(|(old, new)| (new.as_str(), old.as_str())).collect();
             let tables: Vec<String> = self.index.iter().filter(|(_, m)| m.folder.is_none() && !m.local() && m.kind == DocKind::Table).map(|(_, m)| m.rel.clone()).collect();
             for now in tables {
@@ -3447,7 +3498,7 @@ impl Store {
                 // Not downloaded yet: listed by its name, read once it is here.
                 if let Some(ph) = layout::placeholder(&p) { layout::download(&ph); }
                 let title = stem_of(base_name(&m.rel)).to_string();
-                out.push(Entry { id: id.clone(), meta: m.clone(), title, icon: None, body: Default::default(), reminders: vec![], links: vec![], note: None, top: String::new(), tags: vec![], aliases: vec![] });
+                out.push(Entry { id: id.clone(), meta: m.clone(), title, icon: None, body: Default::default(), props: None, reminders: vec![], links: vec![], note: None, top: String::new(), tags: vec![], aliases: vec![] });
                 continue;
             }
             let md = crate::vfs::metadata(&p).ok();
@@ -3466,14 +3517,14 @@ impl Store {
                     let Ok(text) = (if table { Ok(String::new()) } else { crate::vfs::read_to_string(&p) }) else { continue };
                     let doc = if table { Document::default() } else { self.parse_doc(&id, &text).unwrap_or_default() };
                     let body = if table { crate::table::block_text(&self.top_dir, &crate::table::TableRef::new(p.strip_prefix(&self.top_dir).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default())) } else { doc.plain_text() };
-                    let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: body.into(), reminders: doc.reminders(), links: doc.doc_links(), files: self.file_refs(&id, &doc), comments: doc.comments.len(), tags: doc.tags(), aliases: doc.aliases() };
+                    let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: body.into(), props: doc.props.clone().map(Into::into), reminders: doc.reminders(), links: if table { self.table_links(&p) } else { doc.doc_links() }, files: self.file_refs(&id, &doc), comments: doc.comments.len(), tags: doc.tags(), aliases: doc.aliases() };
                     if let Some((t, len)) = stamp { self.parsed.insert(id.clone(), (t, len, parsed.clone())); reparsed = true; }
                     parsed
                 }
             };
-            let Parsed { mut title, icon, body, reminders, links, tags, aliases, .. } = parsed;
+            let Parsed { mut title, icon, body, props, reminders, links, tags, aliases, .. } = parsed;
             if m.named_by_file() { title = self.markdown_title(&id); }
-            out.push(Entry { id, meta: m.clone(), title, icon, body, reminders, links, note: None, top: String::new(), tags, aliases });
+            out.push(Entry { id, meta: m.clone(), title, icon, body, props, reminders, links, note: None, top: String::new(), tags, aliases });
         }
         // Folders in id order: the index is a HashMap, whose order changes every time it is re-read.
         let mut folders: Vec<(&String, &Meta)> = self.index.iter().filter(|(_, m)| m.folder.is_some() && shown(&format!("{}/", m.rel))).collect();
@@ -3482,7 +3533,7 @@ impl Store {
             let p = self.abs(&meta.rel);
             if let Some(f) = crate::vfs::metadata(&p).ok().and_then(|md| crate::file_ids::look(self.inodes.get(id), &meta.rel, &p, &md)) { inodes.insert(id.clone(), f); }
             let title = meta.folder.clone().unwrap_or_default();
-            out.push(Entry { id: id.clone(), meta: meta.clone(), title, icon: None, body: Default::default(), reminders: vec![], links: vec![], note: None, top: String::new(), tags: vec![], aliases: vec![] });
+            out.push(Entry { id: id.clone(), meta: meta.clone(), title, icon: None, body: Default::default(), props: None, reminders: vec![], links: vec![], note: None, top: String::new(), tags: vec![], aliases: vec![] });
         }
         if inodes != self.inodes { self.inodes = inodes; self.inodes_due.set(true); }
         self.save_inodes();
@@ -3602,7 +3653,7 @@ impl Store {
             let Some(d) = docs.remove(&self.path(&id)) else { continue };
             let reminders = d.reminders.into_iter().map(|(expire, notify, should_notify, whole_day)| crate::model::InlineReminder { expire, notify, should_notify, whole_day }).collect();
             let links = d.links.into_iter().map(|(target, block, line)| crate::model::DocLink { target, block, line }).collect();
-            self.parsed.insert(id, (d.modified, d.len, Parsed { title: d.title, icon: d.icon, body: d.body.into(), reminders, links, files: d.files, comments: d.comments, tags: d.tags, aliases: d.aliases }));
+            self.parsed.insert(id, (d.modified, d.len, Parsed { title: d.title, icon: d.icon, body: d.body.into(), props: d.props.map(Into::into), reminders, links, files: d.files, comments: d.comments, tags: d.tags, aliases: d.aliases }));
         }
     }
 
@@ -3613,7 +3664,7 @@ impl Store {
             links: p.links.iter().map(|l| (l.target.clone(), l.block, l.line.clone())).collect(),
             files: p.files.clone(),
             comments: p.comments,
-            tags: p.tags.clone(),
+            props: p.props.as_deref().map(str::to_string), tags: p.tags.clone(),
             aliases: p.aliases.clone(),
         })).collect();
         let path = parsed_cache_path(&self.top_dir, &self.key);
@@ -3701,7 +3752,7 @@ impl Store {
     /// is put back under its budget now, else by the caller once after many (`versions::fit_budget`).
     pub(crate) fn keep_version(&self, id: &str, previous: &str, force: bool, budget: bool) {
         // As a save keeps them: not a 本机文件's, a 数据表 its own way.
-        if self.index.get(id).is_none_or(Meta::local) || self.kind(id) == DocKind::Table { return }
+        if self.index.get(id).is_none_or(Meta::local) || self.kind(id) == DocKind::Table || self.is_read_only_file(id) { return }
         let s = self.settings();
         if !s.keeps_history() { return }
         let ext = if self.is_markdown(id) { "md" } else { "xml" };
@@ -3775,7 +3826,7 @@ impl Store {
 
     /// `save_editor_since`'s merge, when the file changed outside since it was read.
     fn merge_outside(&mut self, id: &str, doc: &Document) -> Result<Option<Meta>> {
-        if self.kind(id) != DocKind::Doc { return Ok(None) }
+        if self.kind(id) != DocKind::Doc || self.is_read_only_file(id) { return Ok(None) }
         let Some(base) = self.loaded.borrow().get(id).cloned() else { return Ok(None) };
         let disk = self.read_doc_text(id)?;
         if base == disk || self.serialize_doc(id, doc, Some(&disk)) == disk { return Ok(None) }
@@ -3896,6 +3947,7 @@ impl Store {
     }
 
     fn write_doc_against(&mut self, id: &str, doc: &Document, disk: Option<String>, overwrite: bool) -> Result<Meta> {
+        anyhow::ensure!(!self.is_read_only_file(id), "{}只能阅读，不能修改", if self.is_html(id) { "HTML 文件" } else { "这个文件" });
         // 评论 say what their anchors cover now (`comments::refresh_quotes`).
         let refreshed;
         let doc = if doc.comments.is_empty() { doc } else { let mut d = doc.clone(); crate::comments::refresh_quotes(&mut d); refreshed = d; &refreshed };
@@ -4044,7 +4096,6 @@ impl Store {
 
     /// A new 数据表 in folder `parent`: a `.sqlite` file named `title`, holding
     /// `base` (`Base::blank_named`, or an imported CSV). Only in the folder layout.
-    #[cfg(not(target_family = "wasm"))]
     pub fn create_table_in(&mut self, title: &str, base: &crate::table::Base, parent: Option<&str>) -> Result<String> {
         anyhow::ensure!(!self.flat, "旧格式的文档库不能新建数据库");
         let id = uuid::Uuid::new_v4().to_string();
@@ -4062,7 +4113,6 @@ impl Store {
     }
 
     /// 创建副本 of a 数据表 (`duplicate`): its file copied under `title` into folder `parent`.
-    #[cfg(not(target_family = "wasm"))]
     pub(super) fn copy_table_in(&mut self, src: &str, title: &str, parent: Option<&str>) -> Result<String> {
         anyhow::ensure!(!self.flat && self.kind(src) == DocKind::Table, "不是数据库");
         let id = uuid::Uuid::new_v4().to_string();
@@ -4082,7 +4132,6 @@ impl Store {
     }
 
     /// 另存副本 of a 数据表's version: the snapshot's file as a new 数据表 named `title`, beside the original.
-    #[cfg(not(target_family = "wasm"))]
     pub fn copy_table_version(&mut self, src: &str, name: &str, title: &str) -> Result<String> {
         anyhow::ensure!(!self.flat && self.kind(src) == DocKind::Table, "不是数据库");
         let bytes = crate::versions::read_bytes(&self.history_base(), src, name, false)?;
@@ -4683,7 +4732,7 @@ impl Store {
         let (bytes, sha, path) = r?;
         let ext = Path::new(&path).extension().map_or("sqlite".into(), |e| e.to_string_lossy().into_owned());
         let tmp = crate::vfs::temp_dir();
-        let base = if cfg!(test) || self.top_dir.starts_with(&tmp) { tmp.join("quiet-md-local") } else { dirs::cache_dir().unwrap_or(tmp).join("quiet-md") };
+        let base = if cfg!(test) || self.top_dir.starts_with(&tmp) { tmp.join("quiet-md-local") } else { crate::app_dirs::cache().unwrap_or(tmp).join("quiet-md") };
         let dir = base.join("versions").join(&crate::sync_base::blob_sha(self.top_dir.to_string_lossy().as_bytes())[..16]);
         if let Ok(rd) = crate::vfs::read_dir(&dir) {
             let day = std::time::Duration::from_secs(86_400);
@@ -4784,9 +4833,9 @@ impl Store {
 
     /// A 数据表's file kept as a version: `force` is 保存当前版本 (no interval;
     /// the same file as the newest version still adds nothing).
-    #[cfg(not(target_family = "wasm"))]
     pub fn snapshot_table(&self, id: &str, force: bool) -> Result<bool> {
         if !self.settings().keeps_history() { return Ok(false) }
+        anyhow::ensure!(crate::table::sqlite::available(), "数据表 isn't available here");
         anyhow::ensure!(self.kind(id) == DocKind::Table, "不是数据库");
         // SQLite writes its file itself, past `vfs`: the object store is told here.
         if self.recording() {
@@ -4808,9 +4857,6 @@ impl Store {
         if force && let (Some(seen), Some(name)) = (seen, &after) { self.tables_kept.borrow_mut().insert(id.to_string(), (seen, name.clone())); }
         Ok(after != before)
     }
-    /// The web build has no 数据表 (no SQLite).
-    #[cfg(target_family = "wasm")]
-    pub fn snapshot_table(&self, _id: &str, _force: bool) -> Result<bool> { anyhow::bail!("数据表 isn't available here") }
 
     /// The text a version's changes are counted on: a 数据表's rows as lines.
     fn version_body(&self, id: &str, name: Option<&str>) -> Result<String> {
@@ -4871,6 +4917,7 @@ impl Store {
     pub fn save_version_now(&self, id: &str) -> Result<bool> {
         if !self.settings().keeps_history() { anyhow::bail!("本机历史版本已关闭（设置 › 通用 › 版本历史）") }
         if self.kind(id) == DocKind::Table { return self.snapshot_table(id, true); }
+        anyhow::ensure!(!self.is_read_only_file(id), "这个文件只能阅读，没有历史版本");
         if self.recording() { return Ok(self.commit_now(id)?.is_some()) }
         let text = crate::vfs::read_to_string(self.path(id))?;
         let ext = if self.is_markdown(id) { "md" } else { "xml" };
@@ -4978,7 +5025,7 @@ impl Store {
     pub fn convert(&mut self, id: &str, markdown: bool) -> Result<()> {
         let _lock = self.begin_write()?;
         let m = self.index.get(id).cloned().ok_or_else(|| anyhow::anyhow!("文档不存在"))?;
-        anyhow::ensure!(!self.flat && m.folder.is_none() && m.kind.is_doc() && !m.local() && !m.rel.is_empty(), "这篇文档不能转换格式");
+        anyhow::ensure!(!self.flat && m.folder.is_none() && m.kind.is_doc() && !m.local() && !m.rel.is_empty() && !m.read_only_file(), "这篇文档不能转换格式");
         if m.markdown == markdown { return Ok(()); }
         // A folder's 正文 is DocxXML (`subdocs::note_shape`): as Markdown it would be a page of its own.
         anyhow::ensure!(!(markdown && subdocs::note_shape(&m)), "文件夹的正文不能转换为 Markdown");
@@ -5687,6 +5734,55 @@ mod tests {
         let back: Attached = serde_json::from_str(&new).unwrap();
         assert_eq!(back.meta().table_nowrap, m.table_nowrap);
         assert_eq!(serde_json::to_string(&back).unwrap(), new);
+    }
+
+    /// #438: an `.html` file in a folder is listed and read as a page, by its file's name, and
+    /// nothing writes it: a save, a version, a conversion refuse; a rename renames the file only;
+    /// the file keeps every byte through all of it. A `pom.xml`-like `.xml` stays out.
+    #[test]
+    fn an_html_file_is_read_and_never_written() {
+        let lib = Lib::new("html-page");
+        let html = "<!doctype html><html><head><title>Spec</title><script>x()</script></head><body><h1>概览</h1><p>正文</p></body></html>";
+        let s = lib.open();
+        crate::vfs::write(lib.0.join("设计.html"), html).unwrap();
+        crate::vfs::write(lib.0.join("pom.xml"), "<project></project>").unwrap();
+        drop(s);
+        let mut s = lib.open();
+        let list = s.list();
+        assert!(!list.iter().any(|e| e.title == "pom"));
+        let e = list.into_iter().find(|e| e.title == "设计").expect("listed by its file's name");
+        assert!(e.meta.html() && e.meta.named_by_file() && s.is_html(&e.id));
+        let id = e.id;
+        let mut d = s.load_for_edit(&id, false).unwrap();
+        assert_eq!((d.title.text.as_str(), d.blocks[0].text.text.as_str(), d.blocks.len()), ("设计", "概览", 2));
+        d.blocks[0].text = crate::model::RichText::plain("改了");
+        assert!(s.save(&id, &d).is_err() && s.save_version_now(&id).is_err() && s.convert(&id, true).is_err());
+        assert_eq!(crate::vfs::read_to_string(lib.0.join("设计.html")).unwrap(), html);
+        s.rename(&id, "说明").unwrap();
+        assert!(!lib.0.join("设计.html").fs_exists());
+        assert_eq!(crate::vfs::read_to_string(lib.0.join("说明.html")).unwrap(), html, "renamed, as it was");
+        assert!(s.versions(&id).is_empty());
+    }
+
+    /// #498: an Obsidian `.base` is listed by its file's name and opens as a page holding the table
+    /// of its folder (the editor reads the views); nothing writes it, a rename renames the file only.
+    #[test]
+    fn an_obsidian_base_is_a_table_page_never_written() {
+        let lib = Lib::new("obsidian-base");
+        let text = "views:\n  - type: table\n    name: 全部\n";
+        let s = lib.open();
+        crate::vfs::write(lib.0.join("书单.base"), text).unwrap();
+        drop(s);
+        let mut s = lib.open();
+        let e = s.list().into_iter().find(|e| e.title == "书单").expect("listed by its file's name");
+        assert!(e.meta.obsidian_base() && e.meta.read_only_file() && !e.meta.html() && e.meta.named_by_file());
+        let id = e.id;
+        let d = s.load_for_edit(&id, false).unwrap();
+        let crate::model::BlockKind::DataTable(t) = &d.blocks[0].kind else { panic!("a table block") };
+        assert_eq!(t.src, "书单.base");
+        assert!(s.save(&id, &d).is_err() && s.save_version_now(&id).is_err() && s.convert(&id, true).is_err());
+        s.rename(&id, "读书").unwrap();
+        assert_eq!(crate::vfs::read_to_string(lib.0.join("读书.base")).unwrap(), text);
     }
 
     /// A Markdown table's column set not to wrap still doesn't after reopening, the file keeping its bytes.
@@ -11049,6 +11145,83 @@ mod tests {
         assert!(s.abs("资料/子夹/乙.xml").fs_is_file() && s.abs("资料/书单.sqlite").fs_is_file());
         s.apply_file_history(&changes, true).unwrap();
         assert!(s.abs("资料 副本/子夹/乙.xml").fs_is_file() && s.abs("资料 副本/书单.sqlite").fs_is_file());
+    }
+
+    /// 从模板新建 (#603): a page's copy fills its placeholders, title first, in the place asked
+    /// for, the template untouched; a folder template copies everything in it, its own name and
+    /// its pages' titles filled too, Markdown staying Markdown.
+    #[test]
+    fn a_template_is_copied_with_its_placeholders_filled() {
+        let lib = Lib::new("templates");
+        let mut s = lib.open();
+        let now = (crate::time::local_to_unix(2026, 12, 11, 9, 30)) as u64;
+        let t = s.create_folder("模板", None).unwrap();
+        let mut d = doc("周报 {{date}}");
+        d.blocks.push(crate::model::Block::text("{{title}} · {{weekday}}"));
+        let weekly = s.create_from_in(&d, Some(&t)).unwrap();
+        let work = s.create_folder("工作", None).unwrap();
+        let made = s.from_template(&weekly, Some(&work), now, true).unwrap();
+        let got = s.load(&made).unwrap();
+        assert_eq!(got.title.text, "周报 2026-12-11");
+        assert_eq!(got.blocks.last().unwrap().text.text, "周报 2026-12-11 · 星期五");
+        assert_eq!(s.index[&made].parent.as_deref(), Some(work.as_str()));
+        assert_eq!(s.load(&weekly).unwrap().title.text, "周报 {{date}}", "the template stays as it was");
+        // a project: a folder of pages
+        let project = s.create_folder("项目 {{date:YYYY-MM}}", Some(&t)).unwrap();
+        s.create_markdown_in(&doc("{{date}} 开工"), "", Some(&project)).unwrap();
+        let p = s.from_template(&project, Some(&work), now, false).unwrap();
+        assert_eq!(s.index[&p].folder.as_deref(), Some("项目 2026-12"));
+        let list = s.list();
+        let page = list.iter().find(|e| e.meta.parent.as_deref() == Some(p.as_str())).unwrap();
+        assert!(page.meta.markdown && page.title == "2026-12-11 开工", "{:?}", page.title);
+        // the templates folder is found by name, what is in it listed; 存为模板 copies into it
+        assert_eq!(s.templates_folder(None).unwrap().as_deref(), Some(t.as_str()));
+        assert_eq!(s.templates(), vec![weekly.clone(), project.clone()], "by name: 周报 before 项目");
+        let saved = s.save_as_template(&made, "Templates").unwrap();
+        assert_eq!(s.index[&saved].parent.as_deref(), Some(t.as_str()));
+        assert_eq!(s.templates().len(), 3);
+    }
+
+    /// 存为模板 in a library without a templates folder makes one, named as asked.
+    #[test]
+    fn saving_a_template_makes_the_folder() {
+        let lib = Lib::new("templates-make");
+        let mut s = lib.open();
+        let a = s.create_from(&doc("会议纪要")).unwrap();
+        assert!(s.templates().is_empty() && s.templates_folder(None).unwrap().is_none());
+        let saved = s.save_as_template(&a, "Templates").unwrap();
+        let t = s.templates_folder(None).unwrap().unwrap();
+        assert_eq!((s.index[&t].folder.as_deref(), s.index[&saved].parent.as_deref()), (Some("Templates"), Some(t.as_str())));
+        assert_eq!(s.load(&saved).unwrap().title.text, "会议纪要");
+    }
+
+    /// A 数据表's 笔记 cells are links to their notes (#504): the note's 反向引用 lists the table,
+    /// a line per record pointing at it (its place, its title), read again once the cell changes.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_tables_note_cells_are_backlinks() {
+        use crate::table::{sqlite, Doc, FieldOpts, FieldType, Value};
+        let lib = Lib::new("table-backlinks");
+        let mut s = lib.open();
+        let f = s.create_folder("资料", None).unwrap();
+        let note = s.create_from_in(&doc("三体"), Some(&f)).unwrap();
+        let other = s.create_from(&doc("其他")).unwrap();
+        let table = s.create_table_in("书单", &crate::table::Base::blank(0), Some(&f)).unwrap();
+        let rel = s.index[&table].rel.clone();
+        let mut d = Doc::new(sqlite::load(&s.abs(&rel)).unwrap());
+        let t = d.base.tables[0].id;
+        let nf = d.add_field(t, None, "读书笔记", FieldType::Note, FieldOpts::default()).unwrap();
+        let title = d.base.tables[0].fields[0].id;
+        let rows: Vec<_> = d.base.tables[0].records.iter().map(|r| r.id).collect();
+        d.set_cells(t, vec![(rows[0], title, Value::Text("三体".into())), (rows[0], nf, Value::Text("三体.xml".into())), (rows[2], nf, Value::Text("三体.xml".into())), (rows[1], nf, Value::Text("../其他.xml".into()))]);
+        sqlite::save(&s.abs(&rel), &d.base, &d.dirty).unwrap();
+        let links = |s: &mut Store| s.list().into_iter().find(|e| e.id == table).unwrap().links.into_iter().map(|l| (l.target, l.block, l.line[0].0.clone())).collect::<Vec<_>>();
+        assert_eq!(links(&mut s), [(note.clone(), 0, "三体".to_string()), (other.clone(), 1, "#2".into()), (note.clone(), 2, "#3".into())]);
+        // the cell emptied: no link left to it
+        d.set_cells(t, vec![(rows[1], nf, Value::Empty)]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sqlite::save(&s.abs(&rel), &d.base, &d.dirty).unwrap();
+        assert!(links(&mut s).iter().all(|l| l.0 == note));
     }
 
     /// A folder's copy links within itself (BATCH_FOLDERS.md「后续」): a mention, a plain link to

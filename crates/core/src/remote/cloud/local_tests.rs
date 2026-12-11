@@ -680,6 +680,98 @@ fn a_folder_of_its_own_borrows_nothing() {
     assert!(!root.join(".assets").exists());
 }
 
+// ------------------------------------------------------------ a server of one's own (cloud-self-host.md)
+
+#[test]
+fn connection_links_are_read_every_way_they_come() {
+    let key = "qk_abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstu";
+    let want = Connection { base: "https://quiet-sync.han.workers.dev".into(), secret: key.into() };
+    for s in [
+        format!("https://quiet-sync.han.workers.dev/pair#{key}"),
+        format!("  https://Quiet-Sync.han.workers.dev/pair/#{key}\n"),
+        format!("quiet-sync.han.workers.dev/pair#{key}"),
+        format!("https://quiet-sync.han.workers.dev {key}"),
+        want.app_link(),
+    ] { assert_eq!(Connection::parse(&s), Some(want.clone()), "{s}"); }
+    assert_eq!(Connection::parse(&want.link()), Some(want.clone()));
+    assert!(want.app_link().starts_with("quietmd://open?view=sync&connect=https%3A%2F%2F"));
+    assert_eq!(Connection::parse("http://localhost:8787/pair#qk_local_dev_key_000000").map(|c| c.base), Some("http://localhost:8787".into()));
+    for bad in ["http://evil.example/pair#qk_aaaaaaaaaaaaaaaaaaaa", "https://x.example/pair#short", "https://x.example/pair#qk_aaaaaaaa<script>aaaaaaa", "javascript:alert(1)#qk_aaaaaaaaaaaaaaaaaaaa", "https://x.example", "", "a b c"] {
+        assert_eq!(Connection::parse(bad), None, "{bad}");
+    }
+    // Never printed whole in logs.
+    assert!(!format!("{want:?}").contains(key));
+}
+
+#[test]
+fn a_device_connects_with_the_key_and_another_with_a_pairing_code() {
+    let cloud = Arc::new(FakeCloud::self_hosted("qk_the_server_key_000000000000"));
+    let data = temp("self-a");
+    let a = Home::at(&data, BASE);
+    let c = Connection::parse(&format!("{BASE}/pair#qk_the_server_key_000000000000")).unwrap();
+    let user = connect_in(&a, cloud.clone(), &c, "macos").unwrap();
+    assert_eq!(user.plan, "self");
+    assert!(a.token().is_some());
+    // A wrong key is refused and keeps nothing.
+    let b = Home::at(&temp("self-b"), BASE);
+    let wrong = Connection { base: BASE.into(), secret: "qk_not_it_0000000000000000".into() };
+    assert!(matches!(connect_in(&b, cloud.clone(), &wrong, "macos"), Err(Error::Auth(_))));
+    assert!(b.token().is_none());
+    // The first device makes a code; the second connects with it, once.
+    let code = a.api(cloud.clone(), "macos").pair_code().unwrap();
+    let pc = Connection::parse(&code.link).unwrap();
+    assert_eq!(pc.secret, code.code);
+    connect_in(&b, cloud.clone(), &Connection { base: BASE.into(), secret: code.code.clone() }, "ios").unwrap();
+    let c3 = Home::at(&temp("self-c"), BASE);
+    assert!(connect_in(&c3, cloud.clone(), &Connection { base: BASE.into(), secret: code.code }, "ios").is_err());
+    // A new key: the old link stops working, connected devices stay.
+    let k = a.api(cloud.clone(), "macos").rotate_key().unwrap();
+    assert!(connect_in(&c3, cloud.clone(), &c, "ios").is_err());
+    connect_in(&c3, cloud.clone(), &Connection { base: BASE.into(), secret: k.key }, "ios").unwrap();
+    assert!(b.api(cloud.clone(), "ios").me().is_ok());
+    // Quiet's own service isn't one to connect to with a key.
+    let official = Arc::new(FakeCloud::new());
+    assert!(connect_in(&Home::at(&temp("self-d"), BASE), official, &c, "macos").is_err());
+}
+
+#[test]
+fn two_devices_sync_through_a_server_of_their_own() {
+    let cloud = Arc::new(FakeCloud::self_hosted("qk_the_server_key_000000000000"));
+    let c = Connection { base: BASE.into(), secret: "qk_the_server_key_000000000000".into() };
+    let pc = |name: &str| {
+        let p = Pc { home: Home::at(&temp(&format!("{name}-home")), BASE), cloud: cloud.clone(), root: temp(name), name: name.into(), id: format!("id-{name}") };
+        connect_in(&p.home, cloud.clone(), &c, "macos").unwrap();
+        p
+    };
+    let (a, b) = (pc("a"), pc("b"));
+    a.write("note.md", "hello from a");
+    let lib = a.on(None).library;
+    assert!(synced(&a.state()));
+    b.on(Some(&lib));
+    assert!(synced(&b.state()));
+    assert_eq!(b.files().get("note.md").map(String::as_str), Some("hello from a"));
+    b.write("note.md", "edited on b");
+    assert!(synced(&b.state()));
+    assert!(synced(&a.state()));
+    assert_eq!(a.files().get("note.md").map(String::as_str), Some("edited on b"));
+}
+
+#[test]
+fn the_server_chosen_is_kept_per_device() {
+    let data = temp("chosen");
+    assert_eq!(selected(&data), None);
+    select(&data, Some("https://quiet-sync.han.workers.dev/")).unwrap();
+    assert_eq!(selected(&data).as_deref(), Some("https://quiet-sync.han.workers.dev"));
+    select(&data, None).unwrap();
+    select(&data, None).unwrap();
+    assert_eq!(selected(&data), None);
+    // Back on Quiet's service, the own one is remembered to go back to.
+    assert_eq!(last_own(&data).as_deref(), Some("https://quiet-sync.han.workers.dev"));
+    assert!(is_official("https://api.quiet.md") && is_official("https://staging.api.quiet.md") && !is_official("https://quiet-sync.han.workers.dev"));
+    assert!(Home::at(&data, "https://quiet-sync.han.workers.dev").self_hosted());
+}
+
+
 // ------------------------------------------------------------ live plans and pausing (0.2.4)
 
 /// A first upload's plan follows the folder (a Windows report, 0.2.3: notes removed while it
@@ -1267,7 +1359,6 @@ fn an_encrypted_folder_syncs_between_two_computers() {
     let (a, b) = (Pc::new(&cloud, "Mac"), Pc::new(&cloud, "PC"));
     assert!(a.home.unlocked(&a.api()).unwrap().is_none(), "no keys before they are set up");
     let (u, rk) = setup(&a.api(), DeviceKeys::generate(&a.id), "Mac").unwrap();
-    a.home.set_device_keys(&u.device).unwrap();
     let u = a.home.keep_unlocked(u);
     let (lib, _) = a.api().create_encrypted(&u.lock().unwrap(), "机密笔记").unwrap();
     a.home.update(|c| c.encrypted.insert(lib.id.clone())).unwrap();
@@ -1282,7 +1373,6 @@ fn an_encrypted_folder_syncs_between_two_computers() {
     assert!(b.home.is_encrypted(&lib.id), "joining an encrypted library marks it");
     assert!(matches!(b.sync(), Err(Error::Locked(m)) if m == LOCKED));
     let ub = recover(&b.api(), &rk, DeviceKeys::generate(&b.id), "PC").unwrap();
-    b.home.set_device_keys(&ub.device).unwrap();
     b.home.keep_unlocked(ub);
     assert!(synced(&b.state()), "{:?}", b.state());
     assert_eq!(a.files(), b.files());
@@ -1319,10 +1409,8 @@ fn a_plaintext_folder_is_encrypted_and_the_other_computer_goes_on() {
     b.on(Some(&format!("+{lib}")));
     assert!(synced(&b.state()));
     let (u, rk) = setup(&a.api(), DeviceKeys::generate(&a.id), "Mac").unwrap();
-    a.home.set_device_keys(&u.device).unwrap();
     a.home.keep_unlocked(u);
     let ub = recover(&b.api(), &rk, DeviceKeys::generate(&b.id), "PC").unwrap();
-    b.home.set_device_keys(&ub.device).unwrap();
     b.home.keep_unlocked(ub);
 
     let before = a.api().log(&lib, 100).unwrap().commits.len();
@@ -1348,17 +1436,19 @@ fn a_plaintext_folder_is_encrypted_and_the_other_computer_goes_on() {
     assert_eq!(a.files()["计划/b.md"], "from PC");
 }
 
-/// iCloud Keychain / Block Store as the tests see them: one copy per service address.
+/// iCloud Keychain / Block Store as the tests see them: one copy per service address and account.
 struct MapEscrow(std::sync::Mutex<BTreeMap<String, String>>);
 impl Escrow for MapEscrow {
-    fn get(&self, service: &str) -> Option<String> { self.0.lock().unwrap().get(service).cloned() }
-    fn put(&self, service: &str, text: &str) -> bool { self.0.lock().unwrap().insert(service.into(), text.into()); true }
+    fn get(&self, service: &str, account: &str) -> Option<String> { self.0.lock().unwrap().get(&format!("{service} {account}")).cloned() }
+    fn put(&self, service: &str, account: &str, text: &str) -> bool { self.0.lock().unwrap().insert(format!("{service} {account}"), text.into()); true }
 }
 
 /// Nothing asked of the person (cloud-e2ee.md §6.1–6.3, user 2026-12-10): with the service at
 /// `default`, the first computer sets the keys up by itself and its new folder is encrypted; a
-/// second device on the same Apple ID gets them from the system's sync; a third without it asks,
-/// and a tap of 允许 (with the four digits) on the first lets it in, the recovery words coming along.
+/// second device on the same Apple ID gets them from the system's sync (through the escrow key,
+/// which the others then see it came by); a third without it asks, and a tap of 允许 (with the four
+/// digits) on the first lets it in. No device keeps a recovery key; 导出恢复码 makes a new one,
+/// and the one before stops working.
 #[test]
 fn keys_come_with_nothing_asked() {
     use crate::remote::cloud::e2ee::account::{self as acc, PairUi};
@@ -1380,7 +1470,9 @@ fn keys_come_with_nothing_asked() {
     assert!(synced(&a.state()), "{:?}", a.state());
     assert!(a.home.escrowed());
 
-    assert_eq!(b.home.ensure_keys(&b.api(), &dev(&b)).unwrap(), Keys::Ready, "the system's sync brought the recovery key");
+    assert_eq!(b.home.ensure_keys(&b.api(), &dev(&b)).unwrap(), Keys::Ready, "the system's sync brought the escrow key");
+    a.home.refresh_keys(&a.api()).unwrap();
+    assert_eq!(a.home.unlocked(&a.api()).unwrap().unwrap().lock().unwrap().members.devices[&b.id].via, "escrow", "the others see how it came in");
     b.on(Some(&format!("+{lib}")));
     assert!(synced(&b.state()), "{:?}", b.state());
     assert_eq!(b.files()["计划.md"], "只给自己看-91ac");
@@ -1403,12 +1495,139 @@ fn keys_come_with_nothing_asked() {
     let uc = asking.join().unwrap().unwrap();
     assert_eq!(added, c.id);
     assert_eq!(*aui.0.lock().unwrap(), *cui.0.lock().unwrap(), "both screens showed the same digits");
-    c.home.set_device_keys(&uc.device).unwrap();
     c.home.keep_unlocked(uc);
-    assert_eq!(c.home.recovery_words(false), a.home.recovery_words(false), "the recovery words came along");
+    // 导出恢复码: a new code each time, the one before refused.
+    let first = a.home.new_recovery_words(&a.api(), false).unwrap();
+    let second = c.home.new_recovery_words(&c.api(), true).unwrap();
+    assert_ne!(first, second);
+    let d = at("Spare", "https://escrow-d.fake.test");
+    assert!(acc::recover(&d.api(), &crate::remote::cloud::e2ee::recovery::RecoveryKey::parse(&first).unwrap(), acc::DeviceKeys::generate("id-Spare"), "Spare").is_err(), "the code before stops working");
+    assert!(acc::recover(&d.api(), &crate::remote::cloud::e2ee::recovery::RecoveryKey::parse(&second).unwrap(), acc::DeviceKeys::generate("id-Spare"), "Spare").is_ok());
     c.on(Some(&format!("+{lib}")));
     assert!(synced(&c.state()), "{:?}", c.state());
     assert_eq!(c.files()["计划.md"], "只给自己看-91ac");
+}
+
+/// The browser's 允许 (`Asking`): stepped, never blocking, the same messages and checks as
+/// `request`. Allowed, both screens show the same digits and the keys open the folder; the other
+/// device's `no:` ends it here; a reveal changed on the way doesn't match the commitment, and the
+/// holder shares nothing.
+#[test]
+fn a_request_asked_step_by_step() {
+    use crate::remote::cloud::e2ee::account::{self as acc, Asked, Asking, KeyService, PairUi};
+    use crate::remote::cloud::api::{BoxAt, KeyBox, LibraryKey};
+    use crate::remote::cloud::e2ee::Result as R;
+    set_escrow(Box::new(MapEscrow(Default::default())));
+    let cloud = Arc::new(FakeCloud::new());
+    cloud.set_e2ee("default");
+    let at = |name: &str| {
+        let pc = Pc { home: Home::at(&temp(&format!("{name}-home")), &format!("https://step-{name}.fake.test")), cloud: cloud.clone(), root: temp(name), name: name.into(), id: format!("id-{name}") };
+        sign_in(&pc.home, cloud.clone(), "fake:s@example.com", "macos").unwrap();
+        pc
+    };
+    let (a, w) = (at("StepMac"), at("StepWeb"));
+    let dev = |p: &Pc| Device { id: p.id.clone(), name: p.name.clone() };
+    assert_eq!(a.home.ensure_keys(&a.api(), &dev(&a)).unwrap(), Keys::Ready);
+    assert_eq!(w.home.ensure_keys(&w.api(), &dev(&w)).unwrap(), Keys::NeedsDevice);
+    a.write("计划.md", "网页也能看-3f2e");
+    let lib = a.on(None).library;
+    assert!(synced(&a.state()), "{:?}", a.state());
+    struct Say(std::sync::Mutex<Option<String>>);
+    impl PairUi for Say {
+        fn show(&self, _: &str) {}
+        fn confirm(&self, digits: &str) -> bool { *self.0.lock().unwrap() = Some(digits.into()); true }
+    }
+    let request = || loop { if let Some(id) = a.home.join_requests(&a.api()).into_iter().next() { break id } std::thread::sleep(std::time::Duration::from_millis(20)) };
+    let holder = |id: String| {
+        let (api, home) = (a.api(), Home::at(&a.home.data, &a.home.base));
+        std::thread::spawn(move || {
+            let ui = Say(Default::default());
+            let u = home.unlocked(&api).unwrap().unwrap();
+            let r = acc::allow(&api, &mut u.lock().unwrap(), &id, &ui);
+            (r.map_err(|e| e.0), ui.0.lock().unwrap().clone())
+        })
+    };
+    let run = |svc: &dyn KeyService, ask: &mut Asking| -> std::result::Result<(acc::Unlocked, String), String> {
+        let mut shown = String::new();
+        loop {
+            match ask.step(svc).map_err(|e| e.0)? {
+                Asked::Digits(d) => { shown = d; ask.confirm(svc, true).map_err(|e| e.0)? }
+                Asked::Waiting => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Asked::Done(u) => return Ok((u, shown)),
+            }
+        }
+    };
+
+    // The other device says no: the next step ends it, and the keys stay where they were.
+    let mut ask = Asking::start(&w.api(), acc::DeviceKeys::generate(&w.id), &w.name).unwrap();
+    assert_eq!(request(), ask.id());
+    a.api().pair_post(ask.id(), "h:no:").unwrap();
+    let err = run(&w.api(), &mut ask).err().unwrap();
+    assert!(err.contains("stopped"), "{err}");
+    assert!(ask.step(&w.api()).is_err(), "over once refused");
+
+    // A reveal changed on the way (the service in the middle): the holder sees it isn't the key
+    // committed to and stops before any digits; this side's request ends too.
+    /// The service in the middle: changes this side's reveal on the way out (`true`), or cuts the holder's key short on the way in.
+    struct Tamper(Api, bool);
+    impl KeyService for Tamper {
+        fn key_log(&self, after: u64) -> R<Vec<(u64, String)>> { self.0.key_log(after) }
+        fn append_key(&self, seq: u64, body: &str) -> R<()> { self.0.append_key(seq, body) }
+        fn key_boxes(&self) -> R<Vec<KeyBox>> { self.0.key_boxes() }
+        fn put_key_boxes(&self, put: &[KeyBox], remove: &[BoxAt]) -> R<()> { self.0.put_key_boxes(put, remove) }
+        fn library_keys(&self, library: &str) -> R<Vec<LibraryKey>> { self.0.library_keys(library) }
+        fn put_library_keys(&self, library: &str, keys: &[LibraryKey]) -> R<()> { self.0.put_library_keys(library, keys) }
+        fn pair_open(&self) -> R<String> { self.0.pair_open() }
+        fn pair_list(&self) -> R<Vec<String>> { self.0.pair_list() }
+        fn pair_post(&self, id: &str, body: &str) -> R<()> {
+            let Some(r) = body.strip_prefix("n:reveal:").filter(|_| self.1) else { return self.0.pair_post(id, body) };
+            let mut n = crate::remote::cloud::e2ee::b64::dec(r).unwrap();
+            n[0] ^= 1;
+            self.0.pair_post(id, &format!("n:reveal:{}", crate::remote::cloud::e2ee::b64::enc(&n)))
+        }
+        fn pair_read(&self, id: &str, after: u64) -> R<Vec<(u64, String)>> {
+            let b64 = crate::remote::cloud::e2ee::b64::enc;
+            Ok(self.0.pair_read(id, after)?.into_iter().map(|(n, b)| match b.strip_prefix("h:key:").filter(|_| !self.1) {
+                Some(k) => (n, format!("h:key:{}", b64(&crate::remote::cloud::e2ee::b64::dec(k).unwrap()[..16]))),
+                None => (n, b),
+            }).collect())
+        }
+        fn pair_close(&self, id: &str) -> R<()> { self.0.pair_close(id) }
+        fn encrypted_libraries(&self) -> R<Vec<String>> { self.0.encrypted_libraries() }
+    }
+    let t = Tamper(w.api(), true);
+    let mut ask = Asking::start(&t, acc::DeviceKeys::generate(&w.id), &w.name).unwrap();
+    let h = holder(request());
+    let err = run(&t, &mut ask).err().unwrap();
+    let (held, digits) = h.join().unwrap();
+    assert!(held.as_ref().is_err_and(|e| e.contains("committed to")), "{held:?}");
+    assert_eq!(digits, None, "no digits shown on the holder");
+    assert!(err.contains("no such pairing") || err.contains("stopped"), "{err}");
+    assert!(!a.home.unlocked(&a.api()).unwrap().unwrap().lock().unwrap().members.devices.contains_key(&w.id), "not on the list");
+
+    // The holder's key cut short on the way: the reveal fails here, and the holder hears it at once
+    // (a no), not after the pairing's ten minutes.
+    let t = Tamper(w.api(), false);
+    let mut ask = Asking::start(&t, acc::DeviceKeys::generate(&w.id), &w.name).unwrap();
+    let h = holder(request());
+    let begun = std::time::Instant::now();
+    assert!(run(&t, &mut ask).is_err());
+    let (held, digits) = h.join().unwrap();
+    assert!(held.as_ref().is_err_and(|e| e.contains("stopped") || e.contains("no such pairing")), "{held:?}");
+    assert!(begun.elapsed() < std::time::Duration::from_secs(30), "the holder heard at once");
+    assert_eq!(digits, None);
+
+    // Allowed: the same digits on both, and the keys open the folder.
+    let mut ask = Asking::start(&w.api(), acc::DeviceKeys::generate(&w.id), &w.name).unwrap();
+    let h = holder(request());
+    let (u, shown) = run(&w.api(), &mut ask).unwrap();
+    let (added, theirs) = h.join().unwrap();
+    assert_eq!(added.unwrap(), w.id);
+    assert_eq!(Some(shown), theirs, "both screens showed the same digits");
+    w.home.keep_unlocked(u);
+    w.on(Some(&format!("+{lib}")));
+    assert!(synced(&w.state()), "{:?}", w.state());
+    assert_eq!(w.files()["计划.md"], "网页也能看-3f2e");
 }
 
 /// Under `default`, a plaintext folder is due to be encrypted once this device has the keys; not before, and not after.
@@ -1428,4 +1647,79 @@ fn a_plaintext_folder_is_due_for_encryption_under_default() {
     encrypt_folder(&a.run(), &a.link(), "Notes", &|_, _| {}).unwrap();
     assert!(!migration_due(&a.home, &a.api(), &a.link()));
     assert!(synced(&a.state()));
+}
+
+/// Once this device has the account's keys, the service can't turn end-to-end encryption off
+/// (cloud-sec-review 2026-12-10, finding 3): it says `off`, or nothing, and a folder joined to a
+/// plaintext library (an empty one, here) is still encrypted before any of it goes up.
+#[test]
+fn a_device_with_keys_never_uploads_plaintext() {
+    let cloud = Arc::new(FakeCloud::new());
+    cloud.set_e2ee("default");
+    let a = Pc::new(&cloud, "Mac");
+    assert_eq!(a.home.ensure_keys(&a.api(), &Device { id: a.id.clone(), name: a.name.clone() }).unwrap(), Keys::Ready);
+    cloud.set_e2ee("off");
+    let a = Pc { home: Home::at(&a.home.data, BASE), ..a };
+    assert_eq!(a.home.e2ee_mode(&a.api()), "default", "the keys keep it on");
+    let lib = a.api().create("看起来是明文的空库").unwrap();
+    a.write("秘密.md", "不该明文上传-5d2e");
+    a.on(Some(&format!("+{}", lib.id)));
+    assert!(synced(&a.state()), "{:?}", a.state());
+    assert!(a.home.is_encrypted(&lib.id));
+    assert!(a.api().libraries().unwrap().into_iter().find(|l| l.id == lib.id).unwrap().encrypted());
+    let stored = cloud.stored();
+    for s in ["不该明文上传-5d2e", "秘密"] { assert!(!stored.windows(s.len()).any(|w| w == s.as_bytes()), "{s} is on the service") }
+}
+
+/// A service passing an encrypted library off as plaintext to a device joining it: the library's
+/// keys give it away, so the device syncs it encrypted and never starts encrypting it over again.
+#[test]
+fn an_encrypted_library_passed_off_as_plaintext_stays_encrypted() {
+    let cloud = Arc::new(FakeCloud::new());
+    cloud.set_e2ee("default");
+    let a = Pc::new(&cloud, "Mac");
+    assert_eq!(a.home.ensure_keys(&a.api(), &Device { id: a.id.clone(), name: a.name.clone() }).unwrap(), Keys::Ready);
+    let lib = a.api().create("Notes").unwrap();
+    a.write("a.md", "加密的-91c4");
+    a.on(Some(&format!("+{}", lib.id)));
+    assert!(synced(&a.state()) && a.home.is_encrypted(&lib.id));
+    let commits = a.api().libraries().unwrap().into_iter().find(|l| l.id == lib.id).unwrap().head;
+    // Another folder on this device joins it, the service now saying it is plaintext.
+    a.home.update(|c| c.encrypted.remove(&lib.id)).unwrap();
+    cloud.hide_enc(true);
+    let root = temp("joined-lied-to");
+    let link = turn_on(&a.home, &a.api(), "j", &root, "Notes", Some(&lib.id)).unwrap();
+    let r = sync_folder(&a.run(), &link, &|| false, &|_, _, _, _| {});
+    assert!(synced(&folder_state(&SyncState::Off, &r)), "{r:?}");
+    assert!(a.home.is_encrypted(&lib.id));
+    assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), "加密的-91c4");
+    assert_eq!(a.api().libraries().unwrap().into_iter().find(|l| l.id == lib.id).unwrap().head, commits, "not encrypted over again");
+}
+
+/// Keys kept without the log entry they were checked against (a reinstall that kept the Keychain):
+/// not trusted to unlock (finding 4); the device is let in again like a new one.
+#[test]
+fn keys_without_their_anchor_dont_unlock() {
+    let cloud = Arc::new(FakeCloud::new());
+    cloud.set_e2ee("default");
+    // A service address of its own: the escrow (one for every test, once one sets it) holds no copy from another test's account.
+    const AT: &str = "https://anchor.fake.test";
+    let a = Pc { home: Home::at(&temp("Anchor-home"), AT), cloud: cloud.clone(), root: temp("Anchor"), name: "Mac".into(), id: "id-Anchor".into() };
+    sign_in(&a.home, cloud.clone(), "fake:a@example.com", "macos").unwrap();
+    let dev = Device { id: a.id.clone(), name: a.name.clone() };
+    assert_eq!(a.home.ensure_keys(&a.api(), &dev).unwrap(), Keys::Ready);
+    let dk = a.home.device_keys().unwrap();
+    // The anchor gone, the keys still there.
+    a.home.keep(&KeptKeys { device: dk.encode().to_string(), trusted: None }).unwrap();
+    let a = Pc { home: Home::at(&a.home.data, AT), ..a };
+    assert!(matches!(a.home.unlocked(&a.api()), Err(Error::Locked(m)) if m == LOST));
+    // Let in again (restored from the escrow, where a test before put one, or waiting for 允许), never set up anew or unlocked with the old keys.
+    let k = a.home.ensure_keys(&a.api(), &dev).unwrap();
+    assert!(k == Keys::NeedsDevice || k == Keys::Ready, "{k:?}");
+    assert!(a.home.device_keys().is_none_or(|n| n.sign_hex() != dk.sign_hex()), "the old keys aren't used");
+    assert_eq!(cloud_log_genesis_count(&a), 1, "not set up a second time");
+}
+
+fn cloud_log_genesis_count(pc: &Pc) -> usize {
+    crate::remote::cloud::e2ee::account::KeyService::key_log(&pc.api(), 0).unwrap().iter().filter(|(_, b)| b.contains("genesis")).count()
 }

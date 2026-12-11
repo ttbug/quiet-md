@@ -6,7 +6,9 @@
 //! needs is stored, the space limit — and can play the network going away,
 //! errors, and another device moving the head first.
 //!
-//! Sign in with `id_token` `fake:<email>`.
+//! Sign in with `id_token` `fake:<email>`. [`FakeCloud::self_hosted`] plays a
+//! server on someone's own Cloudflare (cloud-self-host.md): no Google, one
+//! user, devices paired with its key or a one-time code.
 
 use super::api::{self, ChangedFile, Changes, ChangesFrom, ErrorBody, Head, Libraries, Library, Log, LogEntry, Me, MoveHead, NewLibrary, Push, RenameLibrary, Shas, SignedIn, User};
 use super::e2ee;
@@ -16,6 +18,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 type Hook = Box<dyn FnOnce() + Send>;
+
+/// User ids unique across every fake cloud in a run: what is kept per account outside the cloud (the
+/// test escrow, one for the whole run once a test sets it) never mixes two tests' accounts.
+static NEXT_USER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Default)]
 pub struct FakeCloud {
@@ -42,13 +48,23 @@ struct Inner {
     next_id: u64,
     /// Plays a service from before `/commit` and `/changes` (`no route`).
     legacy: bool,
+    /// A self-hosted server's key; pairing codes not yet used.
+    key: Option<String>,
+    codes: Vec<String>,
+    /// Lists every library as plaintext (a service lying to a device joining an encrypted one).
+    hide_enc: bool,
     /// End-to-end encryption's keys (cloud-e2ee.md §7): each account's device log and root key
     /// boxes, each library's key boxes, the pairing mailboxes (id → account, messages).
     key_log: HashMap<String, Vec<String>>,
     key_boxes: HashMap<String, BTreeMap<(u32, String), String>>,
     library_keys: HashMap<String, BTreeMap<u32, String>>,
-    pairs: BTreeMap<String, (String, Vec<String>)>,
+    pairs: BTreeMap<String, Pair>,
 }
+
+/// A pairing mailbox, as keys.ts keeps it: between the session that opened it and the first other
+/// session to write, each in one role (`h:` or `n:`).
+#[derive(Default)]
+struct Pair { user: String, messages: Vec<String>, owner: String, owner_role: Option<String>, peer: Option<String>, peer_role: Option<String> }
 
 struct Lib {
     user: String,
@@ -67,6 +83,8 @@ struct Lib {
 impl FakeCloud {
     pub fn new() -> Self { let f = FakeCloud::default(); f.inner.lock().unwrap().quota = api::QUOTA_BYTES; f }
 
+    /// A self-hosted server with key `key`.
+    pub fn self_hosted(key: &str) -> Self { let f = FakeCloud::new(); f.inner.lock().unwrap().key = Some(key.into()); f }
     /// The service's end-to-end encryption mode (`opt-in`, `default`).
     pub fn set_e2ee(&self, mode: &str) { self.inner.lock().unwrap().e2ee = Some(mode.into()) }
 
@@ -87,6 +105,10 @@ impl FakeCloud {
 
     /// Answers `/commit` and `/changes` as a service from before them does.
     pub fn set_legacy(&self, legacy: bool) { self.inner.lock().unwrap().legacy = legacy }
+    pub fn hide_enc(&self, hide: bool) { self.inner.lock().unwrap().hide_enc = hide }
+
+    /// The email of the account `token` is signed in to.
+    pub fn inner_email(&self, token: &str) -> String { let i = self.inner.lock().unwrap(); i.users[&i.sessions[token]].email.clone() }
 
     /// The requests so far, as (method, path).
     pub fn requests(&self) -> Vec<(String, String)> { self.inner.lock().unwrap().requests.clone() }
@@ -202,7 +224,7 @@ impl Inner {
         let user = match self.users.values().find(|u| u.email == email) {
             Some(u) => u.clone(),
             None => {
-                let u = User { id: format!("u{}", self.users.len() + 1), email: email.into(), name: email.split('@').next().unwrap_or(email).into(), picture: None, plan: "beta".into() };
+                let u = User { id: format!("u{}", NEXT_USER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)), email: email.into(), name: email.split('@').next().unwrap_or(email).into(), picture: None, plan: "beta".into() };
                 self.users.insert(u.id.clone(), u.clone());
                 u
             }
@@ -231,7 +253,7 @@ impl Inner {
 
     fn library(&self, id: &str) -> Library {
         let l = &self.libraries[id];
-        Library { id: id.into(), name: l.name.clone(), format: l.format, head: l.head.clone(), created: l.created, updated: l.updated, bytes: 0, files: 0, enc: l.enc.clone(), meta: l.meta.clone(), plaintext_purged: None }
+        Library { id: id.into(), name: l.name.clone(), format: l.format, head: l.head.clone(), created: l.created, updated: l.updated, bytes: 0, files: 0, enc: if self.hide_enc { None } else { l.enc.clone() }, meta: l.meta.clone(), plaintext_purged: None }
     }
 
     fn used(&self, user: &str) -> u64 { self.objects.iter().filter(|((u, _), _)| u == user).map(|(_, (_, b))| b.len() as u64).sum() }
@@ -240,12 +262,24 @@ impl Inner {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let m = req.method.as_str();
+        let own = self.key.is_some();
         if parts == ["v1", "status"] {
-            return ok(&api::Status { ok: true, protocol: api::PROTOCOL, min_protocol: 1, min_app: None, message: None, e2ee: self.e2ee.clone() });
+            let server = own.then(|| api::ServerInfo { version: "fake".into(), storage: "do".into(), region: "auto".into(), key: "set".into(), quota: self.quota });
+            return ok(&api::Status { ok: true, protocol: api::PROTOCOL, min_protocol: 1, min_app: None, message: None, mode: own.then(|| "selfhost".into()), server, e2ee: self.e2ee.clone() });
         }
         match header(req, api::H_PROTOCOL).and_then(|v| v.parse::<u32>().ok()) {
             Some(p) if p >= 1 => {}
             _ => return Err((426, "upgrade_required", "send Quiet-Protocol".into())),
+        }
+        if own && (parts.get(2) == Some(&"google") || parts.get(2) == Some(&"apple")) { return Err((404, "not_found", "this server has no accounts".into())) }
+        if own && m == "POST" && parts == ["v1", "auth", "pair"] {
+            let b: api::PairSignIn = body(req)?;
+            let known = Some(&b.secret) == self.key.as_ref() || self.codes.contains(&b.secret);
+            if !known { return Err((401, "unauthorized", "that isn't this server's key".into())) }
+            self.codes.retain(|c| *c != b.secret);
+            let (token, mut user) = self.sign_in("");
+            user.plan = "self".into();
+            return ok(&SignedIn { token, user });
         }
         if m == "POST" && parts == ["v1", "auth", "google"] {
             let b: api::GoogleSignIn = body(req)?;
@@ -278,6 +312,18 @@ impl Inner {
         let Some(user) = self.sessions.get(token).cloned() else { return Err((401, "unauthorized", "sign in".into())) };
         match (m, parts.as_slice()) {
             ("POST", ["v1", "auth", "logout"]) => { self.sessions.remove(token); ok(&serde_json::json!({})) }
+            ("POST", ["v1", "pair"]) if own => {
+                self.next_id += 1;
+                let code = format!("qp_fake{:019}", self.next_id);
+                self.codes.push(code.clone());
+                ok(&api::PairCode { link: format!("https://fake.test/pair#{code}"), code, expires: super::client::now() + 600_000 })
+            }
+            ("POST", ["v1", "selfhost", "key"]) if own => {
+                self.next_id += 1;
+                let key = format!("qk_fake{:045}", self.next_id);
+                self.key = Some(key.clone());
+                ok(&api::NewKey { link: format!("https://fake.test/pair#{key}"), key })
+            }
             ("GET", ["v1", "me"]) => {
                 let used = self.used(&user);
                 ok(&Me {
@@ -318,23 +364,42 @@ impl Inner {
                 for x in b.remove { m.remove(&(x.epoch, x.recipient)); }
                 ok(&self.boxes_of(&user))
             }
-            ("GET", ["v1", "keys", "pair"]) => ok(&api::PairBoxes { pairings: self.pairs.iter().rev().filter(|(_, (u, _))| *u == user).map(|(id, _)| api::PairBox { id: id.clone(), expires: 0 }).collect() }),
+            ("GET", ["v1", "keys", "pair"]) => ok(&api::PairBoxes { pairings: self.pairs.iter().rev().filter(|(_, p)| p.user == user).map(|(id, _)| api::PairBox { id: id.clone(), expires: 0 }).collect() }),
             ("POST", ["v1", "keys", "pair"]) => {
                 self.next_id += 1;
                 let id = format!("p_{:08}", self.next_id);
-                self.pairs.insert(id.clone(), (user.clone(), vec![]));
+                self.pairs.insert(id.clone(), Pair { user: user.clone(), owner: token.to_string(), ..Default::default() });
                 ok(&api::PairBox { id, expires: 0 })
             }
             (m @ ("PUT" | "GET" | "DELETE"), ["v1", "keys", "pair", id]) => {
                 let id = id.to_string();
-                if !self.pairs.get(&id).is_some_and(|(u, _)| *u == user) { return Err((404, "not_found", "no such pairing".into())) }
+                if !self.pairs.get(&id).is_some_and(|p| p.user == user) { return Err((404, "not_found", "no such pairing".into())) }
                 match m {
-                    "PUT" => { let b: serde_json::Value = body(req)?; self.pairs.get_mut(&id).unwrap().1.push(b["body"].as_str().unwrap_or("").into()); ok(&api::PairMessages::default()) }
+                    "PUT" => {
+                        let b: serde_json::Value = body(req)?;
+                        let msg = b["body"].as_str().unwrap_or("").to_string();
+                        let role = msg.get(..2).filter(|r| *r == "h:" || *r == "n:").ok_or((400, "bad_request", "role".to_string()))?.to_string();
+                        let p = self.pairs.get_mut(&id).unwrap();
+                        let forbidden = || Err((403, "forbidden", "this pairing is between two other devices".to_string()));
+                        if p.owner == token {
+                            if p.owner_role.as_ref().map_or(p.peer_role.as_ref() == Some(&role), |r| *r != role) { return forbidden() }
+                            p.owner_role = Some(role);
+                        } else if p.peer.as_deref().is_none_or(|s| s == token) {
+                            if p.peer_role.as_ref().map_or(p.owner_role.as_ref() == Some(&role), |r| *r != role) { return forbidden() }
+                            p.peer = Some(token.to_string());
+                            p.peer_role = Some(role);
+                        } else { return forbidden() }
+                        p.messages.push(msg);
+                        ok(&api::PairMessages::default())
+                    }
                     "GET" => {
                         let after: usize = query.split('&').find_map(|kv| kv.strip_prefix("after=")).and_then(|v| v.parse().ok()).unwrap_or(0);
-                        ok(&api::PairMessages { messages: self.pairs[&id].1.iter().enumerate().skip(after).map(|(i, b)| api::PairMessage { n: i as u64 + 1, body: b.clone() }).collect() })
+                        ok(&api::PairMessages { messages: self.pairs[&id].messages.iter().enumerate().skip(after).map(|(i, b)| api::PairMessage { n: i as u64 + 1, body: b.clone() }).collect() })
                     }
-                    _ => { self.pairs.remove(&id); ok(&serde_json::json!({})) }
+                    _ => {
+                        if self.pairs[&id].owner == token || self.pairs[&id].peer.as_deref() == Some(token) { self.pairs.remove(&id); }
+                        ok(&serde_json::json!({}))
+                    }
                 }
             }
             (_, ["v1", "libraries", id, rest @ ..]) => {

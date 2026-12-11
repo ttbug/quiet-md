@@ -5,6 +5,7 @@
 // std calls that panic in a browser (clippy.toml); natively web_time is std, so only here.
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
+pub mod app_dirs;
 pub mod app_url;
 pub mod asset_users;
 pub mod block_ref;
@@ -31,6 +32,7 @@ pub mod git_push;
 #[cfg(test)]
 mod format_fuzz_tests;
 pub mod guides;
+pub mod html_page;
 pub mod lang;
 pub mod markdown;
 #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
@@ -57,6 +59,7 @@ pub mod spell;
 pub mod store;
 pub mod sync_base;
 pub mod table;
+pub mod template;
 pub mod time;
 pub mod versions;
 pub mod vfs;

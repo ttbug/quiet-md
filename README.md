@@ -6,6 +6,10 @@
 </p>
 
 <p align="center">
+  <b>Sync free through your own Cloudflare account</b>: no credit card, and your phone and the web connect too. <a href="cloud/selfhost/README.md">Self-hosting in one click →</a>
+</p>
+
+<p align="center">
   English · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/readme/README.zh-TW.md">繁體中文</a> · <a href="docs/readme/README.ja.md">日本語</a> · <a href="docs/readme/README.ko.md">한국어</a> · <a href="docs/readme/README.es.md">Español</a> · <a href="docs/readme/README.fr.md">Français</a>
 </p>
 
@@ -156,6 +160,26 @@ Two pieces: the `quiet` command line tool, which ships inside the Quiet app, and
 
 An agent can do all of this for you. Tell it: *Install the Quiet skill and CLI by following https://github.com/s1dashu/quiet-md/blob/main/docs/AGENT_INSTALL.md*. That page gives each agent (Claude Code, Codex, others) the exact commands.
 
+### Quiet in Codex's side panel
+
+The Quiet plugin opens Quiet itself in a Codex thread's side panel (the ChatGPT app), editing the same files as the desktop app: documents, data tables and boards. Select a passage, table rows or shapes on a board and press **Ask Codex** to quote them in the composer with where they are. Needs `quiet` on your PATH (step 2 above):
+
+```sh
+codex plugin marketplace add s1dashu/quiet-md
+codex plugin add quiet@quiet
+```
+
+Claude Code: `claude plugin marketplace add s1dashu/quiet-md`, then `claude plugin install quiet@quiet` (the tools; the panel shows where a host renders MCP Apps). The first panel downloads a signed web build of Quiet (about 30 MB) once per version. Details: [integrations/codex](integrations/codex/README.md), [integrations/claude](integrations/claude/README.md).
+
+## Sync through your own server
+
+Prefer not to use a Quiet account? Put Quiet's sync service on your own Cloudflare account. The free plan is enough, there's no Quiet account or Google sign-in, and your files only pass through your account.
+
+1. In Quiet on a computer, open Settings › Sync › **Your own server** › Deploy to Cloudflare. **Open Cloudflare** makes an API token with the right permissions filled in. Paste it and choose **Deploy**. It takes about 20 seconds, and this computer is then connected.
+2. On a phone, choose **Add Device** on the computer and scan the QR code with the Camera. On another computer, paste the link Add Device gives into the same page.
+
+In mainland China, enter a hostname on a domain you have on Cloudflare when deploying, because `workers.dev` can't be reached there. From the command line: `quiet sync deploy --token-stdin < token.txt`, then `quiet sync pair`. There's also a [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/s1dashu/quiet-md/tree/main/cloud/selfhost) button, and the details are in [cloud/selfhost](cloud/selfhost/README.md).
+
 ## Performance
 
 Frame processing time over 100 consecutive operations in a mixed document of **1 million characters** and 549 chapters:
@@ -184,14 +208,14 @@ Thanks to everyone who has helped build Quiet. Issues are welcome; for now we pr
 
 ## Recent updates
 
+- **0.2.7** (Dec 11): a system tray on Windows and Linux; Fluent 3D emoji on every desktop; a name and picture of your own; a comments pane that opens when needed, with comments on hover; a changelog with rollback; Markdown files from outside open in a tab.
+  - **System tray (Windows, Linux)**: closing the last window leaves Quiet in the tray, still syncing and checking for updates; the tray menu opens a window, makes a new document or quits; Settings › General › Keep running in the system tray when windows close turns it off; starting Quiet again brings the running copy forward.
+  - **Fluent emoji**: the 350 or so most used emoji look the same on Mac, Windows and Linux, without changing line widths; Settings › Appearance switches back to the system's; documents still store plain Unicode.
+  - **Profile**: a name and a picture at the top of Settings › General, with or without sync, used by comments, reactions and the version history.
+  - **Comments**: Settings › Editing › Comments pane › When needed opens pages with the pane folded; rest the pointer on commented words to see the comment, reply or resolve it.
+  - **Updates**: Settings › Changelog lists every version's notes and rolls back to the two before; Quiet checks hourly while in front, every 6 hours behind and after waking, and a downloaded update offers a restart.
+  - **Also**: Markdown files opened from the Finder or Explorer, and Markdown attachments, open in a new tab of the front window; Windows and Linux reopen a maximized window maximized; grey drop previews for split panes; packages about 1 MB smaller; fixes for the version history's order and folder tables; smooth scrolling in Low Power Mode (#655); the Android app opens again on Android 12 and earlier (#663).
 - **0.2.6** (Dec 10): a table view for folders; properties get tags, aliases and a date picker; HTML blocks and .mdx files kept as written; drag table rows and columns; better videos and pictures; zoomable Mermaid diagrams; JSON formatting; a default page width; many fixes.
-  - **Folder tables**: a folder page's View menu has Table: one row per page, one column per property, edited, filtered, sorted and grouped in place; a new row is a new page; renaming or removing a property says how many pages change and undoes as one.
-  - **Properties**: `tag:` and `#tag` search, aliases found by search, `@` and `[[alias]]`; #tags in the text are links and the search completes tags; one new calendar for properties, data tables, reminders and countdowns; sturdier front matter; `quiet props` on the command line.
-  - **Markdown**: HTML blocks and inline tags come back exactly as written; .mdx files open, import and stay intact (#612); merged table cells stay merged (#615).
-  - **Tables, pictures, video**: drag rows and columns by a grip; turn cells into equations; pictures side by side and a default width for new ones; videos show their first frame; pictures from lazy-loading pages paste whole (#607).
-  - **Version history**: stored a new way, on by default; old history comes in in the background and the old copy is kept; versions follow renames and Markdown ⇄ Quiet document conversions; an agent's rounds and synced changes are recorded; a size limit (the larger of 200 MB and half the folder).
-  - **Comments, sync, document info**: comment cards redesigned (the column on the page's own background, a lighter shadow, Feishu-style underlines, cards that open in place, selectable words), each with its own menu to delete and undo; sync settles a clash online by keeping the later change (the other stays in history) and asks only after long offline rounds; Document information is off by default and shows only the last change.
-  - **Also**: Mermaid diagrams open larger (#614); format or compact JSON (#590); a default page width (#585); turn off the versions kept on this computer (#611); bold in fonts without a bold weight; fixes for indented paragraphs (#625), pasted text taken for code (#619) and the sidebar's folder names (#623), pasting over a selection (#632) and pictures from hotlink-protected sites (#626); a smoother phone app (#620, #624).
 - **0.2.5** (Dec 9): a simpler Settings › Sync, conflicts found and settled in one place, version history with who made each change, and faster sync.
 - **0.2.4** (Dec 9): tabs and split panes, comments, spell checking, a document info row, Markdown properties and a masonry view for pictures; a first sync several times faster, sign-in by email code or Apple, and many sync fixes.
 - **0.2.3** (Dec 5): fixes signing in to sync with Google on the desktop, which failed in 0.2.2.

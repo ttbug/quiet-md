@@ -9,9 +9,9 @@ import { P, decodeFramed, encodeBatch, encodeFramed, type Changes } from "../sha
 const encodeBatchOf = (o: [string, Kind, Uint8Array][]) => encodeBatch(o);
 import { acceptable, introducedRefs, parseEnvelope, type Kind } from "../shared/objects";
 import vectors from "../shared/e2ee-library.json";
-import { DAY, E, accountStub, call, commit, drain, gcDone, inDO, libraryStub, move, newLibrary, signIn, userOf } from "./helpers";
+import { DAY, E, accountStub, call, commit, age, drain, gcDone, inDO, libraryStub, move, newLibrary, signIn, userOf } from "./helpers";
 
-const V2 = { [P.headers.protocol]: "2" };
+const V2 = { [P.headers.protocol]: String(P.protocol) };
 const call2 = (t: string, method: string, path: string, body?: unknown) => call(t, method, path, body, V2);
 
 async function sealedLibrary(t: string): Promise<string> {
@@ -85,6 +85,15 @@ describe("encrypted libraries", () => {
     const [c1, c2] = vectors.commits;
     // An older app (protocol 1) is asked to update; it can still see the library is there.
     expect((await call(t, "POST", `/v1/libraries/${lib}/changes`, { from: null })).status).toBe(426);
+    // So is 0.2.6 and before (protocol 2 without end-to-end encryption): told to update, nothing sealed handed over.
+    for (const app of ["0.2.6/macos", "0.2.2/windows", "", "nonsense"]) {
+      const r = await call(t, "POST", `/v1/libraries/${lib}/changes`, { from: null }, { [P.headers.protocol]: "2", [P.headers.app]: app });
+      expect(r.status, app).toBe(426);
+    }
+    // 0.2.7 (protocol 2) and later have it.
+    for (const app of ["0.2.7/macos", "0.2.10/ios", "1.0.0/cli"]) {
+      expect((await call(t, "POST", `/v1/libraries/${lib}/changes`, { from: null }, { [P.headers.protocol]: "2", [P.headers.app]: app })).status, app).toBe(200);
+    }
     expect((await call(t, "GET", `/v1/libraries/${lib}`)).status).toBe(200);
     // A plaintext commit isn't taken into it.
     const plain = await commit(t, { "a.md": "plaintext" }, null);
@@ -125,7 +134,7 @@ describe("encrypted libraries", () => {
     expect(r.status).toBe(400);
 
     // Garbage collection keeps what the head reaches (c1's version of the file is history, kept).
-    await inDO(accountStub(user), (o) => o.sql.exec("UPDATE objects SET created = created - ?", 8 * DAY));
+    await age(user, 8 * DAY);
     await accountStub(user).scheduleGc(user, 0, true);
     await drain(user, gcDone);
     const missing = (await (await call(t, "POST", "/v1/objects/missing", { shas: [...objs(c1), ...objs(c2)].map(([s]) => s) })).json()) as any;
@@ -185,16 +194,29 @@ describe("encrypted libraries", () => {
     r = await call2(t, "PATCH", `/v1/libraries/${lib}`, { meta: "bmV3IG1ldGE=" });
     expect(await r.json()).toMatchObject({ name: "", meta: "bmV3IG1ldGE=" });
 
-    // Pairing: a mailbox both devices of the account read and write, gone when closed.
+    // Pairing: a mailbox between the session that opened it and one other, each in one role, gone when closed.
+    const t2 = await signIn("keys@example.com"), t3 = await signIn("keys@example.com");
     const box = (await (await call2(t, "POST", "/v1/keys/pair")).json()) as any;
     expect(box.expires).toBeGreaterThan(Date.now());
     expect(await (await call2(t, "GET", "/v1/keys/pair")).json()).toEqual({ pairings: [box] });
-    await call2(t, "PUT", `/v1/keys/pair/${box.id}`, { body: "hello" });
-    await call2(t, "PUT", `/v1/keys/pair/${box.id}`, { body: "reply" });
-    expect(await (await call2(t, "GET", `/v1/keys/pair/${box.id}?after=1`)).json()).toEqual({ messages: [{ n: 2, body: "reply" }] });
+    expect((await call2(t2, "PUT", `/v1/keys/pair/${box.id}`, { body: "hello" })).status).toBe(400);
+    expect((await call2(t2, "PUT", `/v1/keys/pair/${box.id}`, { body: "n:commit:x" })).status).toBe(200);
+    expect((await call2(t, "PUT", `/v1/keys/pair/${box.id}`, { body: "n:hello:y" })).status).toBe(403);
+    expect((await call2(t, "PUT", `/v1/keys/pair/${box.id}`, { body: "h:key:z" })).status).toBe(200);
+    // A third session of the same account (a stolen one) can't write in either role.
+    expect((await call2(t3, "PUT", `/v1/keys/pair/${box.id}`, { body: "h:key:w" })).status).toBe(403);
+    expect((await call2(t3, "PUT", `/v1/keys/pair/${box.id}`, { body: "n:reveal:w" })).status).toBe(403);
+    expect((await call2(t2, "PUT", `/v1/keys/pair/${box.id}`, { body: "h:key:w" })).status).toBe(403);
+    expect(await (await call2(t, "GET", `/v1/keys/pair/${box.id}?after=1`)).json()).toEqual({ messages: [{ n: 2, body: "h:key:z" }] });
     expect((await call2(u, "GET", `/v1/keys/pair/${box.id}`)).status).toBe(404);
-    await call2(t, "DELETE", `/v1/keys/pair/${box.id}`);
+    await call2(t3, "DELETE", `/v1/keys/pair/${box.id}`);
+    expect((await call2(t, "GET", `/v1/keys/pair/${box.id}`)).status).toBe(200);
+    await call2(t2, "DELETE", `/v1/keys/pair/${box.id}`);
     expect((await call2(t, "GET", `/v1/keys/pair/${box.id}`)).status).toBe(404);
+    // A session's new pairing replaces its last: opening again and again never runs into the limit.
+    let last: any;
+    for (let i = 0; i < 8; i++) last = (await (await call2(t2, "POST", "/v1/keys/pair")).json()) as any;
+    expect((await (await call2(t, "GET", "/v1/keys/pair")).json() as any).pairings).toEqual([last]);
   });
 
   it("encrypts a plaintext library and lets go of its plaintext", async () => {
@@ -214,20 +236,39 @@ describe("encrypted libraries", () => {
     r = await call2(t, "POST", `/v1/libraries/${lib}/encrypt`, body);
     expect(r.status).toBe(200);
     expect(await r.json()).toEqual({ commit: c2.commit, seq: 4 });
-    const l = (await (await call2(t, "GET", `/v1/libraries/${lib}`)).json()) as any;
+    let l = (await (await call2(t, "GET", `/v1/libraries/${lib}`)).json()) as any;
     expect(l).toMatchObject({ name: "", enc: "x1", meta: "bWV0YQ==", head: c2.commit });
+    // D1's plaintext version rows go after the answer; the time they went is set then.
+    for (let i = 0; i < 50 && !l.plaintext_purged; i++) { await new Promise((r) => setTimeout(r, 20)); l = (await (await call2(t, "GET", `/v1/libraries/${lib}`)).json()) as any; }
     expect(l.plaintext_purged).toBeGreaterThan(0);
+    expect((await E.DB.prepare("SELECT COUNT(*) AS n FROM file_versions WHERE library_id = ?").bind(lib).first<{ n: number }>())!.n).toBe(0);
+    expect(await inDO(libraryStub(lib), (o) => o.sql.exec("SELECT COUNT(*) AS n FROM file_versions").one().n)).toBe(0);
     const log = (await (await call2(t, "GET", `/v1/libraries/${lib}/log`)).json()) as any;
     expect(log.commits.map((c: any) => c.commit)).toEqual([c2.commit, c1.commit]);
     // Once is enough.
     expect((await call2(t, "POST", `/v1/libraries/${lib}/encrypt`, { ...body, expect: c2.commit })).status).toBe(400);
     // The collection lets go of the plaintext, released (no week's grace).
-    await inDO(accountStub(user), (o) => o.sql.exec("UPDATE objects SET created = created - ?", 20 * 60_000));
+    await age(user, 20 * 60_000);
     await drain(user, gcDone);
     const missing = ((await (await call2(t, "POST", "/v1/objects/missing", { shas: [p1, p2] })).json()) as any).missing;
     expect(missing.sort()).toEqual([p1, p2].sort());
     const stored = await everything(user, lib);
     const enc = new TextEncoder();
     for (const s of vectors.secrets) expect(contains(stored, enc.encode(s)), s).toBe(false);
+  });
+
+  it("encrypts an empty plaintext library with no history", async () => {
+    const t = await signIn("empty@example.com");
+    const lib = await newLibrary(t, "空的");
+    const body = { expect: null, commits: [], meta: "bWV0YQ==", keys: [{ epoch: 1, box: "Kw==" }] };
+    const r = await call2(t, "POST", `/v1/libraries/${lib}/encrypt`, body);
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ commit: null, seq: 0 });
+    expect((await (await call2(t, "GET", `/v1/libraries/${lib}`)).json()) as any).toMatchObject({ name: "", enc: "x1" });
+    // A library with something in it needs its history.
+    const other = await newLibrary(t, "有的");
+    const p1 = await commit(t, { "a.md": "x" }, null);
+    await move(t, other, null, p1);
+    expect((await call2(t, "POST", `/v1/libraries/${other}/encrypt`, { ...body, expect: p1 })).status).toBe(400);
   });
 });

@@ -535,6 +535,7 @@ impl R<'_> {
             .children(bg)
             .child(content)
             .child(record_bounds(b.id, self.bounds.clone()))
+            .children(block_probe(b, self.ghost))
             .children(handle)
             .children(self.fold_button(b, env, cx))
             .when(!self.ghost && self.ed.is_dragged(b.id), |d| d.opacity(0.))
@@ -765,23 +766,13 @@ impl R<'_> {
             }
         };
         let el = self.text_el(b.id, &b.text, spec, b.align, None);
-        // To-do rows get a faint 4px-rounded fill while hovered or holding the caret.
-        let todo = matches!(b.kind, BlockKind::Todo { .. });
-        let core = &self.ed.core;
-        let caret_here = self.focused && core.sel.is_collapsed() && core.sel.head.block == id && !core.in_block_mode();
+        // A to-do row has no fill of its own, hovered or holding the caret, as no other block does (#658).
         div()
             .child(
                 div()
                     .id(("row", id.0))
                     .flex()
                     .when(rtl, |d| d.flex_row_reverse())
-                    .when(todo, |d| {
-                        d.mx(px(-3.))
-                            .px(px(3.))
-                            .rounded(px(6.))
-                            .when(caret_here, |d| d.bg(Theme::block_bg_area()))
-                            .hover(|s| s.bg(Theme::block_bg_area()))
-                    })
                     .child(
                         div()
                             .flex_none()
@@ -1409,6 +1400,7 @@ impl Editor {
                                 .child(div().flex_1().min_w_0().child(r.text_el(TITLE, &self.core.doc.title, spec, Align::Left, Some(crate::settings::text("请输入标题").into())))),
                         )
                         .children(self.info_row_el(cx))
+                        .children(self.html_bar_el(cx))
                         .children(self.props_el(cx))
                         .into_any_element()
                 }
@@ -2166,6 +2158,12 @@ fn code_rows(cache: &HashMap<BlockId, super::text::TextLayout>) -> HashMap<Block
     cache.iter().filter(|(_, l)| l.mono).map(|(id, l)| (*id, l.rows_per_line())).collect()
 }
 
+/// Scripts find a block by its first words (`bounds block <words>`; devtools builds only).
+fn block_probe(b: &Block, ghost: bool) -> Option<AnyElement> {
+    if ghost || crate::devtools::anchor_probe("").is_none() { return None }
+    crate::devtools::anchor_probe(format!("block {}", b.text.text.chars().take(12).collect::<String>()))
+}
+
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t0 = web_time::Instant::now();
@@ -2173,6 +2171,10 @@ impl Render for Editor {
         // renders (the note would otherwise be laid out again on every frame
         // the board draws, and its keys and pointer handlers sit under it).
         if self.board_open() { return div().size_full().children(self.board_el()).into_any_element(); }
+        // The 自定义 picker goes with the colour panel it opened in.
+        if self.custom_pick.is_some() && !matches!(self.menu, Some(Menu::Color | Menu::Block { sub: Some(super::view::BlockSub::Color), .. })) {
+            self.custom_pick = None;
+        }
         if self.table_open() { return div().size_full().children(self.table_el()).into_any_element(); }
         // Which caption (if any) is being typed in this frame. Captions that
         // are not focused render their inline formulas instead of the source.
@@ -2430,6 +2432,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
             .children(bg)
             .child(content)
             .child(record_bounds(b.id, self.bounds.clone()))
+            .children(block_probe(b, self.ghost))
             .children(handle)
             .children(self.fold_button(b, env, cx))
             .when(!self.ghost && self.ed.is_dragged(b.id), |d| d.opacity(0.))
@@ -2581,23 +2584,13 @@ fn list_item_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env: Env, 
             }
         };
         let el = self.text_el(b.id, &b.text, spec, b.align, None);
-        // To-do rows get a faint 4px-rounded fill while hovered or holding the caret.
-        let todo = matches!(b.kind, BlockKind::Todo { .. });
-        let core = &self.ed.core;
-        let caret_here = self.focused && core.sel.is_collapsed() && core.sel.head.block == id && !core.in_block_mode();
+        // A to-do row has no fill of its own, hovered or holding the caret, as no other block does (#658).
         div()
             .child(
                 div()
                     .id(("row", id.0))
                     .flex()
                     .when(rtl, |d| d.flex_row_reverse())
-                    .when(todo, |d| {
-                        d.mx(px(-2.))
-                            .px(px(2.))
-                            .rounded(px(4.))
-                            .when(caret_here, |d| d.bg(Theme::block_bg_area()))
-                            .hover(|s| s.bg(Theme::block_bg_area()))
-                    })
                     .child(
                         div()
                             .flex_none()

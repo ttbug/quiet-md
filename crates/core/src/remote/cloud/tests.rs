@@ -534,9 +534,16 @@ fn status_and_records_round_trip() {
         export: Some(api::Export { id: "x".into(), status: "ready".into(), history: true, created: 1, ready: Some(2), expires: Some(3), bytes: 4, files: 5, url: None }),
         sign_ins: vec![api::SignInMethod { provider: "google".into(), email: "a@example.com".into() }, api::SignInMethod { provider: "apple".into(), email: "a@privaterelay.appleid.com".into() }],
         adding: None,
+        server: Some(OwnServer { base: "https://quiet-sync.example.workers.dev".into(), info: None }),
+        setup: Some(Setup::Link { link: "https://quiet-sync.example.workers.dev/pair#qp_x".into(), app_link: "quietmd://open?view=sync".into(), expires: Some(9), key: false }),
         space: None,
+        e2ee: E2ee { on: true, waiting: false, encrypted: vec!["lib1".into()], devices: vec![E2eeDevice { id: "d1".into(), name: "Mac".into(), here: true, via: "recovery".into(), since: 7 }], joins: vec![E2eeJoin { id: "p1".into(), since: 1 }], password: true,
+            pairing: Some(Pairing::Allowing { digits: Some("4729".into()) }), recovery: true, remind: false, request: Some("p2".into()), needs_app: false, recovering: true, recover_error: Some("x".into()) },
     };
     let j = serde_json::to_string(&s).unwrap();
+    assert_eq!(serde_json::from_str::<CloudStatus>(&j).unwrap().e2ee, s.e2ee);
+    // off, it isn't written at all (quiet sync status --json as before)
+    assert!(!serde_json::to_string(&CloudStatus::default()).unwrap().contains("e2ee"));
     assert!(!j.contains("adding"), "{j}");
     // A way to sign in added, as the service asks for it.
     assert_eq!(serde_json::to_value(api::LinkSignIn::Apple { identity_token: "t".into(), authorization_code: String::new(), nonce: "n".into(), name: None }).unwrap(), serde_json::json!({ "provider": "apple", "identity_token": "t", "nonce": "n" }));
@@ -555,6 +562,10 @@ fn status_and_records_round_trip() {
     assert!(!j.contains("sign_in_error"), "{j}");
     assert_eq!(serde_json::from_str::<CloudStatus>(&j).unwrap(), s);
     assert!(j.contains(r#""state":"attention","reason":"too_large""#), "{j}");
+    assert!(j.contains(r#""setup":{"kind":"link","#), "{j}");
+    // Quiet's own service: neither is written.
+    let j = serde_json::to_string(&CloudStatus { server: None, setup: None, ..s.clone() }).unwrap();
+    assert!(!j.contains("server") && !j.contains("setup"), "{j}");
 
     let data = temp("appdata");
     let c = conflict::Conflict { path: "周报.xml".into(), theirs: vec![0, 1, 255], theirs_device: "PC".into(), theirs_device_id: String::new(), regions: vec![], time: 5, reverse: false, outside: false };
@@ -982,18 +993,56 @@ fn a_removed_device_moves_the_head_no_more() {
     let (cloud, token, lib) = setup_sealed();
     let (sa, sb) = (ed25519_dalek::SigningKey::from_bytes(&e2ee::random()), ed25519_dalek::SigningKey::from_bytes(&e2ee::random()));
     let hex = |k: &ed25519_dalek::SigningKey| k.verifying_key().as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
-    // B still has the key (removed, the keys not yet rotated); A's list says it was removed.
+    // A's list says B was removed, and A has the key of the epoch since; B still writes in epoch 1
+    // (it is given the newer key here only to read the tree it writes over: a real one names it blind).
     let removed = [(hex(&sa), true), (hex(&sb), false)];
-    let v = |s: &ed25519_dalek::SigningKey| Arc::new(e2ee::vault::Vault::new(&lib, &[(1, [7; 32])], s.clone()).unwrap().with_signer_keys(&removed));
-    let (a, b) = (Dev::sealed(&cloud, &token, &lib, "Mac", &v(&sa)), Dev::sealed(&cloud, &token, &lib, "PC", &v(&sb)));
+    let va = Arc::new(e2ee::vault::Vault::new(&lib, &[(1, [7; 32]), (2, [8; 32])], sa.clone()).unwrap().with_signer_keys(&removed));
+    let mut vb = e2ee::vault::Vault::new(&lib, &[(1, [7; 32]), (2, [8; 32])], sb.clone()).unwrap().with_signer_keys(&removed);
+    vb.current = 1;
+    let (a, b) = (Dev::sealed(&cloud, &token, &lib, "Mac", &va), Dev::sealed(&cloud, &token, &lib, "PC", &Arc::new(vb)));
     a.write("x.md", "1");
     a.sync().unwrap();
-    // B pushes straight through its remote (its own sync would refuse the head too).
+    // B pushes straight through its remote (its own sync would set the head aside too).
     let base = State::load(&a.state).unwrap().commit;
-    b.remote.commit("main", base.as_deref(), &[("y.md".into(), Some(b"from the removed device".to_vec()))], "x").unwrap();
-    let e = format!("{:?}", a.sync().unwrap_err());
-    assert!(e.contains("removed device"), "{e}");
+    let late = b.remote.commit("main", base.as_deref(), &[("y.md".into(), Some(b"from the removed device".to_vec()))], "x").unwrap();
+    // A sets it aside: a commit of its own over it, with the tree from before it; nothing of B's comes in.
+    a.write("z.md", "mine");
+    a.sync().unwrap();
     assert!(!a.files().contains_key("y.md"));
+    assert_eq!(a.files()["z.md"], "mine");
+    let head = State::load(&a.state).unwrap().commit.unwrap();
+    assert!(a.remote.descends(&head, &late, None).unwrap(), "the head only moved forward, over B's commit");
+    // Another device on the list takes the set-aside head as it is.
+    let c = Dev::sealed(&cloud, &token, &lib, "Phone", &va);
+    c.sync().unwrap();
+    assert!(!c.files().contains_key("y.md") && c.files()["z.md"] == "mine");
+}
+
+#[test]
+fn a_removed_devices_last_commit_from_before_stays() {
+    // B wrote, then was removed before anyone wrote again: its commit is in the epoch it had then
+    // (no older than any under it), so it may be from before its removal, and is the head still.
+    let (cloud, token, lib) = setup_sealed();
+    let (sa, sb) = (ed25519_dalek::SigningKey::from_bytes(&e2ee::random()), ed25519_dalek::SigningKey::from_bytes(&e2ee::random()));
+    let hex = |k: &ed25519_dalek::SigningKey| k.verifying_key().as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let both = [(hex(&sa), true), (hex(&sb), true)];
+    let vb = Arc::new(e2ee::vault::Vault::new(&lib, &[(1, [7; 32])], sb.clone()).unwrap().with_signer_keys(&both));
+    let a0 = Dev::sealed(&cloud, &token, &lib, "Mac", &Arc::new(e2ee::vault::Vault::new(&lib, &[(1, [7; 32])], sa.clone()).unwrap().with_signer_keys(&both)));
+    a0.write("x.md", "1");
+    a0.sync().unwrap();
+    let b = Dev::sealed(&cloud, &token, &lib, "PC", &vb);
+    b.sync().unwrap();
+    b.write("y.md", "B, before it was removed");
+    b.sync().unwrap();
+    // Removed now: A has epoch 2 and B is off its list.
+    let removed = [(hex(&sa), true), (hex(&sb), false)];
+    let va = Arc::new(e2ee::vault::Vault::new(&lib, &[(1, [7; 32]), (2, [8; 32])], sa.clone()).unwrap().with_signer_keys(&removed));
+    let a = Dev { root: a0.root.clone(), state: a0.state.clone(), remote: device(&cloud, &token, &lib, "Mac").with_vault(va) };
+    a.sync().unwrap();
+    assert_eq!(a.files()["y.md"], "B, before it was removed");
+    a.write("x.md", "2");
+    a.sync().unwrap();
+    assert_eq!(a.files()["x.md"], "2");
 }
 
 /// An encrypted library as a device writes it, for the service's tests (cloud/test/e2ee.test.ts):
@@ -1064,7 +1113,9 @@ impl e2ee::account::PairUi for Screen {
 fn pair(cloud: &Arc<FakeCloud>, token: &str, holder: &mut e2ee::account::Unlocked, id: &str, qr: bool) -> e2ee::account::Unlocked {
     use e2ee::account::{DeviceKeys, Hold, Join, hold, join};
     let (sh, sn) = (Screen::new(true), Screen::new(true));
-    let (c2, t2, sh2, sn2, id2) = (cloud.clone(), token.to_string(), sh.clone(), sn.clone(), id.to_string());
+    // The new device signs in on its own session, as a real one does (the mailbox is bound to the two).
+    let email = cloud.inner_email(token);
+    let (c2, t2, sh2, sn2, id2) = (cloud.clone(), cloud.sign_in(&email), sh.clone(), sn.clone(), id.to_string());
     let newcomer = std::thread::spawn(move || {
         let code = sh2.code();
         join(&key_api(&c2, &t2), DeviceKeys::generate(&id2), "New device", if qr { Join::Qr(code) } else { Join::Code(code) }, &*sn2)
@@ -1088,7 +1139,7 @@ fn keys_set_up_pair_recover_and_remove() {
     // The keys come back on the same device from what it keeps (its own keys, the last entry seen).
     let kept = a.device.encode();
     let trusted = a.trusted();
-    let again = unlock(&api, DeviceKeys::decode(&kept).unwrap(), Some(&trusted)).unwrap();
+    let again = unlock(&api, DeviceKeys::decode(&kept).unwrap(), &trusted).unwrap();
     assert_eq!(again.epoch(), 1);
 
     // A library made on A, its name sealed.
@@ -1118,7 +1169,7 @@ fn keys_set_up_pair_recover_and_remove() {
     assert!(recover(&api, &e2ee::recovery::RecoveryKey::generate(), DeviceKeys::generate("dev-X"), "X").is_err(), "another account's words");
 
     // C is removed (from A): the keys rotate past it.
-    a.revoke(&api, "dev-Phone", std::slice::from_ref(&lib.id)).unwrap();
+    a.revoke(&api, "dev-Phone").unwrap();
     assert_eq!(a.epoch(), 2);
     // A writes with the new key; B (still on the list) catches up and reads it.
     let va2 = Arc::new(a.vault(&api, &lib.id).unwrap());
@@ -1131,7 +1182,7 @@ fn keys_set_up_pair_recover_and_remove() {
     dev_b.sync().unwrap();
     assert_eq!(dev_b.files()["x.md"], "after C left");
     // C can't: not on the list any more, no key for the new epoch; its old vault fails on the new objects.
-    assert!(unlock(&api, DeviceKeys::decode(&c.device.encode()).unwrap(), Some(&c.trusted())).is_err());
+    assert!(unlock(&api, DeviceKeys::decode(&c.device.encode()).unwrap(), &c.trusted()).is_err());
     assert!(c.vault(&api, &lib.id).is_err(), "it has no key for the new epoch");
     assert!(dev_c.sync().is_err(), "a removed device reads nothing written since");
     assert_eq!(dev_c.files()["x.md"], "from A");
@@ -1154,7 +1205,7 @@ fn a_root_key_the_service_sealed_itself_is_refused() {
     let mine = [9u8; 32];
     let forged = api::KeyBox { epoch: 1, recipient: pk.fingerprint(), sealed: e2ee::b64::enc(&e2ee::xwing::seal_to(&pk, "root 1", &mine)) };
     e2ee::account::KeyService::put_key_boxes(&api, &[forged], &[]).unwrap();
-    let e = unlock(&api, DeviceKeys::decode(&a.device.encode()).unwrap(), Some(&a.trusted())).err().unwrap();
+    let e = unlock(&api, DeviceKeys::decode(&a.device.encode()).unwrap(), &a.trusted()).err().unwrap();
     assert!(e.0.contains("isn't the one the device log names"), "{}", e.0);
 }
 
@@ -1171,4 +1222,33 @@ fn digits_that_differ_share_nothing() {
     assert!(hold(&api, &mut a, Hold::Code, &*sh).is_err());
     assert!(newcomer.join().unwrap().is_err());
     assert_eq!(a.members.devices.len(), 1, "no one added");
+}
+
+/// The recovery password (cloud-e2ee.md §6.4, off by default): turned on from a device, it lets a
+/// new one in with nothing else (its parameters read from the log, signed); a wrong one doesn't;
+/// the others see how it came in; turned off, it lets in nothing.
+#[test]
+fn a_recovery_password_lets_a_new_device_in() {
+    use e2ee::account::{DeviceKeys, recover_with_password, setup};
+    let cloud = Arc::new(FakeCloud::new());
+    let token = cloud.sign_in("pw@example.com");
+    let api = key_api(&cloud, &token);
+    let (mut a, _) = setup(&api, DeviceKeys::generate("dev-Mac"), "Mac").unwrap();
+    assert!(!a.has_password());
+    assert_eq!(a.members.devices["dev-Mac"].via, "device", "the first device: there from the start");
+    assert!(recover_with_password(&api, "a long enough password", DeviceKeys::generate("dev-X"), "X").is_err(), "none set");
+    assert!(a.set_password(&api, Some("short")).is_err());
+    a.set_password(&api, Some("correct horse battery staple")).unwrap();
+    assert!(a.has_password());
+    assert!(recover_with_password(&api, "correct horse battery stapler", DeviceKeys::generate("dev-X"), "X").is_err(), "a wrong password");
+    let b = recover_with_password(&api, "correct horse battery staple", DeviceKeys::generate("dev-PC"), "PC").unwrap();
+    assert_eq!(b.epoch(), a.epoch());
+    a.refresh(&api).unwrap();
+    assert_eq!(a.members.devices["dev-PC"].via, "password");
+    // Used again (unlike the escrow key, it isn't spent), then off.
+    assert!(recover_with_password(&api, "correct horse battery staple", DeviceKeys::generate("dev-Phone"), "Phone").is_ok());
+    a.refresh(&api).unwrap();
+    a.set_password(&api, None).unwrap();
+    assert!(!a.has_password());
+    assert!(recover_with_password(&api, "correct horse battery staple", DeviceKeys::generate("dev-Y"), "Y").is_err(), "off");
 }

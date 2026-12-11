@@ -117,14 +117,21 @@ static WEB_LISTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// open and close; the app follows the list (the site's demo keeps its one fixed library).
 pub fn set_web_listed() { WEB_LISTED.store(true, std::sync::atomic::Ordering::Relaxed) }
 pub fn web_listed() -> bool { WEB_LISTED.load(std::sync::atomic::Ordering::Relaxed) }
+/// The web build in an agent's panel: the top-level folders its server mirrors.
+#[cfg(target_family = "wasm")]
+static WEB_LIST: std::sync::Mutex<Option<Vec<TopFolderEntry>>> = std::sync::Mutex::new(None);
 
 impl TopFolders {
+    /// The web build's top-level folders, in place of its one library in memory (an agent's panel).
+    #[cfg(target_family = "wasm")]
+    pub fn set_web(list: Vec<TopFolderEntry>) { *WEB_LIST.lock().unwrap() = Some(list); }
+
     /// `folders.json`: beside the other things this computer keeps, or where
     /// `QUIET_MD_FOLDERS` says (test runs with several top-level folders, which must not
     /// touch this computer's list).
     pub fn list_file() -> PathBuf {
         if let Some(f) = std::env::var_os("QUIET_MD_FOLDERS") { return PathBuf::from(f); }
-        dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join("folders.json")
+        crate::app_dirs::data_local().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join("folders.json")
     }
 
     /// Where builds before the rename kept the list (`roots.json`): read once
@@ -132,7 +139,7 @@ impl TopFolders {
     /// read it; it is also the way back). Drop the reading after 0.1.16.
     fn old_list_file() -> Option<PathBuf> {
         if std::env::var_os("QUIET_MD_FOLDERS").is_some() { return None; }
-        Some(dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join("roots.json"))
+        Some(crate::app_dirs::data_local().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join("roots.json"))
     }
 
     /// The list in `path`, if it is there and reads.
@@ -153,6 +160,8 @@ impl TopFolders {
             let path = PathBuf::from(home);
             return (vec![TopFolderEntry { key: crate::store::library_key(&path), path, bookmark: None, added: 0 }], true);
         }
+        #[cfg(target_family = "wasm")]
+        if let Some(v) = WEB_LIST.lock().unwrap().clone() { return (v, true); }
         // The web client: the cloud libraries open in this browser, listed by the page. iOS
         // likewise: a phone holds only cloud folders it has opened, so nothing is made for it.
         if web_listed() || cfg!(mobile) { return (Self::read_list(&Self::list_file()).unwrap_or_default(), false); }
@@ -480,7 +489,7 @@ impl TopFolders {
 
     /// Where the app keeps the files opened on their own while no top-level folder is open (`loose`):
     /// a library of its own beside `folders.json`, in the app's data folder.
-    pub fn loose_dir() -> PathBuf { dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join(LOOSE_KEY) }
+    pub fn loose_dir() -> PathBuf { crate::app_dirs::data_local().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join(LOOSE_KEY) }
 
     /// The app's own library for files opened on their own (`loose`), opened (made) the first
     /// time; a test run's or a tool's (`fixed`) is a temporary one of its own.
@@ -888,7 +897,7 @@ mod tests {
         // Taken over once: the next launch neither restores nor loses anything.
         let mut tops = TopFolders::open(vec![TopFolderEntry { key: key.clone(), path: a.clone(), bookmark: None, added: 0 }], true);
         assert_eq!(tops.list().len(), 2);
-        if let Some(d) = dirs::data_local_dir() { let _ = crate::vfs::remove_dir_all(under(&d, "quiet-md/recovery").join(&key)); }
+        if let Some(d) = crate::app_dirs::data_local() { let _ = crate::vfs::remove_dir_all(under(&d, "quiet-md/recovery").join(&key)); }
     }
 
     /// A list written before the rename (`roots.json`, its `roots`) still reads.

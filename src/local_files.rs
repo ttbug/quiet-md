@@ -100,10 +100,25 @@ impl Workspace {
         crate::logging::write(&format!("link {url}"));
         // The Home Screen's long-press menu (`home_shortcuts`), which no link can name.
         if let Some(kind) = url.strip_prefix(crate::home_shortcuts::PREFIX) { return self.home_shortcut(kind, window, cx) }
+        // End-to-end encryption's pairing codes (cloud-e2ee.md §6.3), scanned in the app (`cloud::scan_pair`) or
+        // by the system camera: another device's `pair?` to join it; a browser's `allow?p=<pairing>` to let it in
+        // (only if this account has it asking; the four digits still compared). Phones only: a computer scans nothing.
+        #[cfg(mobile)]
+        if let Some(rest) = url.get(10..).filter(|_| url.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("quietmd://"))) {
+            let act = if rest.starts_with("pair?") { Some(crate::cloud::E2eeAct::JoinQr(url.to_string())) }
+                else if let Some(q) = rest.strip_prefix("allow?") { q.split('&').find_map(|kv| kv.strip_prefix("p=")).filter(|id| !id.is_empty()).map(|id| crate::cloud::E2eeAct::Allow(id.to_string())) }
+                else { None };
+            if let Some(act) = act {
+                // Settings › Sync is where the pairing's four digits show (its notices).
+                self.open_settings(crate::settings::Page::Sync, cx);
+                crate::cloud::Cloud::e2ee(act, cx);
+                return cx.notify();
+            }
+        }
         let missing = |w: &mut Self, msg: &str, cx: &mut Context<Self>| { w.show_toast_kind(ToastKind::Error, msg, cx); cx.notify(); };
         match Target::parse(url) {
             Err(e) => missing(self, &crate::localized_format!("无法打开链接：{}", "Could not open the link: {}", e), cx),
-            Ok(Target::Doc { doc, block, comment, .. }) => {
+            Ok(Target::Doc { doc, block, comment, element, .. }) => {
                 // By id, which is unique across the top-level folders (W14).
                 if !self.entries.iter().any(|e| e.id == doc && e.meta.folder.is_none()) { return missing(self, tr("找不到这篇文档：它可能已被移走或删除，或者所在的文件夹不在侧栏里", "Document not found: it may have been moved or deleted, or its folder isn't in the sidebar"), cx) }
                 if !self.try_open(&doc, window, cx) { return }
@@ -111,6 +126,12 @@ impl Workspace {
                 if let Some(c) = comment {
                     let found = self.editor.clone().is_some_and(|ed| ed.update(cx, |e, cx| e.show_comment_link(&c, cx)));
                     if !found { missing(self, tr("已打开文档，但找不到那条评论：它可能已被删除", "Opened the document, but the comment wasn't found: it may have been deleted"), cx) }
+                    return;
+                }
+                // an element of one of its boards (`board::element_link`)
+                if let Some(element) = element {
+                    let found = self.editor.clone().is_some_and(|ed| ed.update(cx, |e, cx| e.show_board_element(block.as_deref(), &element, window, cx)));
+                    if !found { missing(self, tr("已打开文档，但找不到链接的对象：它可能已被删除", "Opened the document, but the linked object wasn't found: it may have been deleted"), cx) }
                     return;
                 }
                 let Some(block) = block else { return };
@@ -132,6 +153,13 @@ impl Workspace {
                 self.open_folder(&id, window, cx);
             }
             Ok(Target::Trash) => self.show_view(crate::app::View::Trash, cx),
+            // A connection link (a QR code scanned): Settings › Sync asks before connecting.
+            Ok(Target::Sync { connect }) => {
+                if let Some(link) = connect { crate::cloud::Cloud::offer(&link, cx) }
+                // A phone signed out asks on its sign-in screen; signed in (or on a computer), on 设置 › 同步.
+                let signed_in = matches!(crate::cloud::Cloud::status(cx).account, fdl_core::remote::cloud::status::AccountState::SignedIn { .. });
+                if !crate::cloud::sync_first() || signed_in { self.open_settings(crate::settings::Page::Sync, cx) }
+            }
             // The system brought the app forward to hand it over: that was all.
             Ok(Target::App) => {}
         }
@@ -158,8 +186,8 @@ impl Workspace {
 
     /// A relative link (`[周报](../工作/周报.md)`, `[报告](附件/报告.pdf)`,
     /// `[[page]]`): a document of the library, or a Markdown file, opens
-    /// here; any other file opens in its app, and a folder, or a file that
-    /// would run a program, shows in the Finder.
+    /// here; any other file opens in its app, a folder in the system's file
+    /// manager, and a file that would run a program asks first (`external_link`).
     pub(crate) fn open_relative(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(source) = self.current.as_deref().and_then(|id| self.store.file_path(id)) else { return };
         // A move may have just rewritten the link on disk.
@@ -180,29 +208,7 @@ impl Workspace {
                 (if name.is_empty() { source.clone() } else { dir.join(&name) }, crate::markdown::percent_decode(anchor))
             }
         };
-        let Some(path) = path.fs_canonicalize().ok().filter(|p| p.fs_exists()) else {
-            self.show_toast_kind(ToastKind::Error, tr("文件已移走或删除", "The file was moved or deleted"), cx);
-            return;
-        };
-        // A folder of the library (a Markdown page's `@` mention of one, #471) opens as its page.
-        let folder = path.fs_is_dir().then(|| self.entries.iter().find(|e| e.meta.folder.is_some()
-            && self.store.folder_dir(Some(&e.id)).and_then(|d| d.fs_canonicalize().ok()).is_some_and(|d| d == path)).map(|e| e.id.clone())).flatten();
-        if let Some(id) = folder { self.open_folder(&id, window, cx); return; }
-        let existing = self.entries.iter().find(|e| self.store.file_path(&e.id)
-            .is_some_and(|p| p.file_name() == path.file_name() && p.fs_canonicalize().is_ok_and(|p| p == path))).map(|e| e.id.clone());
-        if existing.is_none() && !(is_markdown_path(&path) && path.fs_is_file()) {
-            if path.fs_is_file() && !runs_program(&path) { cx.open_with_system(&path); } else { cx.reveal_path(&path); }
-            return;
-        }
-        let id = existing.or_else(|| self.store.open_local(&path).ok());
-        let Some(id) = id else { return };
-        self.entries.set(self.store.list());
-        self.sort();
-        if self.try_open(&id, window, cx) && !anchor.is_empty() && let Some(ed) = &self.editor {
-            ed.update(cx, |e, cx| {
-                if let Some(id) = crate::markdown::find_heading(&e.core.doc, &anchor) { e.scroll_to_block(id, cx); }
-            });
-        }
+        self.open_local_path(&path, &anchor, window, cx);
     }
 
 }
@@ -211,7 +217,8 @@ impl Workspace {
 fn is_link(s: &str) -> bool { s.get(..fdl_core::app_url::SCHEME.len() + 3).is_some_and(|p| p.eq_ignore_ascii_case(&format!("{}://", fdl_core::app_url::SCHEME))) }
 
 /// Opening it would run something (an app, a script, an installer): a link
-/// in a note someone sent must not, so it only shows in the Finder.
+/// in a note someone sent must not do so unasked (`external_link`), and an
+/// attachment only shows in the Finder.
 pub(crate) fn runs_program(p: &std::path::Path) -> bool {
     const RUN: &[&str] = &["app", "command", "tool", "terminal", "sh", "bash", "zsh", "csh", "fish", "py", "pyw", "pl", "rb", "php", "js", "jse",
         "scpt", "applescript", "workflow", "action", "pkg", "mpkg", "dmg", "jar", "exe", "com", "bat", "cmd", "msi", "msix", "ps1", "vbs", "vbe",
@@ -272,7 +279,11 @@ impl Incoming {
         DELIVERING.with(|d| *d.borrow_mut() = Some(self.clone()));
         cx.spawn(async move |cx| loop {
             #[cfg(any(windows, target_os = "linux"))]
-            self.push_args(crate::single_instance::take());
+            {
+                let (show, args): (Vec<String>, Vec<String>) = crate::single_instance::take().into_iter().filter(|a| a != crate::single_instance::HERE).partition(|a| a == crate::single_instance::SHOW);
+                self.push_args(args);
+                if !show.is_empty() { cx.update(show_app); }
+            }
             let waiting = { let q = self.0.borrow(); !q.0.is_empty() || !q.1.is_empty() };
             if waiting {
                 cx.update(|cx| {
@@ -301,10 +312,17 @@ impl Incoming {
 }
 
 /// The window files opened from outside go to: the frontmost one that isn't a quick note's, else any.
-fn front_window(cx: &mut App) -> Option<WindowHandle<Workspace>> {
+pub(crate) fn front_window(cx: &mut App) -> Option<WindowHandle<Workspace>> {
     let stack = cx.window_stack().unwrap_or_else(|| cx.windows());
     let order: Vec<WindowHandle<Workspace>> = cx.active_window().into_iter().chain(stack).filter_map(|w| w.downcast::<Workspace>()).collect();
     order.iter().copied().find(|h| h.read_with(cx, |w, _| w.frame != crate::quick_note::Frame::Quick).unwrap_or(false)).or_else(|| order.first().copied())
+}
+
+/// Quiet's window forward (the tray's icon clicked, the program started again): the one in front,
+/// else a new main window.
+pub(crate) fn show_app(cx: &mut App) {
+    let Some(w) = front_window(cx) else { return crate::open_main_window(crate::devtools::scripted(), None, cx) };
+    let _ = w.update(cx, |_, window, cx| bring_forward(window, cx));
 }
 
 /// The app in front and `window` its key window, the keyboard in it. A script never takes either.

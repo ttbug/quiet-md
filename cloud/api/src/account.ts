@@ -13,7 +13,9 @@ import { P, type ChangedFile } from "../../shared/api";
 import { BadObject, OBJECT_VERSION, decodeCommit, decodeTree, diff, encodeCommit, introduced, introducedRefs, isSealed, objectSha, parseEnvelope, type Item, type Kind } from "../../shared/objects";
 import { closePair, listPairs, openPair, pairTables, postPair, readPair, type PairError } from "./keys";
 import type { PairBox, PairBoxes, PairMessages } from "../../shared/api";
+import { withObjects } from "./blobs";
 import type { Env } from "./env";
+import { quota as selfQuota, selfhost } from "./selfhost";
 import { JOBS, jobTables, type JobName, type Step } from "./jobs";
 import type { Zone } from "./zip";
 
@@ -52,6 +54,7 @@ export class Account extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    withObjects(env);
     this.sql = ctx.storage.sql;
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS objects (
@@ -77,7 +80,7 @@ export class Account extends DurableObject<Env> {
   get(k: string): any { return this.sql.exec("SELECT v FROM meta WHERE k = ?", k).toArray()[0]?.v ?? null; }
   set(k: string, v: unknown) { this.sql.exec("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", k, v); }
 
-  quota(): number { return this.get("quota") ?? P.quota_bytes; }
+  quota(): number { return this.get("quota") ?? (selfhost(this.env) ? selfQuota(this.env) : P.quota_bytes); }
   setQuota(bytes: number) { this.set("quota", bytes); }
 
   used(): number { return this.sql.exec("SELECT COALESCE(SUM(size), 0) AS n FROM objects").one().n as number; }
@@ -216,10 +219,10 @@ export class Account extends DurableObject<Env> {
   }
 
   // The pairing mailbox (keys.ts): in the account, gone with it, never in D1.
-  openPair(id: string): PairBox | PairError { return openPair(this.sql, id); }
-  postPair(id: string, msg: string): PairMessages | PairError { return postPair(this.sql, id, msg); }
+  openPair(id: string, session: string): PairBox | PairError { return openPair(this.sql, id, session); }
+  postPair(id: string, msg: string, session: string): PairMessages | PairError { return postPair(this.sql, id, msg, session); }
   readPair(id: string, after: number): PairMessages | PairError { return readPair(this.sql, id, after); }
-  closePair(id: string) { closePair(this.sql, id); }
+  closePair(id: string, session: string) { closePair(this.sql, id, session); }
   listPairs(): PairBoxes { return listPairs(this.sql); }
 
   /** A stored tree's items; throws when it isn't here. */

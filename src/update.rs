@@ -91,6 +91,7 @@ impl Global for Updater {}
 pub fn state(cx: &App) -> State { cx.try_global::<Updater>().map_or(State::Idle, |u| u.state.clone()) }
 
 fn set(state: State, cx: &mut App) {
+    crate::tray::update_ready(matches!(state, State::Ready(..)));
     cx.global_mut::<Updater>().state = state;
     cx.refresh_windows();
 }
@@ -332,9 +333,14 @@ fn offer(m: &Manifest, cx: &mut App) {
     use crate::settings::tr;
     let mut p = crate::settings::prefs();
     if !toast_due(&p.update_offered, &m.version, cx.global::<Updater>().forced.is_some()) { return }
-    let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()).and_then(|w| w.downcast::<crate::app::Workspace>()) else { return };
+    let w = cx.active_window().or_else(|| cx.windows().first().copied()).and_then(|w| w.downcast::<crate::app::Workspace>());
+    // Every window closed, Quiet in the tray: a notice from there, and its menu offers 重启以更新.
+    if w.is_none() && !crate::tray::keeps_running() { return }
     p.update_offered = m.version.clone();
     if let Err(e) = crate::settings::save(&p) { crate::logging::write(&format!("update offer: {e}")); }
+    let Some(w) = w else {
+        return crate::tray::notify(&crate::localized_format!("Quiet {} 已准备好", "Quiet {} is ready", m.version), tr("重启即可更新：在托盘菜单中选「重启以更新」。", "Choose Restart to Update in the tray menu."), cx);
+    };
     let t = crate::design::Toast::new(crate::ui::ToastKind::Info, crate::localized_format!("Quiet {} 已准备好，重启即可更新", "Quiet {} is ready. Restart to update", m.version))
         .action(tr("立即重启", "Restart now"), |_, cx| install(cx)).cancel(tr("稍后", "Later"), |_, _| {}).lasting();
     let _ = w.update(cx, |ws, _, cx| ws.show_toast_with(t, cx));
@@ -675,13 +681,17 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
     (a, a_released) > (b, b_released)
 }
 
-/// This copy can replace itself: an installed, release-signed build.
+/// This copy can replace itself: an installed, release-signed build. On macOS
+/// that means signed with a Developer ID, as release.sh signs: a local preview
+/// signed with an Apple Development certificate carries the same team, and
+/// would otherwise "update" itself into the last release (Dec 10, a preview of
+/// main still at 0.2.5 replaced itself with 0.2.6).
 fn supported() -> bool {
     if platform().is_none() || public_key().is_none() { return false }
     if override_url().is_some() { return true }
     if crate::devtools::scripted() { return false }
     #[cfg(target_os = "macos")]
-    { app_bundle().is_some_and(|app| team(&app).is_some()) }
+    { app_bundle().is_some_and(|app| team(&app).is_some() && developer_id(&app)) }
     #[cfg(target_os = "windows")]
     { std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("unins000.exe").is_file())).unwrap_or(false) }
     #[cfg(target_os = "linux")]
@@ -727,7 +737,7 @@ pub(crate) fn signed(bytes: &[u8], signature: &str, name: &str, key: &minisign_v
 /// staged, the next launch reuses. Each version in a folder of its own.
 fn updates_dir() -> PathBuf {
     if let Some((_, dir)) = REDIRECT.get() { return dir.clone() }
-    let base = dirs::cache_dir().unwrap_or_else(fdl_core::vfs::temp_dir);
+    let base = fdl_core::app_dirs::cache().unwrap_or_else(fdl_core::vfs::temp_dir);
     if cfg!(target_os = "macos") { base.join("com.s1dashu.quietmd").join("updates") }
     else { base.join("quiet.md").join("updates") }
 }
@@ -1055,6 +1065,13 @@ fn team(app: &Path) -> Option<String> {
     let text = String::from_utf8_lossy(&out.stderr);
     let id = text.lines().find_map(|l| l.strip_prefix("TeamIdentifier="))?.trim();
     (id != "not set" && !id.is_empty()).then(|| id.to_string())
+}
+
+/// Signed for distribution outside the App Store (`Authority=Developer ID Application: …`).
+#[cfg(target_os = "macos")]
+fn developer_id(app: &Path) -> bool {
+    let Ok(out) = Command::new("/usr/bin/codesign").args(["-d", "-vv"]).arg(app).stdin(Stdio::null()).output() else { return false };
+    String::from_utf8_lossy(&out.stderr).lines().any(|l| l.starts_with("Authority=Developer ID Application"))
 }
 
 /// Waits for `pid` to exit, swaps the bundles (putting the old one back if the

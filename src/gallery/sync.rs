@@ -5,15 +5,28 @@
 
 use super::*;
 use crate::cloud::Cloud;
-use crate::cloud::ui::{Act, OnAct, conflict, page, sidebar};
+use crate::cloud::ui::{Act, OnAct, conflict, e2ee, page, sidebar};
 use crate::design::{Avatar, Card, Notice, Progress, Separator, Spinner, StatusDot};
 use fdl_core::remote::cloud::status::*;
 
 type Cx<'a> = Context<'a, Gallery>;
 
-const STATES: [(&str, &str); 9] = [("signed-out", "未登录"), ("closed-beta", "不在测试名单"), ("signing-in", "登录中"), ("synced", "已同步"), ("syncing", "同步中"), ("attention", "需要处理"), ("offline", "离线"), ("full", "空间满"), ("expired", "登录过期")];
+const STATES: [(&str, &str); 21] = [("signed-out", "未登录"), ("closed-beta", "不在测试名单"), ("signing-in", "登录中"), ("synced", "已同步"), ("syncing", "同步中"), ("attention", "需要处理"), ("offline", "离线"), ("full", "空间满"), ("expired", "登录过期"), ("e2ee", "新设备请求"), ("e2ee-allowing", "核对数字"), ("e2ee-qr", "显示二维码"), ("e2ee-waiting", "本机等待允许"), ("e2ee-browser", "网页等待允许"), ("e2ee-first", "网页先开应用"), ("e2ee-several", "多个请求"),
+    ("own-setup", "自己的服务器"), ("own-token", "等令牌"), ("own-deploying", "部署中"), ("own-connected", "已连接"), ("own-link", "添加设备")];
 
 fn sample(state: &str) -> CloudStatus {
+    if let Some(own) = state.strip_prefix("own-") {
+        if own == "setup" { return CloudStatus { setup: Some(Setup::Choose), ..Default::default() } }
+        if own == "token" { return CloudStatus { setup: Some(Setup::Token { china: true }), ..Default::default() } }
+        if own == "deploying" { return CloudStatus { setup: Some(Setup::Deploying { step: 3, of: 6 }), ..Default::default() } }
+        let mut s = Cloud::sample("synced");
+        s.account = AccountState::SignedIn { email: String::new(), name: "Quiet".into(), picture: None };
+        s.usage = Some(fdl_core::remote::cloud::api::Usage { current: 312 << 20, history: 41 << 20, quota: 4 << 30 });
+        s.sign_ins.clear();
+        s.server = Some(OwnServer { base: "https://quiet-sync.han.workers.dev".into(), info: Some(fdl_core::remote::cloud::api::ServerInfo { version: "0.2.2".into(), storage: "do".into(), region: "apac".into(), key: "set".into(), quota: 4 << 30 }) });
+        if own == "link" { s.setup = Some(Setup::Link { link: "https://quiet-sync.han.workers.dev/pair#qp_5k2m7q3x9w4z6v8t2r5n7p3c4d".into(), app_link: "quietmd://open?view=sync&connect=https%3A%2F%2Fquiet-sync.han.workers.dev%2Fpair%23qp_5k2m7q3x9w4z6v8t2r5n7p3c4d".into(), expires: Some(fdl_core::remote::cloud::now() + 600_000), key: false }) }
+        return s;
+    }
     if state == "expired" {
         let mut s = Cloud::sample("synced");
         s.account = AccountState::Expired { email: "han.meimei@example.com".into() };
@@ -54,7 +67,7 @@ pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         seg = seg.child(Segment::new(("sync-st", i), *label).selected(picked == i).on_click(tap(cx, move |g, _, _| { g.pick.insert(("sync-state", 0), i); })));
     }
     // the home, or one of its pages (the folded rows open on the home)
-    const SUBS: [(Option<page::Sub>, &str); 6] = [(None, "首页"), (Some(page::Sub::SignIns), "登录方式"), (Some(page::Sub::Devices), "登录的设备"), (Some(page::Sub::Space), "云端空间"), (Some(page::Sub::Export), "导出数据"), (Some(page::Sub::Conflicts), "待确认的改动")];
+    const SUBS: [(Option<page::Sub>, &str); 7] = [(None, "首页"), (Some(page::Sub::SignIns), "登录方式"), (Some(page::Sub::Devices), "登录的设备"), (Some(page::Sub::Space), "云端空间"), (Some(page::Sub::Export), "导出数据"), (Some(page::Sub::Conflicts), "待确认的改动"), (Some(page::Sub::Encryption), "端到端加密")];
     let sub = g.at(("sync-sub", 0)).min(SUBS.len() - 1);
     let mut subs = Segmented::new();
     for (i, (_, label)) in SUBS.iter().enumerate() {
@@ -62,7 +75,7 @@ pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
     }
     let view = page::View { sub: SUBS[sub].0, elsewhere: true, deleted: true };
     let live = div().flex().flex_col().gap(px(16.)).child(seg).child(subs)
-        .child(div().w(px(640.)).child(page::page(&sample(STATES[picked].0), view, &on, None)));
+        .child(div().w(px(640.)).child(page::page(&sample(STATES[picked].0), view, &on, None, None)));
     #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
     let live = live.child(div().w(px(640.)).child(g.memos.clone()));
 
@@ -89,7 +102,7 @@ pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         let mut c = Card::new(id).w(px(640.));
         for (i, f) in list.iter().enumerate() { // in another sync service already: iCloud on, Dropbox off
             let drive = match f.key.as_str() { "a" => Some("icloud"), "i" => Some("dropbox"), _ => None };
-            c = c.child(page::folder_row(f, true, &on, None, drive, false)); if i + 1 < n { c = c.child(Separator::new()); } }
+            c = c.child(page::folder_row(f, true, &on, None, drive, false, i == 0)); if i + 1 < n { c = c.child(Separator::new()); } }
         c
     };
     let attention: Vec<FolderSync> = reasons.into_iter().enumerate().map(|(i, r)| folder(&format!("r{i}"), "Quiet Notes", SyncState::Attention(r))).collect();
@@ -104,7 +117,8 @@ pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         .child(item("同步中", heading(&folder("m2", "Archive", SyncState::Syncing { phase: Phase::Uploading, done: 3, total: 9, bytes: None }))))
         .child(item("已暂停", heading(&folder("m5", "Travel", SyncState::Paused { done: 3, total: 9 }))))
         .child(item("离线", heading(&folder("m3", "Recipes", SyncState::Offline))))
-        .child(item("需要处理", heading(&folder("m4", "Work", SyncState::Attention(Reason::QuotaFull)))));
+        .child(item("需要处理", heading(&folder("m4", "Work", SyncState::Attention(Reason::QuotaFull)))))
+        .child(item("已同步，端到端加密（锁）", heading(&folder("m6", "Diary", SyncState::Synced { at: now - 60_000 })).child(sidebar::lock(&folder("m6", "Diary", SyncState::Synced { at: now - 60_000 })))));
     let pop = sidebar::explain(&folder("p", "Work", SyncState::Attention(Reason::QuotaFull)), Some(quota), &on);
 
     let open = g.is(("sync-fold", 0));
@@ -119,6 +133,23 @@ pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         .child(item("反过来：这里已换成另一台的，折叠里是我的", conflict::bar_el("g-bar-5", &conflict::Bar { reverse: true, ..bar(blocks.clone(), "Ship the beta on Thursday.", 1) }, true, true, say(cx), |_, _| {}).w(px(640.))))
         .child(item("编辑时 Agent 也改了同一段（保存时合并）", conflict::bar_el("g-bar-6", &conflict::Bar { outside: true, device: "Claude Code".into(), ..bar(blocks.clone(), "Ship the beta on Friday.", 1) }, false, true, say(cx), |_, _| {}).w(px(640.))));
 
+    // end-to-end encryption's notices, each state of a pairing
+    let base = Cloud::sample("synced").e2ee;
+    let with = |p: Option<Pairing>, waiting: bool, joins: bool, remind: bool| E2ee { pairing: p, waiting, joins: if joins { vec![fdl_core::remote::cloud::status::E2eeJoin { id: "p1".into(), since: 0 }] } else { vec![] }, remind, ..base.clone() };
+    let e2ee_states = [
+        ("新设备请求接入（轮询到 join_requests）", with(None, false, true, false)),
+        ("允许后连接中", with(Some(Pairing::Allowing { digits: None }), false, false, false)),
+        ("核对四位数", with(Some(Pairing::Allowing { digits: Some("4729".into()) }), false, false, false)),
+        ("配对没完成", with(Some(Pairing::Stopped("The digits didn’t match, so it stopped. Nothing was shared.".into())), false, false, false)),
+        ("本机等待允许（自动请求中）", with(Some(Pairing::Asking { digits: None }), true, false, false)),
+        ("本机等待：显示四位数", with(Some(Pairing::Asking { digits: Some("4729".into()) }), true, false, false)),
+        ("本机等待：对方没允许", with(Some(Pairing::Stopped("The other device didn’t allow it.".into())), true, false, false)),
+        ("只剩一台设备、无系统托管：提醒一次", with(None, false, false, true)),
+        ("同时有两条请求：都不给允许", E2ee { joins: vec![fdl_core::remote::cloud::status::E2eeJoin { id: "p1".into(), since: 0 }, fdl_core::remote::cloud::status::E2eeJoin { id: "p2".into(), since: 0 }], ..base.clone() }),
+        ("恢复码不对（本机等待）", with(Some(Pairing::Stopped("That recovery code isn’t right. Check it and try again.".into())), true, false, false)),
+    ];
+    let e2ee_alerts = div().w(px(640.)).flex().flex_col().gap(px(12.)).children(e2ee_states.into_iter().map(|(label, e)| item(label, div().w(px(640.)).flex().flex_col().gap(px(8.)).children(e2ee::alerts(&e, &on)))));
+
     let comps = row()
         .child(item("Progress 0 / 40% / 15%+5% / 100%", div().w(px(240.)).flex().flex_col().gap(px(12.)).child(Progress::new(0.)).child(Progress::new(0.4)).child(Progress::new(0.15).then(0.05)).child(Progress::new(1.))))
         .child(item("Avatar 32 / 40 / 无名字", div().flex().items_center().gap(px(12.)).child(Avatar::new("Han Meimei")).child(Avatar::new("韩梅梅").sized(40.)).child(Avatar::new(""))))
@@ -132,6 +163,13 @@ pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         .child(group("可操作：设置 › 同步（切换状态）", live))
         .child(group("状态对照：文件夹的各种同步状态", div().child(rows(states, "g-sync-states"))))
         .child(group("状态对照：需要处理的每种原因（页顶的提示，一句话加按钮）", div().w(px(640.)).flex().flex_col().gap(px(12.)).children(page::alerts(&CloudStatus { folders: attention, usage: Some(fdl_core::remote::cloud::api::Usage { current: 1 << 30, history: 0, quota }), ..Default::default() }, &on))))
+        .child(group("状态对照：端到端加密的提示（页顶，只在需要时）", e2ee_alerts))
+        .child(group("端到端加密：没有文件夹时页面中间的提示（网页等待允许 / 显示四位数 / 先开应用）", div().w(px(440.)).flex().flex_col().gap(px(12.))
+            .children(["e2ee-browser", "e2ee-asking", "e2ee-first"].into_iter().filter_map(|st| e2ee::waiting_note(&Cloud::sample(st).e2ee)))))
+        .child(group("端到端加密：文件夹页和手机首页顶上的提示（等待加入、3 个加密文件夹打不开 / 一台新设备请求加入）", div().w(px(640.)).flex().flex_col().gap(px(12.))
+            .children(e2ee::home_alerts(&Cloud::sample("e2ee-waiting").e2ee, 3, &on))
+            .children(e2ee::home_alerts(&Cloud::sample("e2ee").e2ee, 0, &on))))
+        .child(group("端到端加密：给手机扫的二维码", div().child(e2ee::qr("quietmd://pair?p=demo&k=0123456789abcdef"))))
         .child(group("状态对照：侧栏标记", marks))
         .child(group("状态对照：点黄点打开的说明", div().child(pop)))
         .child(group("状态对照：冲突提示条", bars))

@@ -7,9 +7,10 @@ use std::path::Path;
 
 use fdl_core::remote::Error;
 use fdl_core::remote::cloud::api::{FileVersion, Library};
-use fdl_core::remote::cloud::local::{self, Api, Home, Link, Run};
+use fdl_core::remote::cloud::deploy::{self, Options, Step, Storage};
+use fdl_core::remote::cloud::local::{self, Api, Connection, Home, Link, Run};
 use fdl_core::remote::cloud::{api, signin};
-use fdl_core::remote::cloud::status::{AccountState, CloudStatus, FolderSync, Phase, Reason, SyncState};
+use fdl_core::remote::cloud::status::{AccountState, CloudStatus, FolderSync, OwnServer, Phase, Reason, SyncState};
 use fdl_core::top_folders::{TopFolderEntry, TopFolders};
 use serde_json::{Value, json};
 
@@ -28,6 +29,58 @@ pub(crate) fn err(e: Error) -> Fail {
         Error::NotFound(m) => fail("not_found", m),
         Error::RateLimited { .. } => fail("rate_limited", "too many requests just now").hint("try again in a minute"),
         e => fail("sync", e.to_string()),
+    }
+}
+
+fn http_for(base: &str) -> std::sync::Arc<dyn fdl_core::remote::Http + Send + Sync> { local::http_for(base, None) }
+
+/// A Cloudflare API token: piped in (`--token-stdin`), else `CLOUDFLARE_API_TOKEN`.
+fn cf_token(a: &Args) -> R<String> {
+    let t = if a.has("wrangler") { wrangler_token()? } else if a.has("token-stdin") { read_stdin("a Cloudflare API token")? } else { std::env::var("CLOUDFLARE_API_TOKEN").unwrap_or_default() };
+    let t = t.trim().to_string();
+    if t.is_empty() { return Err(fail("usage", "this needs a Cloudflare API token").hint(format!("make one at {} and pipe it in with --token-stdin, or set CLOUDFLARE_API_TOKEN", deploy::token_page()))) }
+    Ok(t)
+}
+
+/// The token `wrangler login` keeps (`wrangler auth token --json`: `{"type":"oauth","token":…}`), so an
+/// agent deploying for someone has them click Allow once instead of making a token; never printed.
+fn wrangler_token() -> R<String> {
+    let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+    let out = std::process::Command::new(npx).args(["-y", "wrangler@4", "auth", "token", "--json"]).stderr(std::process::Stdio::inherit()).output()
+        .map_err(|e| fail("usage", format!("couldn't run wrangler: {e}")).hint("--wrangler needs Node.js (npx); or make a token and use --token-stdin"))?;
+    let token = serde_json::from_slice::<serde_json::Value>(&out.stdout).ok().and_then(|v| v.get("token").and_then(|t| t.as_str()).map(str::to_string)).filter(|t| !t.is_empty());
+    token.ok_or_else(|| fail("usage", "wrangler has no Cloudflare sign-in").hint("run `npx wrangler login` and choose Allow in the browser, then try again"))
+}
+
+fn read_stdin(what: &str) -> R<String> {
+    use std::io::{IsTerminal, Read};
+    if std::io::stdin().is_terminal() { eprintln!("Paste {what}, then press Return:"); let mut l = String::new(); std::io::stdin().read_line(&mut l)?; return Ok(l) }
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// This computer syncs with a server of the person's own, or "this is for those".
+fn own(home: &Home) -> R<()> {
+    if home.self_hosted() { Ok(()) } else { Err(fail("not_own_server", "this computer syncs with Quiet's service, not a server of your own").hint("`quiet sync deploy` sets one up; `quiet sync connect LINK` connects to one")) }
+}
+
+fn step_text(s: Step) -> &'static str {
+    match s {
+        Step::Account => "Checking the Cloudflare account…",
+        Step::Database => "Making the database…",
+        Step::Storage => "Setting up storage…",
+        Step::Upload => "Uploading the server…",
+        Step::Address => "Giving it an address…",
+        Step::Waiting => "Waiting for it to come up…",
+    }
+}
+
+fn deploy_err(e: Error) -> Fail {
+    match e {
+        Error::Auth(m) => fail("cloudflare_token", format!("Cloudflare refused the token: {m}")).hint(format!("make one with the permissions this needs at {}", deploy::token_page())),
+        Error::Offline(m) => fail("offline", format!("can't reach Cloudflare: {m}")),
+        e => fail("deploy", e.to_string()),
     }
 }
 
@@ -198,7 +251,7 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
             let c = home.load();
             let mut devices = vec![];
             let mut epoch = 0;
-            if has { let u = unlocked()?; let u = u.lock().unwrap(); epoch = u.epoch(); devices = u.members.devices.values().filter(|d| d.revoked.is_none()).map(|d| json!({ "id": d.id, "name": d.name, "this": d.id == me.id })).collect(); }
+            if has { let u = unlocked()?; let u = u.lock().unwrap(); epoch = u.epoch(); devices = u.members.devices.values().filter(|d| d.revoked.is_none()).map(|d| json!({ "id": d.id, "name": u.device_name(&d.id).unwrap_or_default(), "this": d.id == u.device.id })).collect(); }
             let folders: Vec<Value> = c.folders.iter().map(|l| json!({ "folder": name_of(&l.path), "encrypted": c.encrypted.contains(&l.library) })).collect();
             if json_out { *out += &format!("{}
 ", json!({ "keys": has, "epoch": epoch, "devices": devices, "folders": folders })); return Ok(()) }
@@ -210,7 +263,6 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
         "setup" => {
             if home.device_keys().is_some() { return Err(fail("exists", "this device has its keys already")) }
             let (u, rk) = acc::setup(&api, DeviceKeys::generate(&me.id), &me.name).map_err(|e| fail("e2ee", e.0).hint("another device set the keys up already? `quiet sync e2ee join` pairs with it"))?;
-            home.set_device_keys(&u.device).map_err(err)?;
             home.keep_unlocked(u);
             let w = words_of(&rk);
             *out += &if json_out { format!("{}\n", json!({ "recovery_key": w })) } else { format!("End-to-end encryption is set up. Your recovery key (write it down; it is shown once, and without it and your devices nothing can be read again):\n\n{w}\n") };
@@ -220,7 +272,6 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
             let text = match a.get("words") { Some(w) => w.to_string(), None => ask("Recovery key: ").unwrap_or_default() };
             let rk = RecoveryKey::parse(&text).map_err(e2)?;
             let u = acc::recover(&api, &rk, DeviceKeys::generate(&me.id), &me.name).map_err(e2)?;
-            home.set_device_keys(&u.device).map_err(err)?;
             home.keep_unlocked(u);
             *out += if json_out { "{\"recovered\":true}\n" } else { "this device has the keys again\n" };
             Ok(())
@@ -240,7 +291,33 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
             let code = match a.pos.get(2) { Some(c) => c.clone(), None => ask("Code from the other device: ").unwrap_or_default() };
             let how = if code.starts_with("quietmd://") { Join::Qr(code) } else { Join::Code(code) };
             let u = acc::join(&api, DeviceKeys::generate(&me.id), &me.name, how, &Term).map_err(e2)?;
-            home.set_device_keys(&u.device).map_err(err)?;
+            home.keep_unlocked(u);
+            *out += if json_out { "{\"joined\":true}\n" } else { "this device has the keys now\n" };
+            Ok(())
+        }
+        // 允许: a new device that asked to be let in (`request`, or the app waiting on a new computer); the
+        // oldest one, or the pairing id given; waits up to --wait seconds (default 0) for one to ask.
+        "allow" => {
+            let u = unlocked()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(a.get("wait").and_then(|w| w.parse().ok()).unwrap_or(0));
+            let id = loop {
+                let open = acc::pending(&api).map_err(e2)?;
+                let pick = match a.pos.get(2) { Some(want) => open.into_iter().find(|i| i == want), None => open.into_iter().next() };
+                if let Some(id) = pick { break id }
+                if std::time::Instant::now() >= deadline { return Err(fail("not_found", "no device is asking to be let in").hint("on the new device, sign in (the app asks by itself) or run `quiet sync e2ee request`")) }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            };
+            let mut u = u.lock().unwrap();
+            let added = acc::allow(&api, &mut u, &id, &Term).map_err(e2)?;
+            home.note_trusted(&u);
+            *out += &if json_out { format!("{}\n", json!({ "added": added })) } else { format!("{} has the keys now\n", u.device_name(&added).unwrap_or(added)) };
+            Ok(())
+        }
+        // This device asks to be let in: a device that has the keys says 允许 (`allow`, or the app's notice).
+        "request" => {
+            if home.device_keys().is_some() { return Err(fail("exists", "this device has its keys already")) }
+            eprintln!("Waiting for another device to allow this one (Settings › Sync there, or `quiet sync e2ee allow`)…");
+            let u = acc::request(&api, DeviceKeys::generate(&me.id), &me.name, &Term).map_err(e2)?;
             home.keep_unlocked(u);
             *out += if json_out { "{\"joined\":true}\n" } else { "this device has the keys now\n" };
             Ok(())
@@ -252,11 +329,16 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
             let mut u = u.lock().unwrap();
             let hits: Vec<String> = u.members.devices.values().filter(|d| d.revoked.is_none() && (d.id.starts_with(spec.as_str()) || d.name == *spec)).map(|d| d.id.clone()).collect();
             let [id] = hits.as_slice() else { return Err(fail("not_found", format!("no single device {spec:?}")).hint("`quiet sync e2ee status` lists them")) };
-            if *id == me.id { return Err(fail("usage", "that is this device")) }
-            let libs: Vec<String> = api.libraries().map_err(err)?.into_iter().filter(|l| l.encrypted()).map(|l| l.id).collect();
-            u.revoke(&api, id, &libs).map_err(e2)?;
+            if *id == u.device.id { return Err(fail("usage", "that is this device")) }
+            u.revoke(&api, id).map_err(e2)?;
             home.note_trusted(&u);
             *out += if json_out { "{\"removed\":true}\n" } else { "removed; it can't read anything written from now on\n" };
+            Ok(())
+        }
+        // A new recovery code (导出恢复码): the one before stops working.
+        "recovery-code" => {
+            let w = home.new_recovery_words(&api, a.has("chinese")).map_err(err)?;
+            *out += &if json_out { format!("{}\n", json!({ "recovery_key": w })) } else { format!("Your new recovery key (write it down; it is shown once, and the one before no longer works):\n\n{w}\n") };
             Ok(())
         }
         // A synced folder's cloud copy encrypted, its history with it; the service lets go of the plaintext.
@@ -268,7 +350,7 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
             *out += &if json_out { format!("{}\n", json!({ "folder": t.key, "encrypted": true })) } else { format!("{} is end-to-end encrypted in the cloud now\n", name_of(&t.path)) };
             Ok(())
         }
-        s => Err(fail("usage", format!("no `quiet sync e2ee {s}`")).hint("status, setup, recover, pair, join, remove or encrypt")),
+        s => Err(fail("usage", format!("no `quiet sync e2ee {s}`")).hint("status, setup, recover, recovery-code, pair, join, allow, request, remove or encrypt")),
     }
 }
 
@@ -279,6 +361,84 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
     let sub = a.pos.first().map(String::as_str).unwrap_or("status");
     let arg = |i: usize, what: &str| a.pos.get(i).map(String::as_str).ok_or_else(|| fail("usage", format!("missing {what}")).hint("`quiet help sync` shows how to call it"));
     match sub {
+        "login" if home.self_hosted() => Err(fail("own_server", format!("this computer syncs with your own server, {}", local::host(&home.base)))
+            .hint("`quiet sync server official` goes back to Quiet's service")),
+        "deploy" => {
+            let token = cf_token(a)?;
+            let mut o = Options::new(env!("CARGO_PKG_VERSION"));
+            if let Some(n) = a.get("name") { o.name = n.into() }
+            o.account = a.get("account").map(String::from);
+            o.region = a.get("region").map(String::from);
+            o.domain = a.get("domain").map(String::from);
+            o.storage = match a.get("storage").unwrap_or("auto") { "auto" => Storage::Auto, "do" => Storage::DurableObjects, "r2" => Storage::R2, x => return Err(fail("bad_args", format!("--storage {x:?}: auto, do or r2"))) };
+            if let Some(q) = a.get("quota-gb") { o.quota = Some(q.parse::<u64>().map_err(|_| fail("bad_args", "--quota-gb takes a whole number"))? << 30) }
+            let cf = local::http_for(deploy::API, None);
+            let d = deploy::deploy(&*cf, &token, &o, &|st| eprintln!("{}", step_text(st))).map_err(deploy_err)?;
+            // The key is in the link alone: a connection that fails still leaves it with the person.
+            let (home, _) = local::connect(http_for(&d.connection.base), &d.connection, PLATFORM)
+                .map_err(|e| { let f = err(e); let h = format!("the server is up; connect to it with `quiet sync connect {}` (keep the link to yourself)", d.connection.link()); f.hint(h) })?;
+            home.update(|c| c.worker = Some(d.name.clone())).map_err(err)?;
+            *out += &if json_out { format!("{}\n", json!({ "server": home.base, "workers_dev": d.workers_dev, "account": d.account, "name": d.name, "storage": d.storage, "region": d.region, "link": d.connection.link() })) } else {
+                format!("Your server is up at {} and this computer syncs with it.\nThe link below connects any device (keep it to yourself; `quiet sync rotate-key` makes a new one):\n{}\n\nNext: `quiet sync on FOLDER`; on a phone, `quiet sync pair` shows a code to scan.\n", home.base, d.connection.link())
+            };
+            Ok(())
+        }
+        "connect" => {
+            let text = match (a.pos.get(1).map(String::as_str), a.pos.get(2)) {
+                (Some("-") | None, _) => read_stdin("a connection link")?,
+                (Some(addr), Some(k)) => format!("{addr} {k}"),
+                (Some(l), None) => l.to_string(),
+            };
+            let c = Connection::parse(&text).ok_or_else(|| fail("bad_args", "that isn't a connection link").hint("paste the whole link, https://…/pair#…, or the address and the key"))?;
+            let (home, _) = local::connect(http_for(&c.base), &c, PLATFORM).map_err(|e| match e {
+                Error::Auth(m) => fail("bad_key", m).hint("the key may have been replaced, or the code used or run out: `quiet sync pair` on a connected device gives a new one"),
+                e => err(e),
+            })?;
+            *out += &if json_out { format!("{}\n", json!({ "server": home.base })) } else { format!("connected to {}; this computer syncs with it from now on (`quiet sync on FOLDER`)\n", local::host(&home.base).replace('_', ":")) };
+            Ok(())
+        }
+        "server" => {
+            let data = home.data.clone();
+            match a.pos.get(1).map(String::as_str) {
+                None => { *out += &if json_out { format!("{}\n", json!({ "server": home.base, "own": home.self_hosted() })) } else { format!("{}{}\n", home.base, if home.self_hosted() { " (your own)" } else { " (Quiet's service)" }) }; }
+                Some("official") => {
+                    local::select(&data, None).map_err(err)?;
+                    *out += &format!("this computer syncs with Quiet's service again ({})\n", local::official_base());
+                }
+                Some(addr) => {
+                    let base = local::server_base(addr).ok_or_else(|| fail("bad_args", format!("{addr:?} isn't a server address")))?;
+                    if Home::for_base(&base).token().is_none() { return Err(fail("not_connected", format!("this computer hasn't connected to {base}")).hint("`quiet sync connect LINK` connects with its link")) }
+                    local::select(&data, Some(&base)).map_err(err)?;
+                    *out += &format!("this computer syncs with {base} again\n");
+                }
+            }
+            Ok(())
+        }
+        "pair" => {
+            own(&home)?;
+            run(&home)?;
+            let p = api(&home).pair_code().map_err(|e| noting(&home, e))?;
+            let c = Connection::parse(&p.link).ok_or_else(|| fail("sync", "the server sent a link this version can't read"))?;
+            if json_out { *out += &format!("{}\n", json!({ "link": p.link, "app_link": c.app_link(), "expires": p.expires })); return Ok(()) }
+            *out += &format!("{}\nScan it with the phone's camera and choose Open in Quiet, or paste this link in Quiet on the other device (Settings › Sync › Your own server):\n{}\nIt works once, until {}.\n", local::qr_text(&c.app_link()), p.link, fmt_time(p.expires));
+            Ok(())
+        }
+        "rotate-key" => {
+            own(&home)?;
+            run(&home)?;
+            let k = api(&home).rotate_key().map_err(|e| noting(&home, e))?;
+            *out += &if json_out { format!("{}\n", json!({ "link": k.link })) } else { format!("New key made: the old link no longer connects anything; devices already connected stay connected.\nThe new link:\n{}\n", k.link) };
+            Ok(())
+        }
+        "upgrade-server" => {
+            own(&home)?;
+            let name = a.get("name").map(String::from).or_else(|| deploy::worker_name(&home.base)).or_else(|| home.load().worker).ok_or_else(|| fail("usage", "which Worker? the server isn't on workers.dev").hint("pass --name WORKER"))?;
+            let token = cf_token(a)?;
+            let cf = local::http_for(deploy::API, None);
+            deploy::upgrade(&*cf, &token, a.get("account"), &name, env!("CARGO_PKG_VERSION")).map_err(deploy_err)?;
+            *out += &format!("{name} now runs the server of Quiet {}\n", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "login" if a.has("email") || a.get("email").is_some() => {
             let u = email_login(&home, a)?;
             *out += &if json_out { format!("{}\n", json!({ "signed_in": u })) } else { format!("signed in as {}\n", u.email) };
@@ -335,7 +495,10 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
         "status" => {
             let s = status(&home);
             if json_out { *out += &format!("{}\n", serde_json::to_string(&s).unwrap()); return Ok(()) }
+            let own = s.server.as_ref().map(|v| local::host(&v.base).replace('_', ":"));
             *out += &match &s.account {
+                AccountState::SignedIn { .. } if let Some(h) = &own => format!("connected to your server {h}{}\n", s.usage.map(|u| format!(", {} of {} used", size(u.current + u.history), size(u.quota))).unwrap_or_default()),
+                AccountState::SignedOut | AccountState::SigningIn | AccountState::Expired { .. } if let Some(h) = &own => format!("not connected to your server {h} (`quiet sync connect LINK`, or `quiet sync server official`)\n"),
                 AccountState::SignedOut | AccountState::SigningIn => "not signed in (`quiet sync login`)\n".to_string(),
                 AccountState::SignedIn { email, .. } => format!("signed in as {email}{}\n", s.usage.map(|u| format!(", {} of {} used", size(u.current + u.history), size(u.quota))).unwrap_or_default()),
                 AccountState::Expired { email } => format!("the sign-in of {email} ran out (`quiet sync login`)\n"),
@@ -722,7 +885,8 @@ pub fn status(home: &Home) -> CloudStatus {
         FolderSync { key: e.key.clone(), name: name_of(&e.path), library: link.map(|l| l.library.clone()), state, conflicts: home.conflicts(&e.key) }
     }).collect();
     let elsewhere = libs.into_iter().filter(|l| !c.folders.iter().any(|x| x.library == l.id)).collect();
-    CloudStatus { account, usage, folders, elsewhere, ..Default::default() }
+    let server = home.self_hosted().then(|| OwnServer { base: home.base.clone(), info: api.status().ok().and_then(|s| s.server) });
+    CloudStatus { account, usage, folders, elsewhere, server, ..Default::default() }
 }
 
 #[cfg(test)]

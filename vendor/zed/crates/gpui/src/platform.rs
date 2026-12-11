@@ -1458,6 +1458,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// the same value; implementations act only on a change. A no-op where unsupported.
     fn set_ime_active(&self, _active: bool) {}
 
+    /// quiet.md: shows the system's edit menu at `position` (window coordinates, the point it
+    /// hangs over) with `items`, or moves the one showing there when the items are the same.
+    /// `pick` gets the index of the item chosen, or `None` when the person closed the menu
+    /// without choosing. An item marked `paste` is the system's own 粘贴, which reads the
+    /// clipboard without asking (iOS asks "允许粘贴" for a read that isn't one); choosing it
+    /// sends ⌘V instead of `pick`. `false` where there is none (the app draws its own).
+    fn show_edit_menu(&self, _position: Point<Pixels>, _items: Vec<EditMenuItem>, _pick: Box<dyn Fn(Option<usize>)>) -> bool { false }
+
+    /// quiet.md: puts away the edit menu `show_edit_menu` showed (no `pick` for it).
+    fn hide_edit_menu(&self) {}
+
     // Mobile platform methods.
 
     /// The regions of this window currently obscured or reserved by the
@@ -2600,6 +2611,15 @@ pub trait InputHandler: 'static {
 /// input-session attributes (on web, DOM attributes of the hidden editable
 /// element such as `autocorrect` and `enterkeyhint`).
 ///
+/// quiet.md: one entry of the system edit menu (`Window::show_edit_menu`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditMenuItem {
+    /// What it says.
+    pub label: SharedString,
+    /// The system's own 粘贴 (its label is the system's).
+    pub paste: bool,
+}
+
 /// The default disables all text assistance and requests no particular action
 /// key presentation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2615,6 +2635,10 @@ pub struct TextInputConfiguration {
     /// quiet.md: the field takes digits only (a sign-in code): software keyboards show their
     /// number pad (iOS `UIKeyboardType::NumberPad`, Android `TYPE_CLASS_NUMBER`).
     pub numeric: bool,
+    /// quiet.md: the field takes an email address: software keyboards show their email layout
+    /// (iOS `UIKeyboardType::EmailAddress`, Android `TYPE_TEXT_VARIATION_EMAIL_ADDRESS`, where a
+    /// Chinese input method types `.` rather than `。`).
+    pub email: bool,
 }
 
 /// Automatic capitalization applied by software keyboards.
@@ -3169,6 +3193,9 @@ pub enum CursorStyle {
     /// No pointer: the element draws its own in its place (a drawing app's eraser circle)
     /// corresponds to the CSS cursor value `none` (Linux shows a crosshair)
     None,
+    /// A cursor indicating that something can be moved in any direction
+    /// corresponds to the CSS cursor value `move`
+    Move,
 }
 
 /// A clipboard item that should be copied to the clipboard
