@@ -390,6 +390,14 @@ pub fn start(window: &mut Window, cx: &mut App) {
                     eprintln!("devtools: sel {} {}", rest.trim(), at.unwrap_or_else(|| "none".into()));
                     continue
                 }
+                // `native-cursors`: has the platform make its cursor for every style (GPUI's debug state
+                // matches each against the current one) and logs `native-cursors ok`; a cursor the
+                // system throws on ends the run instead (#688, tools/harness/board_open_hover.py).
+                "native-cursors" => {
+                    let s = cx.update(|cx| cx.debug_state());
+                    eprintln!("devtools: native-cursors ok {}", s["platform"]["current_cursor_style"]);
+                    continue
+                }
                 // `pointer <x> <y>`: logs the pointer the window asks for there (`pointer <x> <y> <style>`).
                 // `pointers <name> [step]`: the pointer at every `step` points (default 4) as a grid in
                 // `<FDL_SHOTS>/<name>.pointers`, a letter a point (`.` arrow, `h` hand, `i` I-beam, `g` grab,
@@ -434,6 +442,66 @@ pub fn start(window: &mut Window, cx: &mut App) {
                     if let Err(e) = result {
                         eprintln!("devtools: selection: {e}");
                         std::process::exit(3);
+                    }
+                    continue
+                }
+                // `listed`: waits up to 10 minutes for the library's listing (a first read of a big
+                // library on Windows), so that what follows finds the parse cache written.
+                "listed" => {
+                    let end = Instant::now() + Duration::from_secs(600);
+                    while Instant::now() < end && !LISTED.load(std::sync::atomic::Ordering::Relaxed) {
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                    }
+                    continue
+                }
+                // `update`: 检查更新 at once, waits up to a minute for the package to be staged, logs
+                // `update-restart epoch-ms <ms>` and restarts into it as the 重启 button does
+                // (tools/perf/update_restart.py times what follows from outside).
+                "update" => {
+                    cx.update(|cx| if matches!(crate::update::state(cx), crate::update::State::Idle | crate::update::State::Failed(_)) { crate::update::check(true, cx) });
+                    let end = Instant::now() + Duration::from_secs(60);
+                    while Instant::now() < end && !cx.update(|cx| matches!(crate::update::state(cx), crate::update::State::Ready(..))) {
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                    }
+                    emit(format!("devtools: update-restart epoch-ms {:.1}", epoch_ms()));
+                    cx.update(crate::update::install);
+                    continue
+                }
+                // `trace <ms> <label> [<lines> <count> <gap ms>]`: draws a frame every 8 ms for that
+                // long, as a 120 Hz display asks while something moves, running what waits for the
+                // next frame first (a mouse wheel's glide), and logs where the page in front is
+                // scrolled after each: `trace <label> <ms since start> <y>`, the settings page's or the
+                // document's offset. With the numbers, `count` notches of `lines` (as `notch`, at the
+                // window's middle) go in from the start, `gap` ms apart.
+                "trace" => {
+                    let mut it = rest.split_whitespace();
+                    let ms: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(300);
+                    let label = it.next().unwrap_or("").to_string();
+                    let n: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();
+                    let (lines, count, gap) = (n.first().copied().unwrap_or(0.), n.get(1).copied().unwrap_or(0.) as u32, n.get(2).copied().unwrap_or(50.));
+                    let start = Instant::now();
+                    let end = start + Duration::from_millis(ms);
+                    let mut sent = 0;
+                    loop {
+                        if sent < count && start.elapsed().as_secs_f32() * 1e3 >= sent as f32 * gap {
+                            sent += 1;
+                            let _ = handle.update(cx, |_, window, cx| {
+                                let s = window.viewport_size();
+                                let event = ScrollEvent { position: point(s.width / 2., s.height / 2.), delta: ScrollDelta::Lines(point(0., -lines)), modifiers: held(), ..Default::default() };
+                                window.dispatch_event(PlatformInput::Scroll(event), cx);
+                            });
+                        }
+                        if Instant::now() >= end { break }
+                        cx.background_executor().timer(Duration::from_millis(8)).await;
+                        let y = handle.update(cx, |root, window, cx| {
+                            window.run_next_frame_callbacks(cx);
+                            if window.needs_draw() { window.draw(cx).clear(cx); }
+                            let ws = root.downcast::<crate::app::Workspace>().ok()?;
+                            let w = ws.read(cx);
+                            Some(if w.view == crate::app::View::Settings { -f32::from(w.settings_scroll.offset().y) }
+                                 else { f32::from(w.editor.as_ref()?.read(cx).list.scroll_px_offset_for_scrollbar().y).abs() })
+                        }).ok().flatten();
+                        eprintln!("devtools: trace {label} {:.1} {}", start.elapsed().as_secs_f64() * 1e3, y.map_or("none".into(), |y| format!("{y:.1}")));
                     }
                     continue
                 }
@@ -845,6 +913,42 @@ fn flush_frames() {
 /// A click or key just sent (`FDL_FRAMES`): the next frame logs how long after it it was
 /// painted (`devtools: step <step> to frame <ms>`), the handler's work included.
 static STEP: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+/// The wall clock in ms since 1970, for lining up what several processes log.
+pub fn epoch_ms() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0., |d| d.as_secs_f64() * 1e3) }
+
+/// With `FDL_FRAMES`: `<what> epoch-ms <ms>`, for timing what happens across processes.
+pub fn mark(what: &str) {
+    if what == "listed" { LISTED.store(true, std::sync::atomic::Ordering::Relaxed) }
+    if frames_on() { emit(format!("devtools: {what} epoch-ms {:.1}", epoch_ms())) }
+}
+/// The library's listing is in (the step `listed` waits for it).
+static LISTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A timing line on stderr, and appended to `FDL_MARKS` when set: a copy started by the update's helper
+/// (Windows) has no stderr anyone reads.
+fn emit(line: String) {
+    eprintln!("{line}");
+    if let Some(path) = std::env::var_os("FDL_MARKS") && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// When the kernel started this process (macOS; 0 elsewhere), on [`epoch_ms`]'s clock.
+fn exec_epoch_ms() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        // proc_bsdinfo (sys/proc_info.h, 136 bytes): pbi_start_tvsec and _tvusec end it.
+        unsafe extern "C" { fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32; }
+        let mut info = [0u8; 136];
+        if unsafe { proc_pidinfo(std::process::id() as i32, 3, 0, info.as_mut_ptr(), 136) } == 136 {
+            let at = |o: usize| u64::from_ne_bytes(info[o..o + 8].try_into().unwrap_or_default()) as f64;
+            return at(120) * 1e3 + at(128) / 1e3;
+        }
+    }
+    0.
+}
+
 static FIRST_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Called first thing in the root's render.
@@ -861,8 +965,7 @@ pub fn frame_probe() -> Option<AnyElement> {
         let instr = instructions().saturating_sub(FRAME_INSTR.with(|i| i.get())) as f64 / 1e6;
         // The first frame at once, with the wall clock, for timing a launch from outside.
         if FIRST_FRAME.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0., |d| d.as_secs_f64() * 1e3);
-            eprintln!("devtools: first-frame epoch-ms {epoch:.1} draw {:.2}", t0.elapsed().as_secs_f64() * 1e3);
+            emit(format!("devtools: first-frame epoch-ms {:.1} draw {:.2} exec epoch-ms {:.1}", epoch_ms(), t0.elapsed().as_secs_f64() * 1e3, exec_epoch_ms()));
         }
         if let Some((step, at)) = STEP.lock().unwrap().take() { frame_log(format!("devtools: step {step} to frame {:.2}", at.elapsed().as_secs_f64() * 1e3)); }
         frame_log(format!("devtools: frame-time {:.4} draw {:.2} gap {gap:.2} minstr {instr:.2}", since_launch(t0), t0.elapsed().as_secs_f64() * 1e3));
@@ -1338,7 +1441,7 @@ fn mouse_step(view: usize, cmd: &str, n: &[f32]) -> bool {
 
 fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
     match cmd {
-        "move" | "dragto" | "dragby" if BENCHING.load(std::sync::atomic::Ordering::Relaxed) => {
+        "move" | "dragto" | "dragby" if cfg!(windows) || BENCHING.load(std::sync::atomic::Ordering::Relaxed) => {
             let n = nums(rest);
             if n.len() >= 2 {
                 let (x, y) = match cmd {
@@ -1348,6 +1451,23 @@ fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
                 };
                 let pressed_button = (cmd != "move").then_some(MouseButton::Left);
                 window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: point(px(x), px(y)), pressed_button, modifiers: Modifiers::default() }), cx);
+            }
+        }
+        #[cfg(windows)]
+        "click" | "down" | "up" => {
+            let n = nums(rest);
+            if n.len() >= 2 {
+                let position = point(px(n[0]), px(n[1]));
+                let modifiers = held();
+                let button = MouseButton::Left;
+                if cmd != "up" {
+                    *DRAG_AT.lock().unwrap() = (n[0], n[1]);
+                    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }), cx);
+                }
+                if cmd != "down" {
+                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }), cx);
+                }
             }
         }
         // A finger: `tdown x y`, `tmove x y`, `tup x y`, raw touches through
@@ -1495,6 +1615,16 @@ fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
                 window.dispatch_event(PlatformInput::Scroll(event), cx);
             }
         }
+        // `notch x y n`: a mouse wheel's notch, n lines (positive reveals what is below), as a
+        // wheel without precise deltas sends them; `wheelglide on|off`: whether notches glide in.
+        "notch" => {
+            let n = nums(rest);
+            if n.len() >= 3 {
+                let event = ScrollEvent { position: point(px(n[0]), px(n[1])), delta: ScrollDelta::Lines(point(0., -n[2])), modifiers: held(), ..Default::default() };
+                window.dispatch_event(PlatformInput::Scroll(event), cx);
+            }
+        }
+        "wheelglide" => gpui::set_wheel_glide(rest.trim() != "off"),
         "pinch" => {
             let n = nums(rest);
             if n.len() >= 3 {
@@ -1672,8 +1802,9 @@ fn capture(_: &mut Window, _: &mut App, path: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn capture(_: &mut Window, _: &mut App, _: &str) -> anyhow::Result<()> {
-    anyhow::bail!("capture is only implemented on macOS")
+fn capture(window: &mut Window, cx: &mut App, path: &str) -> anyhow::Result<()> {
+    window.render_offscreen(cx)?.save(path)?;
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]

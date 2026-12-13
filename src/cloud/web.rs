@@ -146,6 +146,8 @@ pub(crate) async fn read_kept(url: &str) -> Result<Vec<u8>, String> { opfs_read(
 /// moved before it was shown): asked again a few times before it counts as missing. One the
 /// worker has sent meanwhile stays as sent.
 fn fetch_lazy(path: PathBuf, url: String) {
+    // a guide's picture: put in when assets-late.bin comes (`guide_pictures`)
+    if url.starts_with(LATE) { return }
     wasm_bindgen_futures::spawn_local(async move {
         let mut r = opfs_read(&url).await;
         for wait in [150, 400, 1000, 2500] {
@@ -314,7 +316,7 @@ fn handle(msg: &JsValue) {
                 let mut p = p.borrow_mut();
                 // Said once, at start (connecting starts the page over).
                 if t == "ready" && let Some(v) = json::<serde_json::Value>(&get(msg, "server")) && let Some(base) = v.get("base").and_then(|b| b.as_str()) {
-                    p.server = Some(OwnServer { base: base.into(), info: None });
+                    p.server = Some(OwnServer { base: base.into(), info: None, cloudflare: false });
                     p.token = v.get("token").and_then(|t| t.as_str()).filter(|t| !t.is_empty()).map(String::from);
                 }
                 if let Some(u) = json(&get(msg, "user")) { p.user = Some(u) }
@@ -383,13 +385,37 @@ pub fn seed_guides(chinese: bool) -> anyhow::Result<()> {
     for n in [false, true].map(fdl_core::guides::folder_name) { let r = Path::new(LOCAL_ROOT).join(n); if r.fs_exists() && !guides_mark(n).fs_exists() { let _ = vfs::remove_dir_all(&r); } }
     if guides_mark(name).fs_exists() { return Ok(()) }
     crate::guides::initialize(&root, chinese)?;
+    // Their pictures come after the first frame (assets-late.bin): meanwhile each is a lazy file of
+    // the size it will have, so a guide lays out as it will be and shows them loading.
+    let mut waiting = false;
+    for (rel, size) in crate::assets::guide_pictures() {
+        let p = root.join(rel);
+        if !p.fs_exists() { if let Some(d) = p.parent() { let _ = vfs::create_dir_all(d); } vfs::add_lazy_sized(&p, format!("{LATE}{rel}"), *size); waiting = true }
+    }
     // The worker keeps them in order: the mark, after every file, says the copy is whole.
     send_edits();
-    vfs::write(guides_mark(name), b"")?;
-    send_edits();
+    if waiting { wasm_bindgen_futures::spawn_local(guide_pictures(root, name)) } else { vfs::write(guides_mark(name), b"")?; send_edits(); }
     let opened = PAGE.with(|p| p.borrow().shown_opened());
     list_folders(&opened);
     Ok(())
+}
+
+/// The url of a guide's picture not here yet: it comes in assets-late.bin (`guide_pictures`), not
+/// from the worker, which is sent it once it is here.
+const LATE: &str = "late:";
+
+/// The guides' pictures, put in as they come in assets-late.bin, then the mark that says the copy is
+/// whole. Gone meanwhile (signed in): nothing.
+async fn guide_pictures(root: PathBuf, name: &'static str) {
+    if !crate::web::late_ready().await { return }
+    if !root.fs_exists() { return }
+    for p in vfs::lazy_under(&root) {
+        let Some(rel) = vfs::lazy_url(&p).and_then(|u| u.strip_prefix(LATE).map(str::to_string)) else { continue };
+        if let Some(b) = fdl_core::guides::picture(&rel) { let _ = vfs::write(&p, b); }
+    }
+    PAGE.with(|p| p.borrow_mut().arrived = true);
+    send_edits();
+    if root.fs_exists() && vfs::write(guides_mark(name), b"").is_ok() { send_edits() }
 }
 
 thread_local! { static EDITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
@@ -582,6 +608,8 @@ fn send_edits() {
             // A picture copied or moved before it was shown: the worker takes it from where it
             // has it, and from then on it is read from here. Already here: nothing to send.
             else if let Some(url) = vfs::lazy_url(&path) {
+                // a guide's picture still to come: sent once it is here
+                if url.starts_with(LATE) { continue }
                 let here = path.to_string_lossy().into_owned();
                 if url == here { continue }
                 set(&o, "from", &url.as_str().into());
@@ -1184,7 +1212,9 @@ pub fn use_server(_base: Option<&str>, _cx: &mut App) { set_setup(None) }
 pub fn connect(text: &str, _cx: &mut App) {
     use fdl_core::remote::cloud::local::Connection;
     let Some(c) = Connection::parse(text) else {
-        return own_failed(crate::settings::tr("这不是连接链接。请粘贴完整的链接（https://…/pair#…），或者地址和密钥。", "That isn’t a connection link. Paste the whole link (https://…/pair#…), or the address and the key."));
+        // the server's address alone: what's missing and where to get it
+        if let Some(base) = Connection::address_only(text) { return set_setup(Some(Setup::Address { base, cloudflare: false })) }
+        return own_failed(super::ui::own::not_a_link());
     };
     if PAGE.with(|p| p.borrow().user.is_some()) {
         return own_failed(crate::settings::tr("先退出 Quiet 账号，再连接自己的服务器。", "Sign out of your Quiet account first, then connect to your own server."));
@@ -1208,7 +1238,10 @@ fn connect_error(e: &str, host: &str) -> String {
     match v.get("kind").and_then(|k| k.as_str()) {
         Some("auth") => crate::settings::tr("密钥或配对码不对：可能已经更换了密钥，或者配对码用过、过期了。在已连接的设备上点「添加设备」拿一个新的。", "The key or code didn’t work: the key may have been replaced, or the code used or expired. Get a new one with Add Device on a connected device.").into(),
         // A network error, or the server's CORS not letting this page in (the browser says no more).
-        Some("offline") => crate::localized_format!("连不上 {}。检查地址是否正确；如果服务器设置了 ALLOWED_ORIGINS，要把 https://app.quiet.md 加进去。", "Can’t reach {}. Check the address; if the server sets ALLOWED_ORIGINS, it needs to include https://app.quiet.md.", host),
+        Some("offline") => {
+            let m = crate::localized_format!("连不上 {}。检查地址是否正确；如果服务器设置了 ALLOWED_ORIGINS，要把 https://app.quiet.md 加进去。", "Can’t reach {}. Check the address; if the server sets ALLOWED_ORIGINS, it needs to include https://app.quiet.md.", host);
+            if host.ends_with(".workers.dev") { format!("{m}{}", crate::settings::tr("workers.dev 的地址在部分地区（比如中国大陆）连接不稳定，可以给服务器绑一个自己的域名。", " workers.dev addresses are unreliable in some regions (such as mainland China); a domain of your own for the server helps.")) } else { m }
+        }
         Some("signed_in") => crate::settings::tr("先退出 Quiet 账号，再连接自己的服务器。", "Sign out of your Quiet account first, then connect to your own server.").into(),
         _ => message,
     }
@@ -1245,8 +1278,11 @@ fn toast_failed(title: &str, e: String) { MAKE_FAILED.with(|f| *f.borrow_mut() =
 /// Closes what the Sync page shows of a setup (a link shown, a failure).
 pub fn dismiss_setup(_cx: &mut App) { set_setup(None) }
 
-/// Deploying is the app's (Cloudflare's API takes no calls from a web page).
-pub fn await_token(_cx: &mut App) {}
+/// Deploying and finding a key again with Cloudflare are the app's (Cloudflare's API takes no calls from a web page).
+pub fn await_token(_recover: Option<String>, _cx: &mut App) {}
+pub fn recover(_token: Option<&str>, _base: &str, _cx: &mut App) {}
+/// A browser holds one server at a time and nothing of one it left: what's needed to connect to it.
+pub fn reconnect(base: &str, _cx: &mut App) { set_setup(Some(Setup::Address { base: base.to_string(), cloudflare: false })) }
 /// What the worker says of this browser and the account's keys (`quiet_web_sync::core::Unlock`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -1287,6 +1323,6 @@ pub fn e2ee(act: super::E2eeAct, _cx: &mut App) {
         _ => {}
     }
 }
-pub fn new_recovery_words(_chinese: bool, _cx: &mut App) -> Task<Result<String, String>> { Task::ready(Err(String::new())) }
+pub fn new_recovery_code(_cx: &mut App) -> Task<Result<String, String>> { Task::ready(Err(String::new())) }
 pub fn failed(_m: String, _cx: &mut App) {}
 pub fn set_recovery_password(_password: Option<String>, _cx: &mut App) -> Task<Result<(), String>> { Task::ready(Err(String::new())) }

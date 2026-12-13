@@ -3407,7 +3407,7 @@ async function home(env, base, req) {
   if (s.key === "weak") return page(req, t("Quiet \u540C\u6B65\u670D\u52A1\u5668", "Quiet sync server"), `${about}<p class="bad">${t(`\u673A\u5BC6 QUIET_KEY \u592A\u77ED\uFF0C\u81F3\u5C11\u8981 ${MIN_KEY} \u4E2A\u5B57\u7B26\uFF1A\u5728 Cloudflare \u91CC\u6539\u957F\u4E00\u70B9\u518D\u56DE\u6765\u3002`, `The secret QUIET_KEY is too short (${MIN_KEY}+ characters): make it longer in Cloudflare, then come back.`)}</p>${details}`);
   return page(req, t("Quiet \u540C\u6B65\u670D\u52A1\u5668", "Quiet sync server"), `${about}
 <p><b>${t("\u8FDE\u63A5\u8BBE\u5907\uFF1A", "Connect a device:")}</b>${t("\u5728\u5DF2\u7ECF\u8FDE\u4E0A\u7684\u8BBE\u5907\u4E0A\u70B9\u300C\u8BBE\u7F6E \u203A \u540C\u6B65 \u203A \u6DFB\u52A0\u8BBE\u5907\u300D\uFF0C\u626B\u7801\u6216\u8005\u590D\u5236\u94FE\u63A5\u3002\u90E8\u7F72\u65F6\u81EA\u5DF1\u8BBE\u4E86 QUIET_KEY \u7684\uFF0C\u5728\u4E0B\u9762\u586B\u5B83\uFF0C\u5F97\u5230\u8FDE\u63A5\u94FE\u63A5\u3002", "on a device that's connected, choose Settings \u203A Sync \u203A Add Device and scan its code or copy its link. If you set QUIET_KEY when deploying, enter it below for a connection link.")}</p>${keyForm(req)}${details}
-<p class="muted">${t("\u4E22\u4E86\u94A5\u5319\uFF1F\u5728\u5DF2\u8FDE\u63A5\u7684\u8BBE\u5907\u4E0A\u300C\u66F4\u6362\u5BC6\u94A5\u300D\uFF1B\u6216\u8005\u5728 Cloudflare \u91CC\u8BBE\u4E00\u4E2A\u65B0\u7684 QUIET_KEY\uFF0C\u5E76\u5728 D1 \u6570\u636E\u5E93 quiet-sync \u4E0A\u6267\u884C <code>DELETE FROM selfhost WHERE k = 'key_hash'</code>\u3002", "Lost the key? Choose Change Key on a connected device, or set a new QUIET_KEY in Cloudflare and run <code>DELETE FROM selfhost WHERE k = 'key_hash'</code> on the D1 database quiet-sync.")}</p>`);
+<p class="muted">${t(`\u6CA1\u6709\u5DF2\u8FDE\u63A5\u7684\u8BBE\u5907\u3001\u94FE\u63A5\u4E5F\u6CA1\u5B58\uFF1F\u5728\u7535\u8111\u4E0A\u7684 Quiet \u91CC\u6253\u5F00\u300C\u8BBE\u7F6E \u203A \u540C\u6B65 \u203A \u81EA\u5DF1\u7684\u670D\u52A1\u5668\u300D\uFF0C\u7C98\u8D34\u8FD9\u4E2A\u5730\u5740\uFF08<code>${esc(base)}</code>\uFF09\uFF0C\u70B9\u300C\u7528 Cloudflare \u627E\u56DE\u2026\u300D\uFF1A\u7528\u90E8\u7F72\u5B83\u7684 Cloudflare \u8D26\u53F7\u751F\u6210\u4E00\u628A\u65B0\u94A5\u5319\u5E76\u8FDE\u4E0A\u3002\u4E5F\u53EF\u4EE5\u5728 Cloudflare \u91CC\u8BBE\u4E00\u4E2A\u65B0\u7684 QUIET_KEY\uFF0C\u5E76\u5728 D1 \u6570\u636E\u5E93 quiet-sync \u4E0A\u6267\u884C <code>DELETE FROM selfhost WHERE k = 'key_hash'</code>\u3002`, `No device connected and no link kept? In Quiet on a computer, open Settings \u203A Sync \u203A Your own server, paste this address (<code>${esc(base)}</code>) and choose Find with Cloudflare\u2026: a new key is made with the Cloudflare account it runs on, and the computer connects. Or set a new QUIET_KEY in Cloudflare and run <code>DELETE FROM selfhost WHERE k = 'key_hash'</code> on the D1 database quiet-sync.`)}</p>`);
 }
 __name(home, "home");
 function keyForm(req) {
@@ -3581,18 +3581,26 @@ function jobTables(sql) {
 }
 __name(jobTables, "jobTables");
 var inList = /* @__PURE__ */ __name((n) => Array(n).fill("?").join(","), "inList");
+async function migrating(env, user) {
+  return !!await env.DB.prepare(`SELECT 1 FROM libraries l WHERE l.user_id = ? AND l.deleted_at IS NULL AND l.enc = 'none'
+      AND EXISTS (SELECT 1 FROM library_keys k WHERE k.library_id = l.id AND k.created_at > ?)`).bind(user, Date.now() - 7 * DAY2).first();
+}
+__name(migrating, "migrating");
 async function gc(a, user, s) {
   const env = a.x, t = Date.now();
   switch (s.phase) {
     case "start": {
       const release = !!a.get("release") || (a.get("release_due") ?? Infinity) <= t;
-      if (!release && !a.get("dirty") && t - (a.get("gc_full") ?? 0) < GRACE) return finishGc(a, user, null);
+      const stuck = !release && a.used() + Math.max(1 << 20, a.quota() / 100) >= a.quota() && a.sql.exec("SELECT 1 FROM objects WHERE epoch IS NULL AND created < ? LIMIT 1", t - RELEASE_GRACE).toArray().length > 0 && !await migrating(env, user);
+      const pending = stuck || release && !!a.get("release_pending");
+      if (!release && !stuck && !a.get("dirty") && t - (a.get("gc_full") ?? 0) < GRACE) return finishGc(a, user, null);
       a.sql.exec(CLEAR_GC);
       const libs = (await env.DB.prepare("SELECT id FROM libraries WHERE user_id = ? ORDER BY id").bind(user).all()).results.map((r) => r.id);
       a.set("dirty", 0);
       a.set("release", 0);
       a.set("release_due", null);
-      return { state: { phase: "thin", epoch: (a.get("gc_epoch") ?? 0) + 1, started: t, libs, i: 0, release } };
+      a.set("release_pending", 0);
+      return { state: { phase: "thin", epoch: (a.get("gc_epoch") ?? 0) + 1, started: t, libs, i: 0, release: release || stuck, pending } };
     }
     case "thin": {
       const part = s.libs.slice(s.i, s.i + 6);
@@ -3632,14 +3640,15 @@ async function gc(a, user, s) {
       }
       if (hist <= 0) return { state: s };
       a.set("history", a.sql.exec("SELECT COALESCE(SUM(size), 0) AS n FROM objects WHERE created < ? AND NOT (epoch IS ? AND cur IS 1)", s.started, s.epoch).one().n);
+      a.set("pending", a.sql.exec("SELECT COALESCE(SUM(size), 0) AS n FROM objects WHERE created < ? AND (epoch IS NULL OR epoch != ?)", s.started, s.epoch).one().n);
       return { state: { ...s, phase: "sweep" } };
     }
     case "sweep": {
       const cutoff = s.started - GRACE;
-      const released = s.release ? s.started - RELEASE_GRACE : cutoff;
+      const released = s.release ? s.started - RELEASE_GRACE : cutoff, pending = s.pending ? 1 : 0;
       for (let k = 0; k < 5; k++) {
         const n = await a.exclusive(async () => {
-          const rows = a.sql.exec("SELECT sha, kind, size, created, bytes IS NULL AS r2 FROM objects WHERE (epoch IS NULL OR epoch != ?) AND (created < ? OR (epoch IS NOT NULL AND created < ?)) LIMIT 1000", s.epoch, cutoff, released).toArray();
+          const rows = a.sql.exec("SELECT sha, kind, size, created, bytes IS NULL AS r2 FROM objects WHERE (epoch IS NULL OR epoch != ?) AND (created < ? OR ((epoch IS NOT NULL OR ?) AND created < ?)) LIMIT 1000", s.epoch, cutoff, pending, released).toArray();
           const keys2 = rows.filter((r) => r.kind === "blob" && r.r2).map((r) => blobKey(user, r.sha));
           if (keys2.length) {
             try {
@@ -3654,13 +3663,18 @@ async function gc(a, user, s) {
             a.sql.exec(`DELETE FROM objects WHERE sha IN (${inList(part.length)})`, ...part);
           }
           const freed = rows.reduce((n2, r) => n2 + (r.created < s.started ? r.size : 0), 0);
-          if (freed) a.set("history", Math.max(0, (a.get("history") ?? 0) - freed));
+          if (freed) {
+            a.set("history", Math.max(0, (a.get("history") ?? 0) - freed));
+            a.set("pending", Math.max(0, (a.get("pending") ?? 0) - freed));
+          }
           return rows.length;
         });
         if (n < 0) throw new Error("couldn't delete from R2");
         if (n < 1e3) {
-          if (s.release && a.sql.exec("SELECT COUNT(*) AS n FROM objects WHERE epoch IS NOT NULL AND epoch != ? AND created >= ?", s.epoch, released).one().n)
+          if (s.release && a.sql.exec("SELECT COUNT(*) AS n FROM objects WHERE (epoch IS NOT NULL AND epoch != ? AND created >= ?) OR (? AND epoch IS NULL AND created >= ? AND created < ?)", s.epoch, released, pending, released, s.started).one().n) {
             a.set("release_due", s.started + RELEASE_GRACE + 6e4);
+            if (pending) a.set("release_pending", 1);
+          }
           await forgetExpired(a, user);
           return finishGc(a, user, s);
         }
@@ -4185,7 +4199,7 @@ var Account = class extends DurableObject3 {
   /** `history`: bytes only older versions reach, as of the last garbage collection; the rest is `current`. */
   usage() {
     const used = this.used(), history2 = Math.min(used, this.get("history") ?? 0);
-    return { current: used - history2, history: history2, quota: this.quota() };
+    return { current: used - history2, history: history2, quota: this.quota(), pending: Math.min(history2, this.get("pending") ?? 0) };
   }
   /**
    * Objects a client was just told are stored, or reused: their grace starts
@@ -4209,14 +4223,15 @@ var Account = class extends DurableObject3 {
     this.touch([...have]);
     return shas.filter((s) => !have.has(s));
   }
-  /** Room for a blob about to go to R2; false when the space is full. Stored already: true. */
-  reserve(sha, size) {
+  /** Room for a blob about to go to R2; false when the space is full. Stored already: true. `extra`: room past the quota
+   * while a folder is being encrypted (`migratingRoom` in index.ts). */
+  reserve(sha, size, extra = 0) {
     const row = this.sql.exec("SELECT state FROM objects WHERE sha = ?", sha).toArray()[0];
     if (row) {
       this.touch([sha]);
       return true;
     }
-    if (this.used() + size > this.quota()) return false;
+    if (this.used() + size > this.quota() + extra) return false;
     this.sql.exec("INSERT INTO objects (sha, kind, size, state, created) VALUES (?, 'blob', ?, 0, ?)", sha, size, Date.now());
     return true;
   }
@@ -4227,12 +4242,12 @@ var Account = class extends DurableObject3 {
     this.sql.exec("DELETE FROM objects WHERE sha = ? AND state = 0", sha);
   }
   /** A tree, commit or chunk list, already checked against its id. False when the space is full. */
-  putSmall(sha, kind, bytes) {
+  putSmall(sha, kind, bytes, extra = 0) {
     if (this.sql.exec("SELECT 1 FROM objects WHERE sha = ? AND state = 1", sha).toArray().length) {
       this.touch([sha]);
       return true;
     }
-    if (this.used() + bytes.byteLength > this.quota()) return false;
+    if (this.used() + bytes.byteLength > this.quota() + extra) return false;
     this.sql.exec("INSERT OR REPLACE INTO objects (sha, kind, size, state, bytes, created) VALUES (?, ?, ?, 1, ?, ?)", sha, kind, bytes.byteLength, bytes, Date.now());
     return true;
   }
@@ -4241,7 +4256,7 @@ var Account = class extends DurableObject3 {
    * small ones are stored here, blobs are reserved. Returns the blobs the
    * caller must now put in R2 and confirm with `storedMany`.
    */
-  accept(objs) {
+  accept(objs, extra = 0) {
     const have = /* @__PURE__ */ new Map();
     for (let i = 0; i < objs.length; i += 90) {
       const part = objs.slice(i, i + 90).map((o) => o.sha);
@@ -4249,7 +4264,7 @@ var Account = class extends DurableObject3 {
     }
     const fresh = objs.filter((o) => !have.has(o.sha));
     const adding = fresh.reduce((n, o) => n + o.size, 0);
-    if (adding && this.used() + adding > this.quota()) return { ok: false, put: [] };
+    if (adding && this.used() + adding > this.quota() + extra) return { ok: false, put: [] };
     const t = Date.now();
     for (const o of fresh) {
       if (o.kind === "blob" && !o.bytes) this.sql.exec("INSERT INTO objects (sha, kind, size, state, created) VALUES (?, 'blob', ?, 0, ?)", o.sha, o.size, t);
@@ -4380,6 +4395,27 @@ var Account = class extends DurableObject3 {
       if (e instanceof BadObject) return { ok: false, code: "bad_object", message: e.message };
       throw e;
     }
+  }
+  /**
+   * `verify` of each of `commits` in turn, each the next's parent, the first's `expect` (an encrypted
+   * library's copied history, cloud-e2ee.md §8), in one call: one call a commit took about 90 ms
+   * between the two Durable Objects, so a library of 700 commits went past the app's 60 s.
+   * Their times (the service's), or the first one that doesn't pass.
+   */
+  async verifySealedChain(commits, expect, user) {
+    if (user) this.remember(user);
+    const times = [];
+    let prev = expect;
+    for (const c of commits) {
+      const cb = this.small(c, "commit");
+      if (!cb) return { ok: false, code: "missing_objects", message: "the commit isn't stored", missing: [c] };
+      if (!isSealed(cb)) return { ok: false, code: "bad_object", message: "an encrypted library's commits are encrypted" };
+      const v = await this.verifySealed(c, prev, user);
+      if (!v.ok) return v;
+      times.push(v.time);
+      prev = c;
+    }
+    return { ok: true, times };
   }
   /**
    * `verify` for an encrypted library's commit, which can't be read: complete when everything it
@@ -4560,17 +4596,31 @@ var Account = class extends DurableObject3 {
    * `release`: what the person let go of (history cleared, a folder deleted for good) goes now,
    * not after the week's grace: objects once reached and reached no more are removed as soon as
    * they are found. A run under way already does it next, right after.
+   * `pending`: what no commit ever reached (未完成的上传: an upload cut short, a first upload that never finished)
+   * goes too, once 10 minutes old, rather than after the week: a folder deleted, or the person asking to clear it.
    */
-  async scheduleGc(user, delayMs = 0, dirty = false, release = false) {
+  async scheduleGc(user, delayMs = 0, dirty = false, release = false, pending = false) {
     if (this.gone) return;
     this.remember(user);
-    if (dirty || release) this.set("dirty", 1);
-    if (release) this.set("release", 1);
+    if (dirty || release || pending) this.set("dirty", 1);
+    if (release || pending) this.set("release", 1);
+    if (pending) this.set("release_pending", 1);
     const j = this.job("gc");
     const due2 = Date.now() + delayMs;
     if (!j) this.putJob("gc", due2, { phase: "start" });
     else if (j.state.phase === "start" && j.due > due2) this.putJob("gc", due2, j.state);
     await this.schedule();
+  }
+  /**
+   * The space said no to an upload: a collection soon (at most hourly), which lets go of 未完成的上传 if they are what
+   * fills it (jobs.ts, `stuck`) — so an account a cut-short upload filled frees itself as soon as anything tries again.
+   */
+  async refused(user) {
+    if (this.gone) return;
+    const t = Date.now();
+    if (t - (this.get("refused_at") ?? 0) < 36e5) return;
+    this.set("refused_at", t);
+    await this.scheduleGc(user, 0, true);
   }
   /** Versions of files in library `lib` whose history was cleared by file: collections pass over them in older commits. */
   forget(lib, entries) {
@@ -4764,8 +4814,19 @@ __name(deletedLibraries, "deletedLibraries");
 async function deleteLibrary(env, user, id) {
   const r = await env.DB.prepare("UPDATE libraries SET deleted_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL").bind(now(), id, user).run();
   if (!r.meta.changes) fail("not_found", "no such library");
+  await releasePending(env, user);
 }
 __name(deleteLibrary, "deleteLibrary");
+async function releasePending(env, user) {
+  if (!await migrating(env, user)) await account(env, user).scheduleGc(user, 0, true, true, true);
+}
+__name(releasePending, "releasePending");
+async function clearPending(env, user) {
+  await env.DB.prepare("INSERT INTO audit (user_id, kind, detail, time) VALUES (?, 'clear_pending', '', ?)").bind(user, now()).run();
+  await account(env, user).scheduleGc(user, 0, true, true, true);
+  return space(env, user);
+}
+__name(clearPending, "clearPending");
 async function undeleteLibrary(env, user, id) {
   const row = await env.DB.prepare("SELECT * FROM libraries WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL AND deleted_at > ?").bind(id, user, now() - UNDELETE_DAYS * DAY4).first();
   if (!row) fail("not_found", "no deleted library with that id in the last 30 days");
@@ -4818,6 +4879,7 @@ async function purgeLibrary(env, user, id) {
   const row = await env.DB.prepare("SELECT 1 FROM libraries WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL").bind(id, user).first();
   if (!row) fail("not_found", "no folder removed from the cloud with that id");
   await account(env, user).dropLibraries(user, [id], true);
+  await releasePending(env, user);
   return space(env, user);
 }
 __name(purgeLibrary, "purgeLibrary");
@@ -5326,15 +5388,10 @@ var Library = class extends DurableObject4 {
     const head = this.head();
     if (head.commit !== expect) return { ok: false, code: "head_moved", message: "another device synced first", head };
     const account2 = this.env.ACCOUNT.get(this.env.ACCOUNT.idFromName(user));
-    let prev = null;
-    const checked = [];
-    for (const c of commits) {
-      const v = await account2.verify(c, prev, user);
-      if (!v.ok) return { ok: false, code: v.code, message: v.message, missing: v.missing };
-      if (!v.sealed) return { ok: false, code: "bad_object", message: "an encrypted library's commits are encrypted" };
-      checked.push({ commit: c, time: v.time, parent: prev });
-      prev = c;
-    }
+    const v = await account2.verifySealedChain(commits, null, user);
+    if (!v.ok) return { ok: false, code: v.code, message: v.message, missing: v.missing };
+    const checked = commits.map((commit, i) => ({ commit, time: v.times[i], parent: i ? commits[i - 1] : null }));
+    const prev = commits.length ? commits[commits.length - 1] : null;
     const now2 = this.head();
     if (now2.commit !== expect) return { ok: false, code: "head_moved", message: "another device synced first", head: now2 };
     const old = this.sql.exec("SELECT seq FROM log").toArray().map((r) => r.seq);
@@ -5721,6 +5778,7 @@ async function route(req, env, ctx) {
   if (is("POST", "v1", "libraries", "*", "undelete")) return json(await undeleteLibrary(env, who.user, parts[2]));
   if (is("POST", "v1", "libraries", "*", "purge")) return json(await purgeLibrary(env, who.user, parts[2]));
   if (is("GET", "v1", "me", "space")) return json(await space(env, who.user));
+  if (is("POST", "v1", "me", "space", "pending", "clear")) return json(await clearPending(env, who.user));
   if (parts[0] === "v1" && parts[1] === "libraries" && parts[2]) return inLibrary(req, env, ctx, who, parts[2], parts.slice(3), url, protocol, seals);
   if (parts[0] === "v1" && parts[1] === "keys") {
     if (!e2ee(env)) fail("not_found", "end-to-end encryption isn't available here");
@@ -5878,6 +5936,18 @@ async function index(env, lib, m) {
 }
 __name(index, "index");
 var e2ee = /* @__PURE__ */ __name((env) => e2eeMode(env) !== "off", "e2ee");
+async function migratingRoom(env, user) {
+  const r = await env.DB.prepare(`SELECT COALESCE(SUM(l.bytes), 0) AS bytes, COALESCE(SUM(l.files), 0) AS files FROM libraries l WHERE l.user_id = ? AND l.deleted_at IS NULL AND l.enc = 'none'
+      AND EXISTS (SELECT 1 FROM library_keys k WHERE k.library_id = l.id AND k.created_at > ?)`).bind(user, now() - 7 * DAY_MS).first();
+  return r ? Math.ceil(r.bytes * 1.1) + r.files * 32 * 1024 : 0;
+}
+__name(migratingRoom, "migratingRoom");
+var DAY_MS = 864e5;
+async function full(account2, who) {
+  await account2.refused(who.user);
+  fail("quota_exceeded", "the account's space is full");
+}
+__name(full, "full");
 async function putObject(req, env, who, account2, sha) {
   const kind = req.headers.get(P.headers.object);
   if (!isSha(sha) || !isKind(kind)) fail("bad_request", `an object id and ${P.headers.object}`);
@@ -5888,7 +5958,7 @@ async function putObject(req, env, who, account2, sha) {
   if (!await acceptable(kind, sha, bytes, e2ee(env))) fail("bad_object", "the object doesn't match its id");
   if (!await account2.take("upload", bytes.length, P.upload_bytes_per_hour, 36e5)) fail("rate_limited", "uploading too much at once", { retry_after: 60 });
   if (kind === "blob" && bytes.length > INLINE_BLOB) {
-    if (!await account2.reserve(sha, bytes.length)) fail("quota_exceeded", "the account's space is full");
+    if (!await account2.reserve(sha, bytes.length) && !await account2.reserve(sha, bytes.length, await migratingRoom(env, who.user))) await full(account2, who);
     try {
       await env.OBJECTS.put(blobKey(who.user, sha), bytes);
     } catch (e) {
@@ -5898,8 +5968,8 @@ async function putObject(req, env, who, account2, sha) {
     await account2.stored(sha);
   } else if (bytes.length > 4 * 1024 * 1024) {
     fail("too_large", "a tree, commit or chunk list is at most 4 MB");
-  } else if (!await account2.putSmall(sha, kind, bytes.buffer)) {
-    fail("quota_exceeded", "the account's space is full");
+  } else if (!await account2.putSmall(sha, kind, bytes.buffer) && !await account2.putSmall(sha, kind, bytes.buffer, await migratingRoom(env, who.user))) {
+    await full(account2, who);
   }
   return json({});
 }
@@ -5972,8 +6042,10 @@ async function store(env, who, account2, objs, size) {
   }
   if (!objs.length) return;
   if (!await account2.take("upload", size, P.upload_bytes_per_hour, 36e5)) fail("rate_limited", "uploading too much at once", { retry_after: 60 });
-  const r = await account2.accept(objs.map(([sha, kind, b]) => ({ sha, kind, size: b.length, ...kind === "blob" && b.length > INLINE_BLOB ? {} : { bytes: b.slice().buffer } })));
-  if (!r.ok) fail("quota_exceeded", "the account's space is full");
+  const list = objs.map(([sha, kind, b]) => ({ sha, kind, size: b.length, ...kind === "blob" && b.length > INLINE_BLOB ? {} : { bytes: b.slice().buffer } }));
+  let r = await account2.accept(list);
+  if (!r.ok) r = await account2.accept(list, await migratingRoom(env, who.user));
+  if (!r.ok) await full(account2, who);
   const blobs = new Map(objs.map(([s, , b]) => [s, b]));
   await Promise.all(r.put.map((s) => env.OBJECTS.put(blobKey(who.user, s), blobs.get(s))));
   if (r.put.length) await account2.storedMany(r.put);

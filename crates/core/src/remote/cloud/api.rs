@@ -92,7 +92,12 @@ pub fn error_from(status: u16, body: &[u8], now: u64) -> Error {
     let retry = b.as_ref().and_then(|b| b.error.retry_after);
     match (code, status) {
         ("closed_beta", _) => Error::Auth(CLOSED_BETA.into()),
-        ("unauthorized" | "forbidden", _) | (_, 401 | 403) => Error::Auth(msg),
+        ("unauthorized" | "forbidden", _) => Error::Auth(msg),
+        // A refusal not in the service's words (a proxy's, a VPN's, Cloudflare's own page in front of a
+        // server of one's own) says nothing about the sign-in: tried again like the network, never taken
+        // for a session that ran out, which a server of one's own showed as its connection lost.
+        (_, 401 | 403) if b.is_none() => Error::Offline(format!("HTTP {status}, not from the sync service (a proxy, VPN or firewall in between?)")),
+        (_, 401 | 403) => Error::Auth(msg),
         ("not_found" | "gone", _) | (_, 404 | 410) => Error::NotFound(msg),
         ("head_moved", _) => Error::Rejected,
         ("too_large" | "quota_exceeded", _) | (_, 413) => Error::Quota(msg),
@@ -228,9 +233,14 @@ pub struct Revoked { pub revoked: u32, pub current: bool }
 pub struct Usage {
     /// Bytes of the libraries' current files.
     pub current: u64,
-    /// Bytes only older versions hold.
+    /// Bytes only older versions hold, and (`pending`) what no version holds yet.
     pub history: u64,
     pub quota: u64,
+    /// Of `history`, what no version reaches yet: the encrypted copy of a folder being encrypted (its plaintext
+    /// goes once it is done), an upload cut short. Current once committed, else swept within a week. 0 from a
+    /// service before it.
+    #[serde(default)]
+    pub pending: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

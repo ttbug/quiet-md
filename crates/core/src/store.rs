@@ -108,6 +108,9 @@ pub struct Meta {
     /// `folds` knows it (`markdown::wraps`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wraps: Vec<String>,
+    /// Those set not to wrap while 代码块自动换行 is on (`markdown::wrap_marks`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unwraps: Vec<String>,
     /// A Markdown file's named code blocks, which its text cannot hold (#587): each name beside
     /// the block as `folds` knows it (`markdown::code_captions`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -200,7 +203,7 @@ impl Default for Meta {
             folder: None, top_order: None, created: 0, modified: 0, pinned: false, pin_order: None, pinned_at: 0, opened: 0,
             width: None, catalogue_closed: true,
             parent: None, order: 0, starred: 0, reading: false,
-            info: InfoRow::default(), refs_hidden: false, kept: false, table_widths: vec![], table_nowrap: vec![], table_merges: vec![], table_merge_keys: vec![], folds: vec![], wraps: vec![], code_captions: vec![],
+            info: InfoRow::default(), refs_hidden: false, kept: false, table_widths: vec![], table_nowrap: vec![], table_merges: vec![], table_merge_keys: vec![], folds: vec![], wraps: vec![], unwraps: vec![], code_captions: vec![],
             markdown: false, path: None, name: None, rel: String::new(), kind: DocKind::Doc,
         }
     }
@@ -324,7 +327,8 @@ pub struct Settings {
     /// Folder pages: list instead of grid, and the sort order ("visited" …); `home_*` on disk.
     #[serde(default, rename = "home_list", skip_serializing_if = "std::ops::Not::not")]
     pub page_list: bool,
-    /// A phone shows folder pages as cards whatever `page_list` says; this asks for its list.
+    /// Before 0.2.11 a phone kept its own 宫格/列表; read once into `page_list` (a phone's list
+    /// counts when the wide layout never asked for one) and written back false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub page_phone_list: bool,
     /// The list's time columns turned off (显示 › 列: "modified", "created", "visited"); 标题 always shows.
@@ -335,8 +339,13 @@ pub struct Settings {
     /// 升序 / 降序 for `page_sort`; absent in settings from before it existed.
     #[serde(default, rename = "home_sort_dir", skip_serializing_if = "Option::is_none")]
     pub page_sort_dir: Option<String>,
-    #[serde(default, rename = "home_folders_first")]
-    pub page_folders_first: bool,
+    /// 文件夹优先: folders above files, each group in the order chosen. Never set: on (Windows'
+    /// way); a library that turned it off says so and stays off. A key of its own since 0.2.11:
+    /// up to 0.2.9 every write put `home_folders_first: false` here whether asked or not, which
+    /// 0.2.10 then read as turned off (folders and files mixed for everyone who updated), so
+    /// that key is no longer read.
+    #[serde(default, rename = "folders_first", skip_serializing_if = "Option::is_none")]
+    pub page_folders_first: Option<bool>,
     #[serde(default, rename = "home_manual_initialized")]
     pub manual_initialized: bool,
     /// 文件夹级排序: a folder's own 排序方式和方向, by folder id; a folder set here — and
@@ -593,8 +602,11 @@ struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, 
 /// file path, so a cache never lends one file's text to another; the stamps
 /// are this machine's mtimes, so it lives in the cache folder, not in the
 /// (possibly synced) library. Bump `PARSED_CACHE` when what `list` takes from
-/// a file changes; a release discards it anyway.
-const PARSED_CACHE: u32 = 10;
+/// a file changes (`parsed_cache_digest_follows_parsed_cache` fails until then). It
+/// outlives updates: a new version reading every document again made its first
+/// launch after 重启以更新 the slow one (2 s for 15,000 notes on a Mac, far longer on
+/// Windows).
+const PARSED_CACHE: u32 = 11;
 
 #[derive(Serialize, Deserialize)]
 struct ParsedCache { version: String, docs: HashMap<PathBuf, CachedDoc> }
@@ -634,7 +646,7 @@ fn file_links(doc: &Document) -> Vec<String> {
 /// A path from a file's folder as a link is written (`layout::link_path` reads it back).
 fn as_href(path: &str) -> String { path.replace('%', "%25").replace('#', "%23").replace('?', "%3F") }
 
-fn parsed_cache_version() -> String { format!("{}-{PARSED_CACHE}", env!("CARGO_PKG_VERSION")) }
+fn parsed_cache_version() -> String { format!("list-{PARSED_CACHE}") }
 
 /// Beside the other things this computer keeps about `root` (named by `key`), in the cache folder.
 fn parsed_cache_path(root: &Path, key: &str) -> PathBuf {
@@ -789,6 +801,8 @@ struct Attached {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     wraps: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unwraps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     code_captions: Vec<(String, String)>,
 }
 
@@ -797,13 +811,13 @@ type DiskIndex = BTreeMap<String, Attached>;
 impl Attached {
     fn of(id: &str, m: &Meta) -> Self {
         Attached { id: id.to_string(), created: m.created, modified: m.modified, pinned: m.pinned, starred: 0, pin_order: m.pin_order.clone(), pinned_at: m.pinned_at, order: m.order, top_order: m.top_order,
-            width: m.width, catalogue_closed: m.catalogue_closed, reading: m.reading, info: m.info, refs_hidden: m.refs_hidden, kept: m.kept, table_widths: m.table_widths.clone(), table_nowrap: m.table_nowrap.clone(), table_merges: m.table_merges.clone(), table_merge_keys: m.table_merge_keys.clone(), folds: m.folds.clone(), wraps: m.wraps.clone(), code_captions: m.code_captions.clone() }
+            width: m.width, catalogue_closed: m.catalogue_closed, reading: m.reading, info: m.info, refs_hidden: m.refs_hidden, kept: m.kept, table_widths: m.table_widths.clone(), table_nowrap: m.table_nowrap.clone(), table_merges: m.table_merges.clone(), table_merge_keys: m.table_merge_keys.clone(), folds: m.folds.clone(), wraps: m.wraps.clone(), unwraps: m.unwraps.clone(), code_captions: m.code_captions.clone() }
     }
     /// `starred` is read (`take_star`), and `of` writes it no more: saving drops it from the disk.
     fn meta(&self) -> Meta {
         Meta { created: self.created, modified: self.modified, pinned: self.pinned || self.starred > 0, pin_order: self.pin_order.clone(),
             pinned_at: if self.pinned_at > 0 || self.pinned { self.pinned_at } else { self.starred }, order: self.order, top_order: self.top_order,
-            width: self.width, catalogue_closed: self.catalogue_closed, reading: self.reading, info: self.info, refs_hidden: self.refs_hidden, kept: self.kept, table_widths: self.table_widths.clone(), table_nowrap: self.table_nowrap.clone(), table_merges: self.table_merges.clone(), table_merge_keys: self.table_merge_keys.clone(), folds: self.folds.clone(), wraps: self.wraps.clone(), code_captions: self.code_captions.clone(), ..Default::default() }
+            width: self.width, catalogue_closed: self.catalogue_closed, reading: self.reading, info: self.info, refs_hidden: self.refs_hidden, kept: self.kept, table_widths: self.table_widths.clone(), table_nowrap: self.table_nowrap.clone(), table_merges: self.table_merges.clone(), table_merge_keys: self.table_merge_keys.clone(), folds: self.folds.clone(), wraps: self.wraps.clone(), unwraps: self.unwraps.clone(), code_captions: self.code_captions.clone(), ..Default::default() }
     }
 }
 
@@ -2484,6 +2498,32 @@ impl Store {
         self.index.get(id).filter(|m| m.folder.is_none()).map(|_| self.path(id))
     }
 
+    fn standalone_table(&self, m: &Meta) -> bool {
+        m.kind == DocKind::Table && !m.local() && !m.rel.is_empty() && self.abs(&m.rel).fs_is_file()
+    }
+
+    /// Follow a standalone table's id, or attach the id to a legacy path-only block.
+    fn updated_table_ref(&self, t: &crate::table::TableRef) -> Option<crate::table::TableRef> {
+        if let Some(id) = &t.doc_id {
+            let m = self.index.get(id).filter(|m| self.standalone_table(m))?;
+            return (m.rel != t.src).then(|| crate::table::TableRef { src: m.rel.clone(), ..t.clone() });
+        }
+        if !table_file(Path::new(&t.src)) || crate::paths::parts(&t.src).any(|p| p == ASSETS) { return None }
+        let path = crate::paths::resolve(&t.src, &self.top_dir);
+        let rel = crate::paths::portable_in(&path, &self.top_dir)?;
+        let (id, _) = self.index.iter().find(|(_, m)| m.rel == rel && self.standalone_table(m))?;
+        Some(crate::table::TableRef { doc_id: Some(id.clone()), src: rel, ..t.clone() })
+    }
+
+    fn update_table_refs(&self, doc: &mut Document) -> bool {
+        let mut changed = false;
+        doc.for_each_block_mut(|b| if let crate::model::BlockKind::DataTable(t) = &mut b.kind && let Some(new) = self.updated_table_ref(t) {
+            *t = new;
+            changed = true;
+        });
+        changed
+    }
+
     /// A folder on disk: `None` the library itself. The old flat layout keeps
     /// folders only in its index, so they open as the library.
     pub fn folder_dir(&self, id: Option<&str>) -> Option<PathBuf> {
@@ -2598,6 +2638,7 @@ impl Store {
             let mut doc = docxml::parse(text)?;
             if text.contains("href=") { self.links_to_ids(&self.doc_dir(id), &mut doc); }
             self.sources_here(id, &mut doc, false);
+            if text.contains("<datatable") { self.update_table_refs(&mut doc); }
             return Ok(doc);
         }
         let doc = crate::markdown::parse_file(text, &self.markdown_title(id), self.base(id).as_deref());
@@ -2616,6 +2657,7 @@ impl Store {
         if let Some(f) = self.index.get(id).map(|m| &m.folds).filter(|f| !f.is_empty()) { crate::markdown::apply_folds(&mut doc.blocks, f); }
         // And code blocks set to wrap (#564).
         if let Some(w) = self.index.get(id).map(|m| &m.wraps).filter(|w| !w.is_empty()) { crate::markdown::apply_wraps(&mut doc.blocks, w); }
+        if let Some(w) = self.index.get(id).map(|m| &m.unwraps).filter(|w| !w.is_empty()) { crate::markdown::apply_unwraps(&mut doc.blocks, w); }
         // And code blocks' names (#587).
         if let Some(c) = self.index.get(id).map(|m| &m.code_captions).filter(|c| !c.is_empty()) { crate::markdown::apply_code_captions(&mut doc.blocks, c); }
         // 评论, kept beside it (comments.md 3).
@@ -2721,14 +2763,16 @@ impl Store {
         if self.kind(id) == DocKind::Board { return (crate::whiteboard::write_file(doc), vec![]); }
         if self.kind(id) == DocKind::Table { return (String::new(), vec![]); }
         if !self.is_markdown(id) {
-            let portable = self.portable_sources(id, doc);
-            let doc = portable.as_ref().unwrap_or(doc);
+            let mut portable = self.portable_sources(id, doc);
+            let mut refresh_tables = false;
+            doc.for_each_block(|b| if let crate::model::BlockKind::DataTable(t) = &b.kind {
+                refresh_tables |= self.updated_table_ref(t).is_some();
+            });
+            if refresh_tables { self.update_table_refs(portable.get_or_insert_with(|| doc.clone())); }
             if !self.flat && !doc.doc_links().is_empty() {
-                let mut doc = doc.clone();
-                self.links_to_paths(&self.doc_dir(id), &mut doc);
-                return (docxml::serialize(&doc), vec![]);
+                self.links_to_paths(&self.doc_dir(id), portable.get_or_insert_with(|| doc.clone()));
             }
-            return (docxml::serialize(doc), vec![]);
+            return (docxml::serialize(portable.as_ref().unwrap_or(doc)), vec![]);
         }
         let disk_front = disk.map(|d| crate::markdown::front_matter(d.trim_start_matches('\u{feff}')).0).unwrap_or_default();
         // The page's 属性 when it says what they are; the file's own otherwise.
@@ -3961,6 +4005,9 @@ impl Store {
         // A Markdown file whose content did not change is left alone: its
         // formatting is the user's.
         let same = self.is_markdown(id) && disk.as_deref().is_some_and(|d| d == xml || self.parse_doc(id, d).is_ok_and(|was| self.serialize_doc(id, &was, Some(d)) == xml));
+        // Updating a database reference's id or fallback path on save is not an edit to the page.
+        let table_refs_only = !self.is_markdown(id) && disk.as_deref().is_some_and(|d| d != xml && d.contains("<datatable")
+            && docxml::parse(d).is_ok_and(|mut was| self.update_table_refs(&mut was) && docxml::serialize(&was) == xml));
         if !same {
             // Images and attachments first, so the file never links to a missing one
             // (beside a 本机文件, or in an Obsidian vault's attachment folder).
@@ -3979,6 +4026,7 @@ impl Store {
             // extra read. History is best-effort — it never fails the save.
             if let Some(previous) = disk.as_deref()
                 && previous != xml.as_str()
+                && !table_refs_only
                 && !self.index.get(id).is_some_and(Meta::local)
                 && let s = self.settings() && s.keeps_history()
             {
@@ -4006,17 +4054,18 @@ impl Store {
             else if let Err(e) = self.follow_title(id, &title, renamed) { self.warnings.push(format!("未能按标题重命名文件：{e}")); }
         }
         let t = now();
-        let widths = self.is_markdown(id).then(|| (crate::markdown::table_widths(&doc.blocks), crate::markdown::table_nowrap(&doc.blocks), crate::markdown::table_merges(&doc.blocks), crate::markdown::folds(&doc.blocks), crate::markdown::wraps(&doc.blocks), crate::markdown::code_captions(&doc.blocks)));
+        let widths = self.is_markdown(id).then(|| (crate::markdown::table_widths(&doc.blocks), crate::markdown::table_nowrap(&doc.blocks), crate::markdown::table_merges(&doc.blocks), crate::markdown::folds(&doc.blocks), crate::markdown::wrap_marks(&doc.blocks), crate::markdown::code_captions(&doc.blocks)));
         let m = self.index.get_mut(id).ok_or_else(|| anyhow::anyhow!("文档不存在"))?;
         m.modified = t;
         // A column resized, a heading folded or code set to wrap in a Markdown file leaves its text as it was: they go here.
-        if let Some((w, n, merges, f, c, names)) = widths { m.table_widths = w; m.table_nowrap = n; (m.table_merges, m.table_merge_keys) = merges; m.folds = f; m.wraps = c; m.code_captions = names; }
+        if let Some((w, n, merges, f, c, names)) = widths { m.table_widths = w; m.table_nowrap = n; (m.table_merges, m.table_merge_keys) = merges; m.folds = f; (m.wraps, m.unwraps) = c; m.code_captions = names; }
         let m = m.clone();
         self.save_index()?;
         // What `list` read of it is stale (a link added, for `relocate`); it reads it again anyway.
         if !same { self.parsed.remove(id); self.note_file(id); }
         self.loaded.borrow_mut().insert(id.to_string(), if same { disk.unwrap_or(xml) } else { xml });
-        if same { self.written.borrow_mut().remove(id); } else { self.written.borrow_mut().insert(id.to_string(), true); }
+        if same { self.written.borrow_mut().remove(id); }
+        else if !table_refs_only { self.written.borrow_mut().insert(id.to_string(), true); }
         Ok(m)
     }
 
@@ -5134,7 +5183,7 @@ mod tests {
 
     #[test]
     fn someone_new_gets_quiet_notes_and_an_old_library_stays_the_default() {
-        let docs = crate::vfs::temp_dir().join(format!("fdl-test-docs-{}", uuid::Uuid::new_v4()));
+        let docs = crate::vfs::TestDir::new("fdl-test-docs");
         crate::vfs::create_dir_all(&docs).unwrap();
         assert_eq!(Store::default_in(&docs), docs.join("Quiet Notes"), "a new install");
         crate::vfs::create_dir_all(docs.join("Quiet.md")).unwrap();
@@ -5151,15 +5200,15 @@ mod tests {
     }
 
     /// A library in a fresh temporary folder, removed on drop.
-    struct Lib(PathBuf);
+    struct Lib(crate::vfs::TestDir);
 
     impl Lib {
         fn new(name: &str) -> Self {
-            let d = crate::vfs::temp_dir().join(format!("fdl-test-{name}-{}", uuid::Uuid::new_v4()));
+            let d = crate::vfs::TestDir::new(&format!("fdl-test-{name}"));
             Lib(d)
         }
         fn open(&self) -> Store {
-            Store::open_at(self.0.clone()).unwrap()
+            Store::open_at(self.0.to_path_buf()).unwrap()
         }
         /// What every device's file says, by path.
         fn index(&self) -> DiskIndex { meta::load(&self.0, &device().id, &mut vec![]).disk_index() }
@@ -5535,7 +5584,7 @@ mod tests {
     /// and taking a file away leaves it in the library rather than destroying it.
     #[test]
     fn unused_assets_sweep_reads_the_old_layout() {
-        let d = std::env::temp_dir().join(format!("fdl-test-unused-{}", uuid::Uuid::new_v4()));
+        let d = crate::vfs::TestDir::new("fdl-test-unused");
         std::fs::create_dir_all(d.join("docs")).unwrap();
         std::fs::create_dir_all(d.join("trash")).unwrap();
         std::fs::create_dir_all(d.join("assets")).unwrap();
@@ -5548,7 +5597,7 @@ mod tests {
         std::fs::write(d.join("assets/trash-only.png"), b"123").unwrap();
         std::fs::write(d.join("assets/lonely.png"), b"1234567").unwrap();
         std::fs::write(d.join("assets/.hidden.png"), b"1").unwrap();
-        let unused = Store::unused_assets_at(d.clone(), vec![], vec![]).unwrap();
+        let unused = Store::unused_assets_at(d.to_path_buf(), vec![], vec![]).unwrap();
         assert_eq!(unused, vec![("lonely.png".to_string(), 7)]);
         assert_eq!(Store::remove_unused_assets(&d, &unused.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()), 1);
         assert!(!d.join("assets/lonely.png").exists());
@@ -5785,6 +5834,111 @@ mod tests {
         assert_eq!(crate::vfs::read_to_string(lib.0.join("读书.base")).unwrap(), text);
     }
 
+    fn embedded_table(doc: &Document) -> &crate::table::TableRef {
+        let crate::model::BlockKind::DataTable(t) = &doc.blocks[0].kind else { panic!("a table block") };
+        t
+    }
+
+    #[test]
+    fn table_embed_follows_renames_and_moves_until_the_page_saves() {
+        let lib = Lib::new("table-embed-move");
+        let mut s = lib.open();
+        let base = crate::table::Base::blank_named(0, "Tasks", "Name");
+        let table = s.create_table_in("Tasks", &base, None).unwrap();
+        let mut page = crate::table::file_doc("Project", "Tasks.sqlite");
+        let crate::model::BlockKind::DataTable(t) = &mut page.blocks[0].kind else { unreachable!() };
+        t.doc_id = Some(table.clone());
+        let id = s.create_from(&page).unwrap();
+        let path = s.file_path(&id).unwrap();
+        let before = crate::vfs::read_to_string(&path).unwrap();
+        let open = s.load_for_edit(&id, false).unwrap();
+
+        s.rename(&table, "Work").unwrap();
+        assert_eq!(embedded_table(&s.load(&id).unwrap()).src, "Work.sqlite");
+        let folder = s.create_folder("Archive", None).unwrap();
+        s.set_parent(&table, Some(&folder)).unwrap();
+        let replacement = crate::table::Base::blank_named(0, "Replacement", "Name");
+        s.create_table_in("Tasks", &replacement, None).unwrap();
+        let loaded = s.load(&id).unwrap();
+        let t = embedded_table(&loaded);
+        assert_eq!(t.doc_id.as_deref(), Some(table.as_str()));
+        assert_eq!(t.src, "Archive/Work.sqlite");
+        assert_eq!(crate::table::sqlite::load(&lib.0.join(&t.src)).unwrap().tables[0].name, "Tasks");
+        assert_eq!(crate::vfs::read_to_string(&path).unwrap(), before, "moving the table does not save the page");
+        assert!(s.versions(&id).is_empty());
+
+        s.save(&id, &open).unwrap();
+        let saved = crate::vfs::read_to_string(&path).unwrap();
+        assert!(saved.contains(&format!("doc-id=\"{table}\" src=\"Archive/Work.sqlite\"")), "{saved}");
+        s.forget_loaded(&id);
+        assert!(s.versions(&id).is_empty(), "refreshing only the fallback does not make a version");
+        assert_eq!(embedded_table(&lib.open().load(&id).unwrap()), t);
+    }
+
+    #[test]
+    fn table_embed_follows_a_filesystem_move_after_reopening() {
+        let lib = Lib::new("table-embed-external-move");
+        let mut s = lib.open();
+        let base = crate::table::Base::blank_named(0, "Tasks", "Name");
+        let table = s.create_table_in("Tasks", &base, None).unwrap();
+        let page = s.create_from(&crate::table::file_doc("Project", "Tasks.sqlite")).unwrap();
+        let before = crate::vfs::read_to_string(s.file_path(&page).unwrap()).unwrap();
+        assert_eq!(embedded_table(&docxml::parse(&before).unwrap()).doc_id.as_deref(), Some(table.as_str()));
+        s.list();
+        drop(s);
+
+        crate::vfs::create_dir_all(lib.0.join("Archive")).unwrap();
+        crate::vfs::rename(lib.0.join("Tasks.sqlite"), lib.0.join("Archive/Work.sqlite")).unwrap();
+        let mut s = lib.open();
+        s.list();
+        let doc = s.load(&page).unwrap();
+        let t = embedded_table(&doc);
+        assert_eq!(t.doc_id.as_deref(), Some(table.as_str()));
+        assert_eq!(t.src, "Archive/Work.sqlite");
+        assert_eq!(s.file_path(&table), Some(lib.0.join("Archive/Work.sqlite")));
+        assert_eq!(crate::vfs::read_to_string(s.file_path(&page).unwrap()).unwrap(), before);
+    }
+
+    #[test]
+    fn table_embed_upgrades_a_legacy_path_but_keeps_page_assets_path_only() {
+        let lib = Lib::new("table-embed-legacy");
+        let mut s = lib.open();
+        let base = crate::table::Base::blank_named(0, "Tasks", "Name");
+        crate::table::sqlite::create(&lib.0.join("Tasks.sqlite"), &base).unwrap();
+        crate::vfs::create_dir_all(Store::assets_in(&lib.0)).unwrap();
+        crate::table::sqlite::create(&Store::assets_in(&lib.0).join("Private.sqlite"), &base).unwrap();
+        let xml = "<title>Project</title>\n<datatable src=\"Tasks.sqlite\" height=\"420\"/>\n<datatable src=\".assets/Private.sqlite\" height=\"420\"/>\n";
+        let path = lib.0.join("Project.xml");
+        crate::vfs::write(&path, xml).unwrap();
+        s.list();
+        let table = s.ids_at("Tasks.sqlite").pop().unwrap();
+        let id = s.ids_at("Project.xml").pop().unwrap();
+        let mut doc = s.load_for_edit(&id, false).unwrap();
+        assert_eq!(embedded_table(&doc).doc_id.as_deref(), Some(table.as_str()));
+        assert_eq!(crate::vfs::read_to_string(&path).unwrap(), xml);
+        doc.blocks.push(crate::model::Block::text("An ordinary edit"));
+        s.save(&id, &doc).unwrap();
+        let saved = crate::vfs::read_to_string(&path).unwrap();
+        assert!(saved.contains(&format!("doc-id=\"{table}\" src=\"Tasks.sqlite\"")), "{saved}");
+        assert!(saved.contains("<datatable src=\".assets/Private.sqlite\""), "{saved}");
+        assert!(!s.versions(&id).is_empty(), "an ordinary edit still keeps the previous version");
+    }
+
+    #[test]
+    fn table_embed_falls_back_without_replacing_an_unknown_id() {
+        let lib = Lib::new("table-embed-fallback");
+        let mut s = lib.open();
+        let base = crate::table::Base::blank_named(0, "Tasks", "Name");
+        s.create_table_in("Tasks", &base, None).unwrap();
+        let xml = "<title>Project</title>\n<datatable doc-id=\"another-device\" src=\"Tasks.sqlite\" height=\"420\"/>\n";
+        let doc = docxml::parse(xml).unwrap();
+        let id = s.create_from(&doc).unwrap();
+        let t = s.load(&id).unwrap();
+        assert_eq!(embedded_table(&t), embedded_table(&doc));
+        assert_eq!(crate::table::sqlite::load(&lib.0.join(&embedded_table(&t).src)).unwrap().tables[0].name, "Tasks");
+        assert_eq!(crate::vfs::read_to_string(s.file_path(&id).unwrap()).unwrap(), xml);
+    }
+
     /// A Markdown table's column set not to wrap still doesn't after reopening, the file keeping its bytes.
     #[test]
     fn markdown_table_nowrap_survives_reopening() {
@@ -5935,6 +6089,53 @@ mod tests {
         let names: Vec<String> = folded(&d).into_iter().map(|f| f.0).collect();
         assert!(!names.contains(&"开头".to_string()));
         assert_eq!(names.len(), 4, "{names:?}");
+    }
+
+    /// 代码块自动换行 on: a Markdown file's code blocks open wrapped (the file can't say), one set
+    /// not to stays so after reopening, the file keeping its bytes; turned off again, the one set to
+    /// wrap is kept as such. A new or pasted code block takes the setting; one a document keeps, its own.
+    #[test]
+    fn markdown_code_wrap_follows_the_setting() {
+        use crate::model::BlockKind;
+        let lib = Lib::new("md-wrap-pref");
+        let text = "# 笔记\n\n```rust\nfn a() {}\n```\n\n```sh\necho hi\n```\n";
+        let s = lib.open();
+        crate::vfs::write(lib.0.join("Wrap.md"), text).unwrap();
+        drop(s);
+        crate::model::set_code_wrap(true);
+        let wrapped = |d: &Document| d.blocks.iter().filter_map(|b| match b.kind { BlockKind::Code { wrap, .. } => Some(wrap), _ => None }).collect::<Vec<_>>();
+        let mut s = lib.open();
+        let id = s.list().into_iter().find(|e| e.title == "Wrap").unwrap().id;
+        let mut d = s.load_for_edit(&id, false).unwrap();
+        assert_eq!(wrapped(&d), [true, true]);
+        let second = d.blocks.iter().rposition(|b| matches!(b.kind, BlockKind::Code { .. })).unwrap();
+        if let BlockKind::Code { wrap, .. } = &mut d.blocks[second].kind { *wrap = false; }
+        s.save(&id, &d).unwrap();
+        assert_eq!(crate::vfs::read_to_string(lib.0.join("Wrap.md")).unwrap(), text, "the file is as it was");
+        let m = s.list().into_iter().find(|e| e.id == id).unwrap().meta;
+        assert!(m.wraps.is_empty() && m.unwraps.len() == 1, "{m:?}");
+        drop(s);
+        let s = lib.open();
+        assert_eq!(wrapped(&s.load_for_edit(&id, false).unwrap()), [true, false]);
+        // Off again: the one still kept unwrapped as it was, the other wrapped once saved so.
+        crate::model::set_code_wrap(false);
+        let mut s = lib.open();
+        let d = s.load_for_edit(&id, false).unwrap();
+        assert_eq!(wrapped(&d), [false, false]);
+        let mut d2 = d.clone();
+        if let BlockKind::Code { wrap, .. } = &mut d2.blocks[1].kind { *wrap = true; }
+        s.save(&id, &d2).unwrap();
+        drop(s);
+        let s = lib.open();
+        assert_eq!(wrapped(&s.load_for_edit(&id, false).unwrap()), [true, false]);
+        // New code blocks: pasted Markdown and DocxXML read back.
+        crate::model::set_code_wrap(true);
+        assert!(matches!(BlockKind::code("go"), BlockKind::Code { wrap: true, .. }));
+        let pasted = crate::paste::markdown_to_blocks("```js\nx\n```\n", Default::default());
+        assert!(pasted.iter().any(|b| matches!(b.kind, BlockKind::Code { wrap: true, .. })), "{pasted:?}");
+        let kept = crate::docxml::parse("<title>T</title><pre lang=\"go\"><code>x</code></pre>").unwrap();
+        assert!(matches!(kept.blocks[0].kind, BlockKind::Code { wrap: false, .. }), "a document's own says");
+        crate::model::set_code_wrap(false);
     }
 
     /// A Markdown file's code block set to wrap is still wrapped after reopening, the file keeping
@@ -6249,9 +6450,9 @@ mod tests {
     fn wiki_embeds_show_as_pictures_and_stay_written() {
         let lib = Lib::new("wiki-embeds");
         let mut s = lib.open();
-        let outside = crate::vfs::temp_dir().join(format!("fdl-vault-{}", uuid::Uuid::new_v4()));
+        let outside = crate::vfs::TestDir::new("fdl-vault");
         let md = "# Embeds\n\n![[red.png]]\n\n![[red.png|300]]\n\n![[pics/green.png]]\n\n![[blue.png]]\n\n![[Other]]\n\nend\n";
-        for v in [lib.0.join("vault"), outside.clone()] {
+        for v in [lib.0.join("vault"), outside.to_path_buf()] {
             for d in [".obsidian", "attachments", "pics", "notes/deep"] { crate::vfs::create_dir_all(v.join(d)).unwrap(); }
             crate::vfs::write(v.join(".obsidian/app.json"), r#"{"attachmentFolderPath":"attachments"}"#).unwrap();
             for f in ["attachments/red.png", "pics/green.png", "notes/deep/blue.png"] { crate::vfs::write(v.join(f), b"png").unwrap(); }
@@ -6260,7 +6461,7 @@ mod tests {
         let in_lib = s.list().into_iter().find(|e| e.meta.rel == "vault/notes/Embeds.md").unwrap().id;
         let local = s.open_local(&outside.join("notes/Embeds.md")).unwrap();
         let real = |p: &Path| p.fs_canonicalize().unwrap();
-        for (id, v) in [(in_lib, lib.0.join("vault")), (local.clone(), outside.clone())] {
+        for (id, v) in [(in_lib, lib.0.join("vault")), (local.clone(), outside.to_path_buf())] {
             let mut doc = s.load_for_edit(&id, false).unwrap();
             let pics: Vec<(PathBuf, Option<f32>)> = doc.blocks.iter().filter_map(|b| match &b.kind {
                 crate::model::BlockKind::Image { src, width, .. } => Some((real(Path::new(src)), *width)),
@@ -6282,7 +6483,7 @@ mod tests {
             let asset = Store::assets_in(s.top_dir()).join("pasted.png");
             crate::vfs::create_dir_all(asset.parent().unwrap()).unwrap();
             crate::vfs::write(&asset, b"png").unwrap();
-            doc.blocks.push(crate::model::Block::new(crate::model::BlockKind::Image { src_kind: "src".into(), src: asset.to_string_lossy().into_owned(), width: None, height: None, caption: None, crop: None }, Default::default()));
+            doc.blocks.push(crate::model::Block::new(crate::model::BlockKind::Image { src_kind: "src".into(), src: asset.to_string_lossy().into_owned(), width: None, height: None, caption: None, crop: None, share: None }, Default::default()));
             s.save(&id, &doc).unwrap();
             let text = crate::vfs::read_to_string(&file).unwrap();
             let want = if id == local {
@@ -6507,7 +6708,7 @@ mod tests {
         s.load_for_edit(&id, false).unwrap();
         assert!(s.refresh_external(&id).unwrap().is_none());
         // `quiet` (another Store on the same folder) saves the document.
-        let mut cli = Store::open_for_tools(lib.0.clone()).unwrap();
+        let mut cli = Store::open_for_tools(lib.0.to_path_buf()).unwrap();
         cli.list();
         let mut doc = cli.load(&id).unwrap();
         doc.blocks.push(crate::model::Block::text("from the CLI"));
@@ -6551,7 +6752,7 @@ mod tests {
     #[test]
     fn a_local_file_opened_in_place_has_its_own_times() {
         let lib = Lib::new("local-times");
-        let away = crate::vfs::temp_dir().join(format!("fdl-local-times-{}", uuid::Uuid::new_v4()));
+        let away = crate::vfs::TestDir::new("fdl-local-times");
         crate::vfs::create_dir_all(&away).unwrap();
         let (file, later) = (away.join("later.md"), now() + 86_400);
         crate::vfs::write(&file, "body\n").unwrap();
@@ -6689,7 +6890,7 @@ mod tests {
         crate::vfs::write(dir.join("Plan.assets/Plan-1.png"), b"old").unwrap();
         let id = s.open_local(&file).unwrap();
         let mut d = s.load_for_edit(&id, false).unwrap();
-        let image = |src: &std::path::Path| crate::model::Block::new(crate::model::BlockKind::Image { src_kind: "src".into(), src: src.to_string_lossy().into(), width: None, height: None, caption: None, crop: None }, Default::default());
+        let image = |src: &std::path::Path| crate::model::Block::new(crate::model::BlockKind::Image { src_kind: "src".into(), src: src.to_string_lossy().into(), width: None, height: None, caption: None, crop: None, share: None }, Default::default());
         d.blocks.push(image(&pasted));
         d.blocks.push(image(&picked));
         s.save(&id, &d).unwrap();
@@ -6870,12 +7071,43 @@ mod tests {
         s.parsed.get_mut(&a).unwrap().2.title = "缓存".into();
         assert!(s.list().iter().any(|e| e.title == "缓存"));
         drop(s);
-        // … and drops a cache written by another version.
+        // … and drops a cache written for another `PARSED_CACHE`.
         let path = parsed_cache_path(&lib.0, &library_key(&lib.0));
         let mut c: ParsedCache = serde_json::from_slice(&crate::vfs::read(&path).unwrap()).unwrap();
-        c.version = "0.0.0-0".into();
+        c.version = "0.2.9-10".into();
         crate::vfs::write(&path, serde_json::to_vec(&c).unwrap()).unwrap();
         assert!(lib.open().parsed.is_empty());
+    }
+
+    /// What `list` takes from a few fixed documents (every block kind, an Obsidian vault, a
+    /// Markdown page with properties), hashed. The parse cache outlives updates, so when this
+    /// changes, documents parsed by an older version would show what it read: bump
+    /// `PARSED_CACHE`, then set `DIGEST` to what this test prints.
+    #[test]
+    fn parsed_cache_digest_follows_parsed_cache() {
+        const DIGEST: (u32, &str) = (11, "fcca8eb2f7ec79d06695ccd1");
+        let lib = Lib::new("listcache-digest");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        crate::vfs::create_dir_all(lib.0.join("vault/Folder")).unwrap();
+        crate::vfs::copy(fixtures.join("all-blocks.xml"), lib.0.join("all-blocks.xml")).unwrap();
+        let vault = fixtures.join("compat/obsidian/vault");
+        for name in ["Tables.md", "HTML and links.md", "Callouts.md", "Welcome.md", "Tasks.md", "Code and math.md", "Setext.md", "Folder/Bom note.md", "Folder/Nested note.md"] {
+            // As committed, whatever line ends a Windows checkout gave them.
+            crate::vfs::write(lib.0.join("vault").join(name), crate::vfs::read_to_string(vault.join(name)).unwrap().replace("\r\n", "\n")).unwrap();
+        }
+        crate::vfs::write(lib.0.join("Properties.md"), "---\ntags: [plan, 计划]\naliases: [Roadmap]\nstatus: draft\n---\n# 路线 #idea\n\nSee [[Welcome]], ![[Tables]] and [a file](vault/Tables.md).\n\n- [ ] Ship it\n").unwrap();
+        let mut s = lib.open();
+        assert!(s.list().len() >= 11);
+        let mut rows: Vec<(String, String)> = s.parsed.iter().map(|(id, (_, _, p))| {
+            let path = s.path(id).strip_prefix(&lib.0).unwrap().to_string_lossy().replace('\\', "/");
+            let reminders: Vec<_> = p.reminders.iter().map(|r| (r.expire, r.notify, r.should_notify, r.whole_day)).collect();
+            let links: Vec<_> = p.links.iter().map(|l| (l.target.clone(), l.block, l.line.clone())).collect();
+            (path, serde_json::json!([p.title, p.icon, p.body.to_string(), p.props.as_deref(), reminders, links, p.files, p.comments, p.tags, p.aliases]).to_string())
+        }).collect();
+        rows.sort();
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(serde_json::to_vec(&rows).unwrap()).iter().take(12).map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!((PARSED_CACHE, digest.as_str()), DIGEST, "what list() takes from a document changed: bump PARSED_CACHE and set DIGEST to ({}, {digest:?})", PARSED_CACHE + u32::from(PARSED_CACHE == DIGEST.0));
     }
 
     #[test]
@@ -7016,7 +7248,7 @@ mod tests {
     fn the_write_lock_is_local_and_shared_by_the_key() {
         let lib = Lib::new("local-lock");
         // The app opens a top-level folder by its key, the CLI and `open_at` by `library_key`: one lock still.
-        let mut a = Store::open_as(lib.0.clone(), &uuid::Uuid::new_v4().to_string(), device()).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &uuid::Uuid::new_v4().to_string(), device()).unwrap();
         let key = library_key(&lib.0);
         a.create_from(&doc("甲")).unwrap();
         // FORMAT 5 makes no lock in the top-level folder: it would only travel to other devices.
@@ -7025,7 +7257,7 @@ mod tests {
         a.begin_batch().unwrap();
         let wrote = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let other = {
-            let (root, key, wrote) = (lib.0.clone(), key.clone(), wrote.clone());
+            let (root, key, wrote) = (lib.0.to_path_buf(), key.clone(), wrote.clone());
             std::thread::spawn(move || {
                 let mut b = Store::open_as(root, &key, device()).unwrap();
                 b.create_from(&doc("乙")).unwrap();
@@ -7078,7 +7310,7 @@ mod tests {
     #[test]
     fn the_merged_view_is_reread_only_when_a_device_file_changed() {
         let lib = Lib::new("merged-cache");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("共享")).unwrap();
         let first = meta::cached(&lib.0, "aaaa", &meta::Merged::default(), &mut vec![]);
         // Nothing changed: the same view without reading.
@@ -7106,7 +7338,7 @@ mod tests {
         meta::commit(&lib.0, &d, &Default::default(), set(true), &mut vec![]).unwrap();
         let shards = || -> Vec<PathBuf> {
             let mut out = vec![];
-            let mut todo = vec![lib.0.clone()];
+            let mut todo = vec![lib.0.to_path_buf()];
             while let Some(dir) = todo.pop() {
                 for e in std::fs::read_dir(&dir).unwrap().flatten() {
                     let p = e.path();
@@ -7153,7 +7385,7 @@ mod tests {
     #[test]
     fn nothing_is_read_again_until_a_device_file_changes() {
         let lib = Lib::new("meta-held");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("共享")).unwrap();
         a.list();
         let n = loads();
@@ -7177,7 +7409,7 @@ mod tests {
     #[test]
     fn opening_pages_reads_nothing_again() {
         let lib = Lib::new("meta-touch");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let (x, y) = (a.create_from(&doc("甲")).unwrap(), a.create_from(&doc("乙")).unwrap());
         a.list();
         let n = loads();
@@ -7191,7 +7423,7 @@ mod tests {
         assert_eq!(loads(), n, "opening pages: nothing read again");
         // The times are written: a store opened afresh has them.
         let opened = a.list().into_iter().find(|e| e.id == y).unwrap().meta.opened;
-        let mut b = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut b = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         assert_eq!(b.list().into_iter().find(|e| e.id == y).unwrap().meta.opened, opened);
     }
 
@@ -7339,7 +7571,7 @@ mod tests {
     fn a_file_not_here_yet_keeps_nothing_read_again_until_it_arrives() {
         // Another device's entry for a file still on its way (or gone there).
         let lib = Lib::new("meta-absent");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("甲")).unwrap();
         meta::commit(&lib.0, &dev("bbbb"), &Default::default(), vec![("far".into(), "path".into(), "远方.md".into()), ("far".into(), "pinned".into(), true.into())], &mut vec![]).unwrap();
         assert!(a.list().iter().all(|e| e.id != "far"), "not here: not listed");
@@ -7364,7 +7596,7 @@ mod tests {
     #[test]
     fn another_devices_write_reaches_list_and_saving() {
         let lib = Lib::new("meta-other");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("甲")).unwrap();
         a.list();
         other_pins(&lib, "bbbb", &x, true);
@@ -7386,7 +7618,7 @@ mod tests {
     #[test]
     fn a_device_file_removed_or_added_is_noticed() {
         let lib = Lib::new("meta-files");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("甲")).unwrap();
         a.list();
         other_pins(&lib, "bbbb", &x, true);
@@ -7404,7 +7636,7 @@ mod tests {
         // write in the same tick of a coarse clock (Linux's) keeps the change
         // time too: the file was seen within that tick, so its contents decide.
         let lib = Lib::new("meta-same-time");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("甲")).unwrap();
         other_pins(&lib, "bbbb", &x, true);
         assert!(pinned(&mut a, &x));
@@ -7469,7 +7701,7 @@ mod tests {
     #[test]
     fn retiring_a_device_keeps_the_merged_view() {
         let lib = Lib::new("retire");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("甲")).unwrap();
         let y = a.create_from(&doc("乙")).unwrap();
         let file = |d: &str| meta::dir(&lib.0).join(format!("{d}.json"));
@@ -7615,15 +7847,15 @@ mod tests {
         let marker = lib5.0.join(".quiet/format.json");
         let m: FormatMarker = reread(&marker).unwrap();
         write_atomic(&marker, &serde_json::to_vec(&FormatMarker { format: FORMAT + 1, id: m.id }).unwrap()).unwrap();
-        assert!(Store::open_as(lib5.0.clone(), &library_key(&lib5.0), device()).is_err());
+        assert!(Store::open_as(lib5.0.to_path_buf(), &library_key(&lib5.0), device()).is_err());
     }
 
     #[test]
     fn devices_share_the_trash() {
         let lib = Lib::new("trash-devices");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let [x, y, z] = ["甲", "乙", "丙"].map(|t| a.create_from(&doc(t)).unwrap());
-        let mut b = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("bbbb")).unwrap();
+        let mut b = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("bbbb")).unwrap();
         b.list();
         // Each deletes one: both are in the 回收站 on both.
         a.delete(&x, None).unwrap();
@@ -7681,12 +7913,12 @@ mod tests {
     /// Two devices' whole files (development FORMAT 6): 回收站, 彻底删除,
     /// 置顶, 星标 and hand order. Returns the folder and its pages.
     fn whole_file_library(lib: &Lib) -> (String, Vec<String>) {
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let f = a.create_folder("夹", None).unwrap();
         let p: Vec<String> = (0..8).map(|n| a.create_from_in(&doc(&format!("页{n}")), Some(&f)).unwrap()).collect();
         a.move_in_tree(&p[0], Some(&f), None).unwrap();
         a.set_pinned(&p[1], true).unwrap();
-        let mut b = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("bbbb")).unwrap();
+        let mut b = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("bbbb")).unwrap();
         b.list();
         b.set_width(&p[2], PageWidth::Wide).unwrap();
         b.move_in_tree(&p[5], Some(&f), Some(&p[1])).unwrap();
@@ -7708,7 +7940,7 @@ mod tests {
         assert!(before[&p[4]].contains_key("purged") && before[&p[3]].contains_key("trashed") && before[&p[2]].contains_key("width"));
         // What a third device lists, before and after.
         let listed = |lib: &Lib| {
-            let mut c = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("cccc")).unwrap();
+            let mut c = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("cccc")).unwrap();
             let mut l: Vec<(String, Meta)> = c.list().into_iter().map(|e| (e.id, e.meta)).collect();
             l.sort_by(|a, b| a.0.cmp(&b.0));
             let mut t: Vec<String> = c.list_trash().into_iter().map(|t| t.id).collect();
@@ -7720,7 +7952,7 @@ mod tests {
         let whole = crate::vfs::read(meta::dir(&lib.0).join("aaaa.json")).unwrap();
         crate::vfs::write(meta::dir(&lib.0).join("aaaa.json.bak"), &whole).unwrap();
         // This device converts its own file only, its backup with it (`.single` is one).
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         assert!(a.warnings.is_empty(), "{:?}", a.warnings);
         let d = meta::dir(&lib.0);
         assert!(d.join("aaaa").fs_is_dir() && !d.join("aaaa.json").fs_exists() && !d.join("aaaa.tmp").fs_exists());
@@ -7732,13 +7964,13 @@ mod tests {
         assert_eq!(listed(&lib), list);
         // The other device, when it opens.
         drop(a);
-        Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("bbbb")).unwrap();
+        Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("bbbb")).unwrap();
         assert!(d.join("bbbb").fs_is_dir() && !d.join("bbbb.json").fs_exists() && d.join("bbbb.json.single").fs_is_file());
         assert_eq!(view(&lib), before);
         assert_eq!(listed(&lib), list);
         // Opened again: nothing to convert, nothing written.
         let stamps = written_stamps(&d.join("aaaa"));
-        let a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         assert!(!meta::needs_shards(&lib.0, "aaaa") && a.warnings.is_empty());
         assert_eq!(written_stamps(&d.join("aaaa")), stamps);
         drop(a);
@@ -7746,7 +7978,7 @@ mod tests {
         let t = meta::now_ms();
         let open_at = |days: u64| {
             meta::CLOCK.with(|c| c.set(Some(t + days * meta::DAY_MS)));
-            let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+            let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
             a.list();
             assert!(d.join("aaaa.json.single").fs_is_file(), "not on the way to the first list");
             a.list();
@@ -7774,7 +8006,7 @@ mod tests {
         crate::vfs::create_dir_all(d.join("aaaa.tmp")).unwrap();
         crate::vfs::write(d.join("aaaa.tmp/07.json"), b"{ half").unwrap();
         assert!(!view(&lib).is_empty(), "the folder half made is not read");
-        let a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         assert!(a.warnings.is_empty(), "{:?}", a.warnings);
         assert!(!d.join("aaaa.tmp").fs_exists() && !d.join("aaaa.json").fs_exists());
         assert_eq!((contents(&d.join("aaaa")), view(&lib)), (shards.clone(), before.clone()));
@@ -7783,7 +8015,7 @@ mod tests {
         crate::vfs::write(d.join("aaaa.json"), &whole).unwrap();
         assert_eq!(view(&lib), before, "the folder counts, not the file");
         let stamps = written_stamps(&d.join("aaaa"));
-        let a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         assert!(a.warnings.is_empty(), "{:?}", a.warnings);
         assert!(!d.join("aaaa.json").fs_exists());
         assert_eq!(written_stamps(&d.join("aaaa")), stamps, "the shards are not written again");
@@ -7793,7 +8025,7 @@ mod tests {
     #[test]
     fn a_change_rewrites_its_shard_only() {
         let lib = Lib::new("shard-write");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let ids: Vec<String> = (0..40).map(|n| a.create_from(&doc(&format!("页{n}")))).collect::<Result<_>>().unwrap();
         a.list();
         let own = meta::dir(&lib.0).join("aaaa");
@@ -7812,11 +8044,11 @@ mod tests {
     #[test]
     fn a_file_deleted_outside_gets_a_tombstone() {
         let lib = Lib::new("gone");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("甲")).unwrap();
         a.list();
         a.list();
-        let mut b = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("bbbb")).unwrap();
+        let mut b = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("bbbb")).unwrap();
         assert!(b.list().iter().any(|e| e.id == x));
         let file = a.path(&x);
         let text = crate::vfs::read(&file).unwrap();
@@ -7837,7 +8069,7 @@ mod tests {
     #[test]
     fn a_file_put_back_where_it_was_takes_its_id_again() {
         let lib = Lib::new("gone-back");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("甲")).unwrap();
         let y = a.create_from(&doc("乙")).unwrap();
         a.set_pinned(&x, true).unwrap();
@@ -7876,13 +8108,13 @@ mod tests {
     #[test]
     fn a_file_never_here_gets_no_tombstone() {
         let lib = Lib::new("gone-unseen");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("甲")).unwrap();
         a.list();
         let file = a.path(&x);
         // This device never listed while the file was here: still on its way, for all it knows.
         crate::vfs::remove_file(&file).unwrap();
-        let mut b = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("bbbb")).unwrap();
+        let mut b = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("bbbb")).unwrap();
         assert!(!b.list().iter().any(|e| e.id == x));
         assert!(!gone_of(&lib, "bbbb", &x) && !view(&lib)[&x].contains_key("gone"));
         // Its file arrives: listed, nothing lost.
@@ -7893,7 +8125,7 @@ mod tests {
     #[test]
     fn a_placeholder_or_a_part_scan_is_not_a_deletion() {
         let lib = Lib::new("gone-not");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("甲")).unwrap();
         let f = a.create_folder("夹", None).unwrap();
         let y = a.create_from_in(&doc("乙"), Some(&f)).unwrap();
@@ -7927,7 +8159,7 @@ mod tests {
     #[test]
     fn records_never_arrived_go_after_thirty_days() {
         let lib = Lib::new("clean-arrive");
-        drop(Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap());
+        drop(Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap());
         let t = crate::time::now_ms();
         let at = |days: u64, item: &str, path: &str| {
             meta::CLOCK.with(|c| c.set(Some(t - days * meta::DAY_MS)));
@@ -7947,7 +8179,7 @@ mod tests {
     #[test]
     fn tombstones_wait_for_every_active_device() {
         let lib = Lib::new("clean-tomb");
-        drop(Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap());
+        drop(Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap());
         let t = crate::time::now_ms();
         let write = |days: u64, by: &str, changes: Vec<(&str, &str, serde_json::Value)>| {
             meta::CLOCK.with(|c| c.set(Some(t - days * meta::DAY_MS)));
@@ -7977,7 +8209,7 @@ mod tests {
     #[test]
     fn a_null_stays_while_another_device_still_holds_the_old_value() {
         let lib = Lib::new("clean-held");
-        drop(Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap());
+        drop(Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap());
         let t = crate::time::now_ms();
         let write = |days: u64, by: &str, item: &str, field: &str, v: serde_json::Value| {
             meta::CLOCK.with(|c| c.set(Some(t - days * meta::DAY_MS)));
@@ -8005,7 +8237,7 @@ mod tests {
     #[test]
     fn tombstones_go_after_thirty_days() {
         let lib = Lib::new("tombstones");
-        let mut s = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut s = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         // Purged 31 days ago: the next write of its shard drops what this device said about it.
         let t = crate::time::now_ms();
         meta::CLOCK.with(|c| c.set(Some(t - 31 * meta::DAY_MS)));
@@ -8027,11 +8259,11 @@ mod tests {
     #[test]
     fn a_move_writes_the_moved_page_only() {
         let lib = Lib::new("fractional");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let f = a.create_folder("夹", None).unwrap();
         let p: Vec<String> = (0..5).map(|n| a.create_from_in(&doc(&format!("页{n}")), Some(&f)).unwrap()).collect();
         a.move_in_tree(&p[0], Some(&f), Some(&p[1])).unwrap();
-        let mut b = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("bbbb")).unwrap();
+        let mut b = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("bbbb")).unwrap();
         let start = in_order(&mut b, Some(&f));
         let file = |d: &str| lib.dev_items(d);
         let orders = |v: &serde_json::Value| -> Vec<String> { p.iter().filter(|id| v["items"][*id].get("order").is_some()).cloned().collect() };
@@ -8075,7 +8307,7 @@ mod tests {
     #[test]
     fn an_older_builds_star_is_a_pin() {
         let lib = Lib::new("star-pin");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let [x, y, z] = ["只收藏", "置顶又收藏", "别的"].map(|t| a.create_from(&doc(t)).unwrap());
         a.set_pinned(&y, true).unwrap();
         old_star(&lib, "bbbb", &x);
@@ -8085,12 +8317,12 @@ mod tests {
         // Any write by this device writes it down.
         a.set_width(&z, PageWidth::Wide).unwrap();
         for id in [&x, &y] { assert_eq!(pin_star(&lib, id), (Some(true.into()), None), "{id}"); }
-        let fresh = |lib: &Lib| Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("cccc")).unwrap();
+        let fresh = |lib: &Lib| Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("cccc")).unwrap();
         assert!(pinned(&mut fresh(&lib), &x) && pinned(&mut fresh(&lib), &y));
         // Unpinned here, it stays unpinned: on reopening and for another device.
         a.set_pinned(&x, false).unwrap();
         drop(a);
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         assert!(!pinned(&mut a, &x) && !pinned(&mut fresh(&lib), &x));
         // Taken again, it changes nothing.
         let before = view(&lib);
@@ -8107,16 +8339,16 @@ mod tests {
     #[test]
     fn stars_from_two_devices_are_taken_in_by_two() {
         let lib = Lib::new("star-two");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let [x, y, z] = ["甲", "乙", "丙"].map(|t| a.create_from(&doc(t)).unwrap());
         old_star(&lib, "bbbb", &x);
         old_star(&lib, "cccc", &y);
-        let mut d = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("dddd")).unwrap();
+        let mut d = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("dddd")).unwrap();
         assert!(pinned(&mut a, &x) && pinned(&mut a, &y) && pinned(&mut d, &x) && pinned(&mut d, &y));
         a.set_width(&z, PageWidth::Wide).unwrap();
         d.set_width(&z, PageWidth::Full).unwrap();
         for id in [&x, &y] { assert_eq!(pin_star(&lib, id), (Some(true.into()), None), "{id}"); }
-        let mut e = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("eeee")).unwrap();
+        let mut e = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("eeee")).unwrap();
         assert!(pinned(&mut e, &x) && pinned(&mut e, &y) && !pinned(&mut e, &z));
         // Once each has written, neither has anything more to write.
         let before = view(&lib);
@@ -8201,7 +8433,7 @@ mod tests {
         assert_eq!(changed.len(), 1, "{changed:?}");
         assert_eq!(changed[0].1, "pin_order");
         // another device, and this one again: the same order
-        let mut b = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("bbbb")).unwrap();
+        let mut b = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("bbbb")).unwrap();
         assert_eq!(order(&mut b), [n.clone(), st1.clone(), both.clone(), p2.clone(), p1.clone(), st2.clone()]);
         drop(s);
         let mut s = lib.open();
@@ -8237,14 +8469,14 @@ mod tests {
     #[test]
     fn devices_merge_field_by_field() {
         let lib = Lib::new("devices");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("共享")).unwrap();
-        let mut b = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("bbbb")).unwrap();
+        let mut b = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("bbbb")).unwrap();
         assert!(b.list().iter().any(|e| e.id == x));
         // Different fields of one document: both stay.
         a.set_pinned(&x, true).unwrap();
         b.set_width(&x, PageWidth::Wide).unwrap();
-        let mut c = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("cccc")).unwrap();
+        let mut c = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("cccc")).unwrap();
         let m = c.list().into_iter().find(|e| e.id == x).unwrap().meta;
         assert!(m.pinned && m.width == Some(PageWidth::Wide));
         // One field: the later write wins, and the earlier device's file drops it on its next write.
@@ -8279,10 +8511,10 @@ mod tests {
     #[test]
     fn devices_agree_on_files_found_and_wait_for_files_on_their_way() {
         let lib = Lib::new("found");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         a.list();
         crate::vfs::write(lib.0.join("外来.md"), "# 外来\n").unwrap();
-        let mut b = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("bbbb")).unwrap();
+        let mut b = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("bbbb")).unwrap();
         let id = |s: &mut Store| s.list().into_iter().find(|e| e.title == "外来").unwrap().id;
         assert_eq!(id(&mut a), id(&mut b));
         // Another device's entry for a file not synced here yet keeps its settings.
@@ -8321,12 +8553,12 @@ mod tests {
     #[test]
     fn a_documents_creation_time_does_not_move_to_the_last_device_to_find_it() {
         let lib = Lib::new("made-once");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("早")).unwrap();
         let made = a.list().into_iter().find(|e| e.id == x).unwrap().meta.created;
         // Another device recorded the file later (its own birth time there), with a later stamp.
         meta::commit(&lib.0, &dev("bbbb"), &Default::default(), vec![(x.clone(), "created".into(), (made + 3600).into())], &mut vec![]).unwrap();
-        let mut c = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("cccc")).unwrap();
+        let mut c = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("cccc")).unwrap();
         assert_eq!(c.list().into_iter().find(|e| e.id == x).unwrap().meta.created, made, "the earliest time stays");
         assert_eq!(a.list().into_iter().find(|e| e.id == x).unwrap().meta.created, made);
         // An earlier one, from wherever, is taken in.
@@ -8427,7 +8659,7 @@ mod tests {
         let lib = Lib::new("format");
         drop(lib.open());
         crate::vfs::write(lib.0.join(".quiet/format.json"), format!("{{\"format\": {}}}", FORMAT + 1)).unwrap();
-        let err = Store::open_at(lib.0.clone()).err().expect("a newer library must not open");
+        let err = Store::open_at(lib.0.to_path_buf()).err().expect("a newer library must not open");
         assert!(err.to_string().contains("更新版本"));
     }
 
@@ -8610,7 +8842,7 @@ mod tests {
         // From `.quiet/trash/` up to the temporary folder, then into `outside`.
         let evil = format!("../../../{}/victim", outside.0.file_name().unwrap().to_string_lossy());
         let lib = Lib::new("ids");
-        let mut a = Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap();
+        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
         let x = a.create_from(&doc("甲")).unwrap();
         let y = a.create_from(&doc("乙")).unwrap();
         a.delete(&y, None).unwrap();
@@ -8632,7 +8864,7 @@ mod tests {
         };
         // A sync refresh of the copy already open, and a fresh open.
         check(&mut a);
-        check(&mut Store::open_as(lib.0.clone(), &library_key(&lib.0), dev("aaaa")).unwrap());
+        check(&mut Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap());
         assert_eq!(a.load(&x).unwrap().title.text, "甲");
         assert!(!a.restore(&y).unwrap());
     }
@@ -8787,7 +9019,7 @@ mod tests {
         old.write();
         crate::vfs::create_dir_all(lib.0.join(".quiet")).unwrap();
         crate::vfs::write(lib.0.join(".quiet/migration.json"), serde_json::to_vec(&plans("x").remove(0)).unwrap()).unwrap();
-        let mut s = Store::open_library(lib.0.clone()).unwrap();
+        let mut s = Store::open_library(lib.0.to_path_buf()).unwrap();
         assert!(s.migrated.is_some() && s.take_warnings().iter().any(|w| w.contains("migration.json.rejected")));
         assert!(outside.0.join("victim.xml").fs_is_file());
     }
@@ -8877,7 +9109,7 @@ mod tests {
         let index = crate::vfs::read(trash.join("index.json")).unwrap();
         crate::vfs::rename(&trash, lib.0.join(".quiet/trash-away")).unwrap();
         crate::vfs::write(&trash, b"").unwrap();
-        let mut s = Store { file_changes: vec![], top_dir: lib.0.clone(), index: HashMap::new(), foreign: DiskIndex::new(), flat: false, migrated: None, trash: serde_json::from_slice(&index).unwrap(), warnings: vec![], loaded: Default::default(), written: Default::default(), copied: Default::default(), comment_seen: Default::default(), parsed: HashMap::new(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(), v5: false, me: device(), clock: Default::default(), seen: Default::default(), merged: Default::default(), key: library_key(&lib.0), place_by_hand: true, v6: false, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), outside: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default() };
+        let mut s = Store { file_changes: vec![], top_dir: lib.0.to_path_buf(), index: HashMap::new(), foreign: DiskIndex::new(), flat: false, migrated: None, trash: serde_json::from_slice(&index).unwrap(), warnings: vec![], loaded: Default::default(), written: Default::default(), copied: Default::default(), comment_seen: Default::default(), parsed: HashMap::new(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(), v5: false, me: device(), clock: Default::default(), seen: Default::default(), merged: Default::default(), key: library_key(&lib.0), place_by_hand: true, v6: false, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), outside: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default() };
         assert_eq!(s.list_trash().len(), 1);
         assert_eq!(s.trash.len(), 1);
     }
@@ -9632,7 +9864,7 @@ mod tests {
         let page = by_rel("Notes/Page.md", &s);
         let mut doc = s.load(&page).unwrap();
         use crate::model::{Align, Block, BlockKind, RichText};
-        let img = |src: &Path| { let mut b = Block::new(BlockKind::Image { src_kind: "src".into(), src: src.to_string_lossy().into_owned(), width: None, height: None, caption: None, crop: None }, RichText::default()); b.align = Align::Center; b };
+        let img = |src: &Path| { let mut b = Block::new(BlockKind::Image { src_kind: "src".into(), src: src.to_string_lossy().into_owned(), width: None, height: None, caption: None, crop: None, share: None }, RichText::default()); b.align = Align::Center; b };
         doc.blocks.push(img(&pasted));
         doc.blocks.push(img(&named));
         s.save(&page, &doc).unwrap();
@@ -10337,7 +10569,7 @@ mod tests {
         let lib = Lib::new("absolute-assets");
         let mut old = Old::new(&lib, 3);
         let abs = |rel: &str| lib.0.join(rel).to_string_lossy().into_owned();
-        let image = |src: String| Block::new(BlockKind::Image { src_kind: "src".into(), src, width: None, height: None, caption: None, crop: None }, RichText::default());
+        let image = |src: String| Block::new(BlockKind::Image { src_kind: "src".into(), src, width: None, height: None, caption: None, crop: None, share: None }, RichText::default());
         let moved = crate::vfs::temp_dir().join("elsewhere/Quiet.md/assets/p.png").to_string_lossy().into_owned();
         let d = Document { title: RichText::plain("图"), blocks: vec![
             image(abs("assets/p.png")),
@@ -10573,7 +10805,7 @@ mod tests {
         s.batch(|s| {
             let top = s.create_folder("导入", None).unwrap();
             let sub = s.create_folder("子", Some(&top)).unwrap();
-            for (dir, parent) in [(src.0.clone(), &top), (src.0.join("子"), &sub)] {
+            for (dir, parent) in [(src.0.to_path_buf(), &top), (src.0.join("子"), &sub)] {
                 for e in crate::vfs::read_dir(dir).unwrap().flatten().filter(|e| e.path().fs_is_file()) {
                     let p = e.path();
                     let text = String::from_utf8_lossy(&read_bounded(&p, 1 << 24).unwrap()).into_owned();
@@ -10609,7 +10841,7 @@ mod tests {
     }
 
     fn spare_assets(lib: &Lib, live: Vec<String>) -> Vec<String> {
-        Store::unused_assets_at(lib.0.clone(), live, vec![]).unwrap().into_iter().map(|(name, _)| name).collect()
+        Store::unused_assets_at(lib.0.to_path_buf(), live, vec![]).unwrap().into_iter().map(|(name, _)| name).collect()
     }
 
     #[test]
@@ -10627,7 +10859,7 @@ mod tests {
         asset(&lib, "c d.png");
         asset(&lib, "e_f.png");
         page_at(&lib, "gbk.md", "[百度](https://www.baidu.com/s?wd=%C4%E3)\n\n![](.assets/c%20d.png) ![](.assets/e\\_f.png)");
-        assert_eq!(Store::unused_assets_at(lib.0.clone(), vec![], vec![]).unwrap(), vec![("spare.png".to_string(), 3)]);
+        assert_eq!(Store::unused_assets_at(lib.0.to_path_buf(), vec![], vec![]).unwrap(), vec![("spare.png".to_string(), 3)]);
     }
 
     #[test]
@@ -10728,7 +10960,7 @@ mod tests {
         crate::vfs::write(lib.0.join(".quiet/trash/.DS_Store"), [0u8, 159, 146, 150, 0xff]).unwrap();
         assert_eq!(spare_assets(&lib, vec![]), ["a.png"]);
         page_at(&lib, "sub/.cloud.md.icloud", "bplist00");
-        assert!(Store::unused_assets_at(lib.0.clone(), vec![], vec![]).is_err());
+        assert!(Store::unused_assets_at(lib.0.to_path_buf(), vec![], vec![]).is_err());
     }
 
     /// A picture pasted into a 本机文件 or a note in a 本机文件夹 is copied into
@@ -10741,8 +10973,8 @@ mod tests {
         page_at(&out, "single.md", "![](/x/.assets/file.png)");
         page_at(&out, "dir/deep/n.md", "![](/x/.assets/folder.png)");
         let outside = vec![out.0.join("single.md"), out.0.join("dir"), out.0.join("deleted.md")];
-        assert_eq!(Store::unused_assets_at(lib.0.clone(), vec![], outside).unwrap(), vec![("spare.png".to_string(), 3)]);
-        assert!(Store::unused_assets_at(lib.0.clone(), vec![], vec![out.0.join("unplugged/n.md")]).is_err());
+        assert_eq!(Store::unused_assets_at(lib.0.to_path_buf(), vec![], outside).unwrap(), vec![("spare.png".to_string(), 3)]);
+        assert!(Store::unused_assets_at(lib.0.to_path_buf(), vec![], vec![out.0.join("unplugged/n.md")]).is_err());
     }
 
     /// What a sweep set aside waits in a folder named by its day, cleared by
@@ -11067,7 +11299,7 @@ mod tests {
         let md = s.create_markdown(&page, "").unwrap();
         s.set_parent(&md, Some(&folder)).unwrap();
         // A Markdown file outside the library: the library's files copied beside it.
-        let outside = crate::vfs::temp_dir().join(format!("qmd-outside-{}", uuid::Uuid::new_v4()));
+        let outside = crate::vfs::TestDir::new("qmd-outside");
         crate::vfs::create_dir_all(&outside).unwrap();
         let out = crate::markdown::write_file_with(&page, "", &crate::markdown::Options { library_dir: Some(&lib.0), base: Some(&outside), name: Some("外面"), ..Default::default() });
         crate::vfs::write(outside.join("外面.md"), &out.text).unwrap();

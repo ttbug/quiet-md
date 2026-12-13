@@ -227,6 +227,8 @@ pub(crate) struct SidebarDrag {
     pub icon_alt: bool,
     /// The press held ⌘ (Ctrl elsewhere): the row opens in a tab of its own, behind (tabs.rs).
     pub tab_press: bool,
+    /// The press was on a checked row in 批量操作: a drag carries all the checked rows, a click unchecks it.
+    pub batch_press: bool,
     /// The tree's rows, and the folders with something in them (they get a chevron).
     rows: std::cell::RefCell<RowCache>,
     /// 置顶's rows, dragged into an order of their own (`pin_drag`).
@@ -503,9 +505,11 @@ impl Workspace {
         let b = self.list_scroll.bounds();
         let cancel = cancel || d.at.x < b.left() || d.at.x > b.right() || d.at.y < b.top() || d.at.y > b.bottom();
         let top = crate::shared_store::top_of_row(&d.id).map(str::to_string);
-        let reorder = !cancel && sorted && top.is_none() && held.as_ref() == Some(&d.parent);
+        // 自动排序 decides the order of the top-level folders' rows as well as of siblings.
+        let reorder = !cancel && sorted && held.as_ref() == Some(&d.parent);
         let before = rows.get(d.index).filter(|r| r.entry.meta.parent == d.parent).map(|r| r.entry.id.clone());
-        // A top-level folder: the order of the headings, whatever the sort; put back where it was, nothing to write.
+        // A top-level folder: the order of the headings, written to folders.json under 手动排序
+        // (`reorder` cancels it first); the same order again means nothing to write.
         let tops = top.as_ref().map(|k| {
             let was: Vec<String> = self.store.top_folders().into_iter().map(|t| t.0).collect();
             let mut now: Vec<String> = was.iter().filter(|x| *x != k).cloned().collect();
@@ -545,6 +549,10 @@ impl Workspace {
                 Err(e) => self.show_toast_kind(crate::ui::ToastKind::Error, &e.to_string(), cx),
             }
             self.tops_changed(cx);
+        } else if !cancel && let Some(sel) = self.batch.clone().filter(|b| b.len() > 1 && b.contains(&movement.id)) {
+            // the checked rows go together, in the list's order, before the first sibling there not among them
+            let before = rows.iter().skip(index).filter(|r| r.entry.meta.parent == movement.parent).map(|r| r.entry.id.clone()).find(|id| !sel.contains(id));
+            self.place_docs(&sel, movement.parent.clone(), before, crate::settings::tr("拖拽移动", "Drag move"), cx);
         } else if !cancel {
             if let Some(parent) = &movement.parent { self.expanded.insert(parent.clone()); }
             let file_before = self.entries.to_vec();
@@ -986,10 +994,16 @@ impl Workspace {
         container.into_any_element()
     }
 
-    /// A click on a row. A folder's name opens its page and leaves it folded or unfolded as it was
-    /// (#623); its chevron only folds and unfolds it, and ⌥ on the chevron does the same to every
-    /// folder inside. Enter and Space click the row's name; ← and → fold (`tree_keys`).
+    /// A click on a row. A folder's row folds or unfolds it in one click, as Obsidian's do, and
+    /// opens its page if another is shown (#470: a folder left open over the page you came from
+    /// used to take a click to open it and another to fold it; #623's name that left the fold
+    /// alone was undone 2026-12-12, most people expect the name to unfold it); its chevron only
+    /// folds and unfolds it, and ⌥ on the chevron does the same to every folder inside. Enter and Space click the row's name; ← and → fold (`tree_keys`).
     pub(crate) fn sidebar_click(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.folder_drag.batch_press) {
+            self.folder_drag.icon_press = false; self.folder_drag.icon_alt = false;
+            if self.batch.is_some() { self.toggle_check(id); cx.notify(); return }
+        }
         let on_icon = std::mem::take(&mut self.folder_drag.icon_press) && self.folder_drag.has_children(id);
         let all = std::mem::take(&mut self.folder_drag.icon_alt);
         if std::mem::take(&mut self.folder_drag.tab_press) && !on_icon { let to = self.note_or(id); self.open_in_new_tab(&to, false, window, cx); return }
@@ -1003,9 +1017,8 @@ impl Workspace {
         }
         if self.entries.iter().any(|e| e.id == id && e.meta.folder.is_some()) {
             let shown = self.view == crate::app::View::Folder && self.folder_current.as_deref() == Some(id);
-            let (open_page, fold) = folder_click(on_icon, shown, self.expanded.contains(id));
+            let (open_page, opening) = folder_click(on_icon, shown, self.expanded.contains(id));
             if open_page && !self.open_folder(id, window, cx) { return; }
-            let Some(opening) = fold else { cx.notify(); return };
             let folders: Vec<String> = if on_icon && all {
                 crate::tree::Tree::new(&self.entries).subtree(id).into_iter()
                     .filter(|k| self.entries.iter().any(|e| &e.id == k && e.meta.folder.is_some())).collect()
@@ -1068,24 +1081,27 @@ impl Workspace {
 }
 
 /// What a click on a folder's row does, from where it landed (`on_icon`: the chevron), whether the
-/// folder's page is the one shown and whether it is unfolded: (open its page, the fold to set).
-/// The name opens the page and leaves the fold alone; only the chevron folds and unfolds (#623,
-/// as Finder's sidebar and VS Code's tree do; opening a folder elsewhere, by search, links or
-/// back, leaves the tree alone too, #556).
-fn folder_click(on_icon: bool, shown: bool, unfolded: bool) -> (bool, Option<bool>) { (!on_icon && !shown, on_icon.then_some(!unfolded)) }
+/// folder's page is the one shown and whether it is unfolded: (open its page, unfold it — else fold).
+/// Every click flips the fold; the row also opens the page when another is shown (opening a folder
+/// elsewhere, by search, links or back, leaves the tree alone, #556).
+fn folder_click(on_icon: bool, shown: bool, unfolded: bool) -> (bool, bool) { (!on_icon && !shown, !unfolded) }
 
 #[cfg(test)]
 mod tests {
     use super::{Entry, PITCH, Row, Spring, folder_click, group_gaps, slot_depth, takes_drop, top_slot};
 
-    /// #623: a click on a folder's name opens its page (if another is shown) and leaves its fold
-    /// as it is, unfolded or not; only the chevron folds and unfolds, and opens nothing.
+    /// #470: a folder unfolded while a page inside it is open folds at the first click on its row
+    /// (and its page opens), as Obsidian's do; a folded one unfolds and opens; on the folder's own
+    /// page, and from the chevron, a click only flips the fold.
     #[test]
-    fn the_name_opens_and_the_chevron_folds() {
-        for unfolded in [false, true] {
-            assert_eq!(folder_click(false, false, unfolded), (true, None), "another page shown: open this one");
-            assert_eq!(folder_click(false, true, unfolded), (false, None), "its own page shown: nothing to do");
-            for shown in [false, true] { assert_eq!(folder_click(true, shown, unfolded), (false, Some(!unfolded)), "the chevron flips the fold"); }
+    fn one_click_on_a_folder_row_flips_its_fold() {
+        assert_eq!(folder_click(false, false, true), (true, false));
+        assert_eq!(folder_click(false, false, false), (true, true));
+        assert_eq!(folder_click(false, true, true), (false, false));
+        assert_eq!(folder_click(false, true, false), (false, true));
+        for shown in [false, true] {
+            assert_eq!(folder_click(true, shown, true), (false, false));
+            assert_eq!(folder_click(true, shown, false), (false, true));
         }
     }
 

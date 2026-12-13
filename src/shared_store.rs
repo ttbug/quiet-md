@@ -418,7 +418,16 @@ impl SharedStore {
         }
         // a top-level folder gone from the disk has no row (`check_presence`)
         for (i, (key, name, _, _)) in self.shown_tops().into_iter().enumerate() {
-            let meta = Meta { folder: Some(name.clone()), top_order: Some(i as u64 + 1), ..Default::default() };
+            // The row sorts by time like any other, so it carries the times of what is in it: the
+            // newest for the two "最近" fields, and for 创建时间 the oldest — that is when the
+            // folder came to hold anything, and it is what its 创建时间 cell shows
+            // (`folder_page::Col::Created`), which a document made since must not move. An empty
+            // folder has no time of its own and keeps 0.
+            let inside = entries.iter().filter(|e| e.top == key);
+            let modified = inside.clone().map(|e| e.meta.modified).max().unwrap_or(0);
+            let opened = inside.clone().map(|e| e.meta.opened).max().unwrap_or(0);
+            let created = inside.map(|e| e.meta.created).filter(|c| *c > 0).min().unwrap_or(0);
+            let meta = Meta { folder: Some(name.clone()), top_order: Some(i as u64 + 1), modified, created, opened, ..Default::default() };
             entries.push(Entry { id: top_row(&key), meta, title: name, icon: None, body: Default::default(), props: None, reminders: vec![], links: vec![], note: None, top: key, tags: vec![], aliases: vec![] });
         }
         entries
@@ -754,15 +763,13 @@ mod tests {
     use crate::model::{Block, BlockKind, RichText};
 
     /// Outer holding Inner, both top-level folders, each with a page of its own and one shared (`inner/<name>`).
-    fn nested(name: &str, body: &str) -> (SharedStore, PathBuf) {
-        let o = std::env::temp_dir().join(format!("quiet-shared-{}", uuid::Uuid::new_v4()));
-        fdl_core::vfs::create_dir_all(&o).unwrap();
-        let o = o.fs_canonicalize().unwrap();
+    fn nested(name: &str, body: &str) -> (fdl_core::vfs::TestDir, SharedStore) {
+        let o = fdl_core::vfs::TestDir::new("quiet-shared").canonical();
         fdl_core::vfs::create_dir_all(o.join("inner")).unwrap();
         fdl_core::vfs::write(o.join("inner").join(name), body).unwrap();
         let mut tops = TopFolders::transient();
         tops.add(&o).unwrap(); tops.add(&o.join("inner")).unwrap();
-        (SharedStore::with_top_folders(tops), o)
+        (o, SharedStore::with_top_folders(tops))
     }
 
     fn ids(s: &mut SharedStore, rel_end: &str) -> (String, String) {
@@ -776,7 +783,7 @@ mod tests {
     /// The same page through both, edited in turn as the windows do (the editors show one
     /// document, `sync_document`; each save then follows through `saved`): every edit on disk.
     fn alternate(name: &str, body: &str) {
-        let (mut s, o) = nested(name, body);
+        let (o, mut s) = nested(name, body);
         let (outer, inner) = ids(&mut s, name);
         assert!(s.same_file(&outer, &inner) && s.twin_ids(&outer) == [inner.clone()] && s.twin_ids(&inner) == [outer.clone()]);
         let mut d = s.load_for_edit(&outer, false).unwrap();
@@ -808,7 +815,7 @@ mod tests {
 
     #[test]
     fn a_file_opens_on_its_own_without_any_folder() {
-        let dir = std::env::temp_dir().join(format!("quiet-loose-{}", uuid::Uuid::new_v4()));
+        let dir = fdl_core::vfs::TestDir::new("quiet-loose");
         fdl_core::vfs::create_dir_all(dir.join("lib")).unwrap();
         let file = dir.join("note.md");
         fdl_core::vfs::write(&file, "# Note\n\nfirst\n").unwrap();
@@ -848,7 +855,7 @@ mod tests {
     /// it merges the two rather than writing over it.
     #[test]
     fn without_following_the_save_the_other_merges() {
-        let (mut s, _) = nested("Note.xml", "<title>Note</title>\n<p>first</p>\n");
+        let (_o, mut s) = nested("Note.xml", "<title>Note</title>\n<p>first</p>\n");
         let (outer, inner) = ids(&mut s, "Note.xml");
         let mut d = s.load_for_edit(&outer, false).unwrap();
         s.load_for_edit(&inner, false).unwrap();
@@ -866,7 +873,7 @@ mod tests {
     /// reaches its own file alone, whichever library would keep the id by itself.
     #[test]
     fn an_id_two_folders_hand_out_keeps_its_rows_and_writes_apart() {
-        let dir = |n: &str| { let d = std::env::temp_dir().join(format!("quiet-shared-{n}-{}", uuid::Uuid::new_v4())); fdl_core::vfs::create_dir_all(&d).unwrap(); d };
+        let dir = |n: &str| { let d = fdl_core::vfs::TestDir::new(&format!("quiet-shared-{n}")); fdl_core::vfs::create_dir_all(&d).unwrap(); d };
         let (a, b) = (dir("same-a"), dir("same-b"));
         let mut tops = TopFolders::transient();
         let (ka, kb) = (tops.add(&a).unwrap(), tops.add(&b).unwrap());
@@ -906,5 +913,31 @@ mod tests {
         let again = s.list();
         assert_eq!(again.iter().find(|e| e.top == ka && e.meta.rel == "notes.md").unwrap().id, open);
         assert_eq!(again.iter().find(|e| e.top == kb && e.meta.rel == "notes.md").unwrap().id, other);
+    }
+
+    /// A top-level folder's row sorts by time like any other row (`folder_page::Order::cmp`), so it
+    /// carries the times of what is in it: the newest 修改 / 访问, and the oldest 创建 — which is
+    /// when the folder came to hold anything, and the 创建时间 its own cell shows. An empty folder
+    /// has no time of its own and keeps 0.
+    #[test]
+    fn a_top_row_carries_the_times_of_what_is_in_it() {
+        let dir = |n: &str| { let d = fdl_core::vfs::TestDir::new(&format!("quiet-shared-{n}")); fdl_core::vfs::create_dir_all(&d).unwrap(); d };
+        let mut tops = TopFolders::transient();
+        let (ka, kb, kc) = (tops.add(&dir("times-a")).unwrap(), tops.add(&dir("times-b")).unwrap(), tops.add(&dir("times-c")).unwrap());
+        let s = SharedStore::with_top_folders(tops);
+        let entry = |key: &str, id: &str, created: u64, modified: u64, opened: u64| Entry {
+            id: id.into(), meta: Meta { created, modified, opened, ..Default::default() }, title: id.into(), icon: None,
+            body: "".into(), props: None, reminders: vec![], links: vec![], note: None, top: key.into(), tags: vec![], aliases: vec![],
+        };
+        let rows = s.with_top_rows(vec![
+            entry(&ka, "a1", 30, 100, 0), entry(&ka, "a2", 10, 200, 50), entry(&ka, "a3", 0, 0, 0),
+            entry(&kb, "b1", 70, 20, 5),
+        ]);
+        let row = |k: &str| rows.iter().find(|e| e.id == top_row(k)).unwrap();
+        let times = |k: &str| { let m = &row(k).meta; (m.created, m.modified, m.opened) };
+        assert_eq!(times(&ka), (10, 200, 50), "the oldest created, the newest of the other two");
+        assert_eq!(times(&kb), (70, 20, 5));
+        assert_eq!(times(&kc), (0, 0, 0), "an empty folder has no time of its own");
+        assert_eq!((row(&ka).meta.top_order, row(&kc).meta.top_order), (Some(1), Some(3)), "folders.json's order");
     }
 }

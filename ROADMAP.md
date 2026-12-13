@@ -2,9 +2,11 @@
 
 ## 当前阶段
 
-已解决 main（`366d03b8`，0.2.7）合并冲突，保留 Agent 会话与 Memos 功能，并接入上游同步页自托管输入和插件说明。workspace 测试与 devtools 全目标 Clippy 通过；本次未运行桌面界面回放。Agent 面板支持双后端、文档写作闭环、引用预算及笔记库 CLI 上下文；Memos 支持手动单向增量导入、同步范围及子目录目标。真实 Memos 实例联调待确认。
+已解决 main（`41f15388`）合并冲突，workspace 测试通过，尚未创建合并提交；本次未运行桌面界面回放。Agent 面板支持双后端、文档写作闭环、引用预算及笔记库 CLI 上下文；Memos 支持手动单向增量导入、同步范围及子目录目标。真实 Memos 实例联调待确认。
 
 ## 已完成
+
+- 2026-12-13 解决 main（`41f15388`）的两份图标许可文档冲突，保留双方新增图标；界面图标为 86 个 Nucleo 和 29 个自绘，编辑器图标为 30 个 Nucleo、58 个 Lucide 和 89 个自绘。SVG 清单逐项核对、workspace 测试及冲突文件空白检查通过；未运行桌面回放或真实服务联调，未创建合并提交。
 
 - 2026-12-11 解决 main（`366d03b8`）的 5 个文件冲突：同步页与组件预览采用上游新增的自托管输入参数，保留 Memos 卡片、目标目录更新及打开笔记保护；中文 README 同时保留本地 AI 写作与上游插件说明。图标文档按实际清单统一为 86 个 Nucleo 界面图标、27 个自绘界面图标、178 个编辑器图标（30 个 Nucleo、58 个 Lucide、90 个自绘）及 113 个 Excalidraw 图标。Memos 测试数据补齐上游 `Entry::props`。临时库 workspace 测试 2404 项通过、34 项忽略，devtools 全目标 Clippy 零警告，图标清单、冲突标记与暂存内容空白检查通过；未运行桌面回放、未连接真实 Memos，未创建合并提交。
 
@@ -70,6 +72,7 @@
 
 ## 进行中
 
+
 - 无。
 
 ## 待办
@@ -87,6 +90,8 @@
 - 指南重拍脚本的桌面捕获返回 `CGWindowListCreateImage returned null`，且系统返回的壁纸路径已失效；需要可用的系统屏幕捕获环境。面板本身已使用应用内部截图回放验证。
 
 ## 最近验证
+
+- 2026-12-13 本地 Apple Silicon DMG：`dist-release.nCjAnF/quiet-md-0.2.11-macos-arm64-unsigned.dmg`，23,928,297 字节，SHA-256 `af7e70e31cb5fbbfeae180c689a5d8824bba2b040b6c2d42a5d0aa045f289419`。使用 dist profile、`gpui_platform/runtime_shaders`，ad-hoc 签名、未公证；镜像、签名和 arm64 检查通过，临时笔记库的 10 项应用自检通过。未内置 Web 面板，首次使用需联网获取；未验证真实服务登录。
 
 - 2026-12-11 main 合并：`MACOSX_DEPLOYMENT_TARGET=13.0 cargo test --profile quick --workspace --locked --offline --no-fail-fast --features gpui_platform/runtime_shaders,devtools` 在沙箱外独立临时 `QUIET_MD_HOME` 下完成，2404 项通过、0 项失败、34 项忽略；同 profile、features 的 workspace 全目标 Clippy（`-D warnings`）通过。图标文档与实际 SVG 清单、无未解决索引项、源码与文档无冲突标记、暂存内容空白检查通过。依赖下载后离线完成验证；本次未运行桌面界面回放或真实服务联调。
 

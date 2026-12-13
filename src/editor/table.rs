@@ -4,7 +4,8 @@
 
 pub use super::table_ops::{CellSel, CellSelKind, first_row_text};
 use super::core::Selection;
-use super::render::{Env, R};
+use super::render::{Env, R, Reveal};
+use super::table_rows::{LONG, Near, Rows};
 use super::view::Editor;
 use crate::model::*;
 use crate::editor_theme::{self as theme, Theme};
@@ -51,8 +52,24 @@ pub struct TableUi {
     /// When a moving drag last scrolled the page (it runs while the pointer
     /// stays near the page's top or bottom edge).
     pub scrolled: Option<Instant>,
+    /// Long tables' rows (table_rows.rs), and for them: the page's scroll and height this frame, what it
+    /// shows of the list row being drawn, and where that row's top came out.
+    pub rows: Rc<RefCell<HashMap<BlockId, Rows>>>,
+    pub page: (ListOffset, f32),
+    pub near: Option<Near>,
+    pub row_top: Rc<Cell<Option<Pixels>>>,
     /// Each table's sideways scroll and its scrollbar.
     pub hscroll: RefCell<HashMap<BlockId, (ScrollHandle, Rc<super::scrollbar::Scrollbar>)>>,
+}
+
+impl TableUi {
+    /// List row `ix` is drawn next: what the page can show of it, a page more each way (the list may
+    /// still move by as much before it draws).
+    pub(super) fn row_at(&mut self, ix: usize) {
+        let (top, h) = self.page;
+        let off = f32::from(top.offset_in_item);
+        self.near = Some(if ix == top.item_ix { Near::Span(off - h, off + 2. * h) } else if ix > top.item_ix { Near::Span(-h, 2. * h) } else { Near::End(2. * h) });
+    }
 }
 
 pub type Stuck = Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>;
@@ -449,6 +466,7 @@ impl Editor {
         match d {
             Drag::Resize { table, col, live, avail, .. } if self.core.table_set_width(table, col, live, avail) => {
                 self.changed_preserving_viewport(window, cx);
+                self.hold_long_table(table);
             }
             Drag::Move { started: true, drop, .. } => {
                 self.toolbar_hidden = false;
@@ -468,6 +486,20 @@ impl Editor {
             _ => {}
         }
         cx.notify();
+    }
+
+    /// A long table's rows above the page are about to be measured again: the row at its top stays there.
+    fn hold_long_table(&mut self, table: BlockId) {
+        if !self.tables.rows.borrow().contains_key(&table) { return }
+        let top = self.list.viewport_bounds().top();
+        let geo = self.tables.geo.borrow();
+        let at = (0..).map_while(|r| geo.get(&(table, false, r)).map(|b| (r, *b))).find(|(_, b)| b.bottom() > top);
+        let hold = at.filter(|(r, b)| *r > 0 && b.top() <= top + px(200.)).and_then(|(r, _)| {
+            let id = self.core.table(table)?.rows.get(r)?.iter().find_map(|c| c.blocks.first())?.id;
+            Some((id, f32::from(self.block_bounds.borrow().get(&id)?.top() - top)))
+        });
+        drop(geo);
+        if let Some((id, y)) = hold { self.reveal = Some((Reveal::Keep(id, 0., y), 0)); }
     }
 
     /// While a column is resized or lines are moved, a layer over the page keeps the cursor.
@@ -491,7 +523,7 @@ impl Editor {
     }
 }
 
-/// 填充柄: the small square on the selected range's bottom right corner (the crosshair over it),
+/// 填充柄: the small square on the selected range's (or the caret's cell's) bottom right corner (the crosshair over it),
 /// over the cells round it; after a drop, its options button beside it and, open, its menu.
 fn fill_knob(table: BlockId, filled: Option<Filled>, cx: &mut Context<Editor>) -> AnyElement {
     use fdl_core::table::fill::Fill;
@@ -501,6 +533,11 @@ fn fill_knob(table: BlockId, filled: Option<Filled>, cx: &mut Context<Editor>) -
         .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
             cx.stop_propagation();
             window.prevent_default();
+            // from the caret's cell: that cell becomes the selection the drag goes on from
+            if let Some(s) = e.core.caret_cell().filter(|s| s.table == table) {
+                (e.menu, e.slash, e.marked) = (None, None, None);
+                e.core.select_cells(s);
+            }
             e.tables.filled = None;
             e.tables.drag = Some(Drag::Fill { table, to: None });
             cx.notify();
@@ -514,7 +551,7 @@ fn fill_knob(table: BlockId, filled: Option<Filled>, cx: &mut Context<Editor>) -
                 .child(crate::ui::icon("copy", 13., Theme::icon())).tip(&crate::settings::label("填充选项"), None)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|e, _, _, cx| { if let Some(f) = &mut e.tables.filled { f.menu = !f.menu; } cx.notify(); })))
-            .when(f.menu, |d| d.child(deferred(anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).offset(point(px(0.), px(26.)))
+            .when(f.menu, |d| d.child(deferred(anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(crate::design::menu::margin()).offset(point(px(0.), px(26.)))
                 .child(crate::design::Popover::new("table-fill-menu").occlude().w(px(crate::design::menu_w::SM)).py(px(4.))
                     .on_mouse_down_out(cx.listener(|e, _, _, cx| { if let Some(f) = &mut e.tables.filled { f.menu = false; } cx.notify(); }))
                     .child(item("table-fill-copy", "copy", "复制单元格", Fill::Copy))
@@ -543,10 +580,6 @@ fn grip(cols: bool, on: bool, group: SharedString, id: (&'static str, u64)) -> S
     div().id((id.0, id.1 ^ 1)).absolute().flex().items_center().justify_center()
         .map(|d| if cols { d.left_0().right_0().top(px((BAR - h) / 2.)).h(px(h)) } else { d.top_0().bottom_0().left(px((BAR - w) / 2.)).w(px(w)) })
         .child(card)
-}
-
-fn dot() -> Div {
-    div().absolute().size(px(3.)).rounded_full().bg(Theme::block_placeholder())
 }
 
 /// Shared by the pinned parts of one table during a frame.
@@ -630,7 +663,7 @@ impl R<'_> {
     pub(super) fn table(&self, b: &Block, t: &Table, root: bool, avail: f32, cx: &mut Context<Editor>) -> AnyElement {
         let ed = self.ed;
         let id = b.id;
-        let env = Env { depth: 0, cell: true, color: None, in_callout: false, root: false, column: false, quote: false, width: 0., nowrap: false };
+        let env = Env { depth: 0, cell: true, color: None, in_callout: false, root: false, column: false, row: false, quote: false, width: 0., nowrap: false };
         let widths = ed.table_widths(id, t, avail);
         let n = widths.len();
         let nrows = t.rows.len();
@@ -650,14 +683,49 @@ impl R<'_> {
         let corner = range.filter(|_| !ed.read_only && self.focused && !danger && moving.is_none() && sel.is_some_and(|s| s.kind == CellSelKind::Range))
             .filter(|_| ed.tables.drag.as_ref().is_none_or(|d| matches!(d, Drag::Fill { .. })))
             .map(|g| (g.bottom, g.right));
+        // one cell needs no selecting first: the caret's has the 填充柄 too (#707; not on a touch screen, where the text's own handles are)
+        let own = ed.core.caret_cell().filter(|s| s.table == id && self.focused && !ed.read_only && !ed.touch.on && !ed.dragging && ed.tables.drag.is_none());
+        let corner = corner.or_else(|| own.map(|s| t.expand(s.raw(t))).map(|g| (g.bottom, g.right)));
         let filled = ed.tables.filled.filter(|f| f.before.table == id && f.generation == ed.core.generation && ed.tables.drag.is_none());
         let caret_in = !ed.core.in_block_mode() && ed.core.cell_of(ed.core.sel.head.block).is_some_and(|c| c.0 == id);
         // The whole table selected as a block (or inside a text range).
         let whole = self.selected.contains(&id)
             || (!ed.core.in_block_mode() && !ed.core.sel.is_collapsed() && ed.core.atomic_selected(id, &self.units));
         let active = !ed.read_only && (whole || (self.focused && caret_in) || sel.is_some() || busy || insert.is_some() || (ed.hover == Some(id) && !ed.dragging));
-        let key = |kind: u64, i: usize| id.0.wrapping_mul(8192).wrapping_add(kind * 2048 + i as u64);
+        let key = |kind: u64, i: usize| id.0.wrapping_mul(1 << 24).wrapping_add(kind * (1 << 20) + i as u64);
         let x_of = |c: usize| widths[..c].iter().sum::<f32>();
+
+        // A long one draws the rows near the page, gaps for the rest (table_rows.rs). The rows the caret, a
+        // selection's ends, moving lines and what is scrolled to are in are always there to be found.
+        let long = (nrows >= LONG).then(|| {
+            let head = |s: super::core::BlockSel| [s.anchor, s.head];
+            let mut held: Vec<usize> = [ed.core.sel.anchor.block, ed.core.sel.head.block].into_iter().chain(ed.core.block_sel.into_iter().flat_map(head))
+                .filter_map(|b| ed.core.cell_in(id, b)).map(|c| c.0).collect();
+            held.sort_unstable(); held.dedup();
+            let mut keep: Vec<usize> = held.iter().flat_map(|&r| [r.saturating_sub(1), r, r + 1]).collect();
+            keep.extend(sel.iter().flat_map(|s| [s.anchor.0, s.head.0]).chain(range.into_iter().flat_map(|g| [g.top, g.bottom])));
+            keep.extend(ed.reveal_block().and_then(|b| ed.core.cell_in(id, b)).map(|c| c.0));
+            if let Some(Drag::Move { table, cols: false, a, b, .. }) = ed.tables.drag && table == id { keep.extend(a..=b) }
+            let seed = {
+                use std::hash::{Hash, Hasher};
+                let mut h = rustc_hash::FxHasher::default();
+                widths.iter().for_each(|w| w.to_bits().hash(&mut h));
+                (t.header_rows, t.header_col, &t.nowrap, crate::settings::feishu(), ed.height_seed()).hash(&mut h);
+                h.finish()
+            };
+            let mut all = ed.tables.rows.borrow_mut();
+            let rows = all.entry(id).or_default();
+            // While a column is dragged the rows out of sight keep the height they had: measured again once it is let go.
+            let live = matches!(ed.tables.drag, Some(Drag::Resize { table, .. }) if table == id);
+            let seed = if live { rows.seed().unwrap_or(seed) } else { seed };
+            let keys = rows.sync(t, seed, ed.core.generation, &held);
+            let known = rows.known(&keys);
+            let near = if self.ghost { Near::Span(0., 2. * ed.tables.page.1) } else { ed.tables.near.unwrap_or(Near::Span(0., 2. * ed.tables.page.1)) };
+            let plan = rows.plan(t, &known, near, &keep);
+            (Rc::new(plan), if live { vec![] } else { keys }, known)
+        });
+        let plan = long.as_ref().map(|l| l.0.clone());
+        let line = |r: usize| plan.as_ref().map_or(r, |p| p.line[r.min(nrows)]);
 
         let mut cols_tpl = vec![BAR];
         cols_tpl.extend(&widths);
@@ -680,6 +748,7 @@ impl R<'_> {
         let (mut lifted, mut head_lifted): (Vec<AnyElement>, Vec<AnyElement>) = (vec![], vec![]);
         for (r, c, cell) in t.cells() {
             let (rs, cs) = (cell.rowspan.max(1) as usize, cell.colspan.max(1) as usize);
+            if plan.as_ref().is_some_and(|p| !p.any(r, r + rs)) { continue }
             let carried = lift.filter(|l| if l.cols { c >= l.a && c + cs - 1 <= l.b } else { r >= l.a && r + rs - 1 <= l.b }).map(|l| (l.cols, l.off));
             let w: f32 = widths[c..(c + cs).min(n)].iter().sum();
             let header = r < t.header_rows || (t.header_col && c == 0);
@@ -699,12 +768,12 @@ impl R<'_> {
                 (ids, text.join("\n"))
             });
             let el = div()
-                    .id(("table-cell", (id.0 << 24) ^ (r as u64) << 12 ^ c as u64))
+                    .id(("table-cell", (id.0 << 36) ^ (r as u64) << 12 ^ c as u64))
                     .map(|d| match cut_tip { Some((ids, text)) => crate::ui::tip_cut_text(d, text.into(), move || ids.iter().any(|b| super::text::was_cut(*b))), None => d })
                     .relative()
                     // (`row_span` / `col_span` would reset the start line.)
-                    .row_start(r as i16 + 2)
-                    .row_end((r + rs) as i16 + 2)
+                    .row_start(line(r) as i16 + 2)
+                    .row_end(line(r + rs) as i16 + 2)
                     .col_start(c as i16 + 2)
                     .col_end((c + cs) as i16 + 2)
                     .w(px(w))
@@ -782,11 +851,15 @@ impl R<'_> {
                 e.table_insert_at(id, cols, k, window, cx);
             }
         };
-        // The pin grows from its centre (scale 0 → 1, 0.2s).
-        let pin = |src: &'static str, w: f32, h: f32, k: u64| {
-            img(src).absolute().with_animation(("table-pin", k), Animation::new(Duration::from_millis(200)), move |im, t| {
-                im.left(px(w / 2. * (1. - t))).top(px(h / 2. * (1. - t))).w(px(w * t)).h(px(h * t))
-            })
+        // Only where the pointer is: a round "+" centred at (cx, cy) of its zone, growing from its centre
+        // (scale 0 → 1, 0.15s), as 飞书's table does. Nothing marks the other insert points.
+        let plus = |cx0: f32, cy0: f32, k: u64| {
+            const D: f32 = 16.;
+            div().absolute().rounded_full().bg(Theme::primary_500()).flex().items_center().justify_center()
+                .child(crate::ui::icon("plus", 11., gpui::white()))
+                .with_animation(("table-plus", k), Animation::new(Duration::from_millis(150)), move |d, t| {
+                    d.left(px(cx0 - D / 2. * t)).top(px(cy0 - D / 2. * t)).size(px(D * t))
+                })
         };
         let segment_color = |on: bool| {
             if whole {
@@ -839,12 +912,12 @@ impl R<'_> {
                     let hovered = insert == Some((id, true, k));
                     let dl = if k == 0 { 0.5 } else { bx - 2.5 };
                     let zone = div().id(("tcol-ins", key(1, k))).absolute().cursor_control();
-                    // Dot zone 15 × 16 over T−24..T−8 (the segment top is T−10);
-                    // hovered, it grows to the 22 × 24 pin at T−25.4.
+                    // An unmarked zone 15 × 16 over the boundary, above the bar; hovered, it grows to
+                    // 22 × 24 with the round "+" on the boundary.
                     let zone = if hovered {
-                        zone.left(px(bx - 11.)).top(px(-15.4)).w(px(22.)).h(px(24.)).child(pin("editor-icons/column-add.svg", 22., 24., key(1, k)))
+                        zone.left(px(bx - 11.)).top(px(-15.4)).w(px(22.)).h(px(24.)).child(plus(11., 9., key(1, k)))
                     } else {
-                        zone.left(px(dl - 6.)).top(px(-14.)).w(px(15.)).h(px(16.)).child(dot().left(px(6.)).top(px(6.6)))
+                        zone.left(px(dl - 6.)).top(px(-14.)).w(px(15.)).h(px(16.))
                     };
                     seg = seg.child(
                         zone.tip_above(crate::settings::text("插入列"), None)
@@ -858,9 +931,11 @@ impl R<'_> {
 
         // Row bar.
         for r in 0..nrows {
+            if plan.as_ref().is_some_and(|p| !p.drawn[r]) { continue }
             let on = bar_sel == Some(CellSelKind::Rows) && range.is_some_and(|g| (g.top..=g.bottom).contains(&r));
             let gname = SharedString::from(format!("trow-g-{}", key(2, r)));
-            let mut seg = div().id(("trow", key(2, r))).group(gname.clone()).relative().col_start(1).row_start(r as i16 + 2).child(geo(false, r));
+            let mut seg = div().id(("trow", key(2, r))).group(gname.clone()).relative().col_start(1).row_start(line(r) as i16 + 2).child(geo(false, r))
+                .when_some(plan.as_ref().map(|p| p.least[r]).filter(|h| *h > 0.), |d, h| d.min_h(px(h)));
             if active {
                 seg = seg
                     .when(r == 0, |d| d.rounded_tl(px(4.)))
@@ -886,12 +961,12 @@ impl R<'_> {
                     let below = k > r;
                     let hovered = insert == Some((id, false, k));
                     let zone = div().id(("trow-ins", key(3, k))).absolute().cursor_control();
-                    // Dot zone 19 × 15 centred on the dot at L−17.5; hovered, the
-                    // 24 × 22 pin at L−25.5.
+                    // An unmarked zone 19 × 15 left of the bar on the boundary; hovered, 24 × 22 with
+                    // the round "+" on the boundary.
                     let zone = if hovered {
-                        place(zone.left(px(-15.5)).w(px(24.)), -11.5, 22., below).child(pin("editor-icons/row-add.svg", 24., 22., key(3, k)))
+                        place(zone.left(px(-15.5)).w(px(24.)), -11.5, 22., below).child(plus(9., 11.5, key(3, k)))
                     } else {
-                        place(zone.left(px(-15.5)).w(px(19.)), -8., 15., below).child(dot().left(px(8.)).top(px(6.)))
+                        place(zone.left(px(-15.5)).w(px(19.)), -8., 15., below)
                     };
                     seg = seg.child(
                         zone.tip_above(crate::settings::text("插入行"), None)
@@ -904,6 +979,27 @@ impl R<'_> {
                 }
             }
             grid = grid.child(seg);
+        }
+        // The rows not drawn: as tall as they are, their places worked out from the drawn ones'.
+        if let Some((plan, keys, known)) = long {
+            grid = grid.children(plan.gaps.iter().map(|&(l, h)| div().col_start(1).row_start(l as i16 + 2).h(px(h))));
+            let (geo, rows, top, ghost) = (ed.tables.geo.clone(), ed.tables.rows.clone(), ed.tables.row_top.clone(), self.ghost);
+            grid = grid.child(canvas(move |b, _, _| {
+                if ghost { return }
+                let (mut geo, mut rows) = (geo.borrow_mut(), rows.borrow_mut());
+                let Some(rows) = rows.get_mut(&id) else { return };
+                if let Some(top) = top.get() { rows.lead = f32::from(b.top() - top) + BAR; }
+                let mut y = b.top() + px(BAR);
+                for r in 0..plan.drawn.len() {
+                    if let Some(at) = geo.get(&(id, false, r)).filter(|_| plan.drawn[r]) {
+                        if let Some(k) = keys.get(r) { rows.keep(*k, f32::from(at.size.height)); }
+                        y = at.bottom();
+                    } else if let Some(h) = known[r] {
+                        geo.insert((id, false, r), Bounds::new(point(b.left(), y), size(px(BAR), px(h))));
+                        y += px(h);
+                    }
+                }
+            }, |_, _, _, _| {}).absolute().top_0().left_0().size_full());
         }
         // Under the lines being moved: the place they left, shaded, and their shadow where they are.
         if let Some(Lift { cols, off, lo, hi, .. }) = lift {

@@ -102,6 +102,24 @@ pub fn select(data: &Path, base: Option<&str>) -> Result<()> {
     crate::store::write_atomic(&p, &serde_json::to_vec_pretty(&c).expect("encodes")).map_err(|e| local(&p, e))
 }
 
+/// The servers of their own this device was connected to (newest choice first): the one chosen, the
+/// last one, and every other whose state is still here (`<data>/cloud/<host>/` with a device id), so a
+/// connection that went missing is offered back by name, never asked for again from nothing.
+pub fn known_servers(data: &Path) -> Vec<String> {
+    let mut out: Vec<String> = last_own(data).into_iter().collect();
+    let mut rest: Vec<(_, String)> = crate::vfs::read_dir(data.join("cloud")).map(|d| d.flatten().filter_map(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let cfg = e.path().join("config.json");
+        let at = crate::vfs::metadata(&cfg).ok()?.modified().ok()?;
+        let local = name.starts_with("localhost") || name.starts_with("127.0.0.1");
+        let base = format!("{}://{}", if local { "http" } else { "https" }, name.replace('_', ":"));
+        (!is_official(&base) && name.contains('.')).then_some((at, base))
+    }).collect()).unwrap_or_default();
+    rest.sort_by_key(|x| std::cmp::Reverse(x.0));
+    for (_, b) in rest { if !out.contains(&b) { out.push(b) } }
+    out
+}
+
 /// Whether `base` is one of Quiet's own (not a server of the person's).
 pub fn is_official(base: &str) -> bool { base == official_base() || base == DEFAULT_API || host(base).ends_with("quiet.md") }
 
@@ -133,6 +151,17 @@ impl Connection {
         let base = server_base(addr)?;
         let ok = (16..=200).contains(&secret.len()) && secret.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.~".contains(&c));
         ok.then(|| Connection { base, secret: secret.into() })
+    }
+
+    /// A server's address pasted alone (`https://quiet-sync.x.workers.dev`, a domain, `…/pair` with
+    /// its `#…` lost), with no key: what to do next is said, not 「这不是链接」. None for anything with
+    /// a key ([`Connection::parse`]), with spaces, Quiet's own service, or no dot in its name.
+    pub fn address_only(s: &str) -> Option<String> {
+        let s = s.trim();
+        if s.is_empty() || s.contains(char::is_whitespace) || Connection::parse(s).is_some() || s.contains('#') && !s.ends_with('#') { return None }
+        let base = server_base(s)?;
+        let name = host(&base);
+        (name.contains('.') || name.starts_with("localhost")).then_some(base).filter(|b| !is_official(b))
     }
 
     /// The link that carries it, to show or put in a QR code.
@@ -235,6 +264,10 @@ pub struct Link {
     /// A first upload or download the person paused.
     #[serde(default)]
     pub paused: bool,
+    /// Put together by 合并 from a folder made apart from the library ([`merge_into`]): on its first sync a file
+    /// both had, differently, is kept twice (`Options::both_kept`), not settled by the later write.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub apart: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,6 +499,21 @@ impl Home {
         Ok(())
     }
 
+    /// The session token, telling a keychain that couldn't be read just now (locked while the computer
+    /// logs in and Quiet starts with it, a prompt not answered) from one that has none: Err then, to try
+    /// again later, never taken for being signed out.
+    pub fn read_token(&self) -> std::result::Result<Option<String>, String> {
+        let file = || crate::vfs::read_to_string(self.token_file()).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        if let Some(e) = self.entry() {
+            match e.get_password() {
+                Ok(t) if !t.is_empty() => return Ok(Some(t)),
+                Ok(_) => {}
+                Err(e) => { let what = format!("{e:?}"); if what != "NoEntry" && what != "()" { return file().map(Some).ok_or(what) } }
+            }
+        }
+        Ok(file())
+    }
+
     /// The session token, if signed in.
     pub fn token(&self) -> Option<String> {
         if let Some(e) = self.entry() && let Ok(t) = e.get_password() && !t.is_empty() { return Some(t) }
@@ -520,13 +568,13 @@ impl Home {
     /// Whether a copy of the escrow key is in the system's end-to-end encrypted sync (no reminder needed then).
     pub fn escrowed(&self) -> bool { escrow().is_some_and(|e| e.get(&self.base, &self.account_id()).is_some()) }
 
-    /// A new recovery code for 导出恢复码: the 24 words, shown once (the one before stops working).
-    pub fn new_recovery_words(&self, api: &Api, chinese: bool) -> Result<String> {
+    /// A new recovery code for 导出恢复码 (`XXXX-XXXX-…`), shown once (the one before stops working).
+    pub fn new_recovery_code(&self, api: &Api) -> Result<String> {
         let u = self.unlocked(api)?.ok_or_else(|| Error::Locked(LOCKED.into()))?;
         let mut u = u.lock().unwrap();
         let rk = u.new_recovery_key(api).map_err(|e| Error::Locked(e.0))?;
         self.set_trusted(&u.trusted());
-        Ok(rk.words(chinese).join(" "))
+        Ok(rk.code().expect("a new key is made from a code"))
     }
 
     /// Turns the recovery password (§6.4) on or changes it (`Some`), or off (`None`), from this device.
@@ -1137,8 +1185,10 @@ pub fn sync_in(run: &Run, link: &Link, folder: &dyn Folder, assume: bool, paused
     if !run.home.is_encrypted(&link.library) && run.home.device_keys().is_some() && run.home.e2ee_mode(&run.api()) == "default" {
         let l = run.api().libraries()?.into_iter().find(|l| l.id == link.library).ok_or_else(|| Error::NotFound("the folder's library is gone from the cloud".into()))?;
         // Keys for it mean it was encrypted, whatever the list says (a service passing an encrypted
-        // library off as plaintext to a device joining it, cloud-sec-review).
-        let keyed = l.encrypted() || super::e2ee::account::KeyService::library_keys(&run.api(), &link.library).is_ok_and(|k| !k.is_empty());
+        // library off as plaintext to a device joining it, cloud-sec-review), unless its head is
+        // still plaintext and this device never saw it sealed: a migration cut short after making
+        // the key, finished now with that key.
+        let keyed = l.encrypted() || (super::e2ee::account::KeyService::library_keys(&run.api(), &link.library).is_ok_and(|k| !k.is_empty()) && !cut_short(run, &l));
         if keyed { run.home.update(|c| c.encrypted.insert(link.library.clone()))?; }
         else { encrypt_folder(run, link, &l.name, &|d, t| progress(Phase::Encrypting, d, t, None))?; }
     }
@@ -1149,6 +1199,14 @@ pub fn sync_in(run: &Run, link: &Link, folder: &dyn Folder, assume: bool, paused
         run.home.update(|c| c.encrypted.insert(link.library.clone()))?;
         r = sync_inner(run, link, folder, assume, paused, &told);
     }
+    // Marked encrypted on a cut-short migration's key (before 0.2.8's fix), the library still plaintext:
+    // the migration finished, then synced again.
+    if r.is_err() && run.home.is_encrypted(&link.library)
+        && let Some(l) = run.api().libraries().ok().and_then(|ls| ls.into_iter().find(|l| l.id == link.library)) && !l.encrypted() && cut_short(run, &l) {
+        run.home.update(|c| c.encrypted.remove(&link.library))?;
+        encrypt_folder(run, link, &l.name, &|d, t| progress(Phase::Encrypting, d, t, None))?;
+        r = sync_inner(run, link, folder, assume, paused, &told);
+    }
     // A device added (or the keys rotated) since this one read the device list: read it again, once.
     if let Err(Error::Other(m)) = &r && (m.contains(super::e2ee::vault::UNKNOWN_SIGNER) || m.contains("no key for epoch")) && run.home.refresh_keys(&run.api()).is_ok() {
         r = sync_inner(run, link, folder, assume, paused, &told);
@@ -1157,6 +1215,16 @@ pub fn sync_in(run: &Run, link: &Link, folder: &dyn Folder, assume: bool, paused
         Err(_) if paused() => { let (done, total) = at.get(); Ok((Done::Paused { done, total }, Outcome::default())) }
         r => { if r.is_ok() { settle_reversed(run, link, folder) } r }
     }
+}
+
+/// Library `l` (listed plaintext, with keys) is a migration cut short (its key made, nothing
+/// switched): its head reads as plaintext, and this device never saw a commit of it sealed (no
+/// floor), so a service can't pass an encrypted library it has seen off as plaintext again.
+fn cut_short(run: &Run, l: &Library) -> bool {
+    if run.home.floor(&l.id).is_some() { return false }
+    let s = Session { base: run.home.base.clone(), token: run.token.clone(), device_id: run.device.id.clone(), device_name: run.device.name.clone(), app: run.app.clone() };
+    let plain = QuietCloud::new(run.http.clone(), s, &l.id);
+    plain.head_seq().ok().and_then(|h| h.commit).is_some_and(|h| plain.commit_obj(&h).is_ok())
 }
 
 /// Whether `e` says the library is end-to-end encrypted (read without keys, or a plaintext push refused).
@@ -1217,7 +1285,18 @@ pub fn encrypt_folder(run: &Run, link: &Link, name: &str, progress: &dyn Fn(u64,
     };
     let meta = u.lock().unwrap().seal_name(&vault, name);
     let sealed = QuietCloud::new(run.http.clone(), s, lib).with_vault(vault);
-    let mut copied: Vec<(String, String)> = vec![]; // (plaintext, encrypted)
+    // Where a migration cut short got to: the copies it uploaded, in order (a restart goes on from
+    // the last; the service is asked again only for what the next ones need).
+    let dir = run.home.state_dir(&link.key);
+    let saved = dir.join("encrypting.json");
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Saved { library: String, copied: Vec<(String, String)> }
+    let mut copied: Vec<(String, String)> = crate::vfs::read(&saved).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok()).filter(|s| s.library == *lib).map(|s| s.copied).unwrap_or_default(); // (plaintext, encrypted)
+    let keep = |copied: &[(String, String)]| -> Result<()> {
+        crate::vfs::create_dir_all(&dir).map_err(|e| Error::Local(e.to_string()))?;
+        crate::store::write_atomic(&saved, &serde_json::to_vec(&Saved { library: lib.clone(), copied: copied.to_vec() }).expect("encodes")).map_err(|e| Error::Local(e.to_string()))
+    };
+    let forget = || { let _ = crate::vfs::remove_file(&saved); };
     for _ in 0..5 {
         // The log, oldest first.
         let mut log: Vec<api::LogEntry> = vec![];
@@ -1229,38 +1308,81 @@ pub fn encrypt_folder(run: &Run, link: &Link, name: &str, progress: &dyn Fn(u64,
             log.extend(page);
         }
         log.reverse();
+        // What was copied is the log's beginning; anything else (the history cleared since) starts over.
+        if !copied.iter().zip(&log).all(|((p, _), e)| *p == e.commit) || copied.len() > log.len() { copied.clear() }
         let expect = log.last().map(|e| e.commit.clone());
         let total = log.len() as u64;
-        let files_of = |c: &str| -> Result<std::collections::BTreeMap<String, String>> { Ok(plain.files(c)?.into_iter().map(|(p, i)| (p, i.sha)).collect()) };
-        let mut prev_files = match copied.last() { Some((p, _)) => files_of(p)?, None => Default::default() };
-        for (i, e) in log.iter().enumerate() {
-            if copied.iter().any(|(p, _)| *p == e.commit) { progress(i as u64 + 1, total); continue }
-            let c = plain.commit_obj(&e.commit)?;
-            let files = files_of(&e.commit)?;
-            let mut changes: Vec<(String, Option<Vec<u8>>)> = vec![];
-            for (p, sha) in &files { if prev_files.get(p) != Some(sha) { changes.push((p.clone(), Some(plain.blob(sha)?))) } }
-            for p in prev_files.keys() { if !files.contains_key(p) { changes.push((p.clone(), None)) } }
-            let parent = copied.last().map(|(_, s)| s.clone());
-            let id = sealed.seal_copy(parent.as_deref(), &c, &e.commit, &changes)?;
-            copied.push((e.commit.clone(), id));
-            prev_files = files;
-            progress(i as u64 + 1, total);
+        let files_of = |c: &str| -> Result<std::collections::BTreeMap<String, (String, u64)>> { Ok(plain.files(c)?.into_iter().map(|(p, i)| (p, (i.sha, i.size.unwrap_or(0)))).collect()) };
+        let mut prev_files = match copied.last() { Some((p, _)) => { plain.prefetch_commits(std::slice::from_ref(p)); files_of(p)? } None => Default::default() };
+        progress(copied.len() as u64, total);
+        // A window of commits at a time: their commits and folders fetched together, then the files
+        // they change in groups of about GROUP bytes (fetched side by side), each group's copies
+        // sealed and uploaded together, and where it got to kept.
+        const WINDOW: usize = 200;
+        const GROUP: u64 = 16 * 1024 * 1024;
+        let todo = log[copied.len()..].to_vec();
+        for window in todo.chunks(WINDOW) {
+            let ids: Vec<String> = window.iter().map(|e| e.commit.clone()).collect();
+            plain.prefetch_commits(&ids);
+            let mut lists = vec![];
+            for e in window { lists.push(files_of(&e.commit)?) }
+            let mut at = 0;
+            while at < window.len() {
+                // A group: commits until the files they change come to GROUP bytes (at least one).
+                let (mut end, mut bytes, mut want) = (at, 0u64, vec![]);
+                let mut before = prev_files.clone();
+                while end < window.len() && (end == at || bytes < GROUP) {
+                    for (p, (sha, size)) in &lists[end] { if before.get(p).map(|x| &x.0) != Some(sha) { want.push(sha.clone()); bytes += size } }
+                    before = lists[end].clone();
+                    end += 1;
+                }
+                plain.prefetch_blobs(&want)?;
+                let mut pending = vec![];
+                let mut made = vec![];
+                for (e, files) in window[at..end].iter().zip(&lists[at..end]) {
+                    let c = plain.commit_obj(&e.commit)?;
+                    let mut changes: Vec<(String, Option<Vec<u8>>)> = vec![];
+                    for (p, (sha, _)) in files { if prev_files.get(p).map(|x| &x.0) != Some(sha) { changes.push((p.clone(), Some(plain.blob(sha)?))) } }
+                    for p in prev_files.keys() { if !files.contains_key(p) { changes.push((p.clone(), None)) } }
+                    let parent = made.last().map(|(_, s): &(String, String)| s.clone()).or_else(|| copied.last().map(|(_, s)| s.clone()));
+                    let id = sealed.seal_copy_pending(parent.as_deref(), &c, &e.commit, &changes, &mut pending)?;
+                    made.push((e.commit.clone(), id));
+                    prev_files = files.clone();
+                }
+                sealed.upload_pending(&pending)?;
+                plain.forget_blobs();
+                copied.extend(made);
+                keep(&copied)?;
+                progress(copied.len() as u64, total);
+                at = end;
+            }
         }
-        let commits: Vec<String> = log.iter().filter_map(|e| copied.iter().find(|(p, _)| *p == e.commit).map(|(_, s)| s.clone())).collect();
+        let by: std::collections::HashMap<&str, &str> = copied.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
+        let commits: Vec<String> = log.iter().filter_map(|e| by.get(e.commit.as_str()).map(|s| s.to_string())).collect();
         let times: Vec<u64> = log.iter().map(|e| e.time).collect();
         // Nothing in the cloud yet: switched with no history (a device with the keys joining an empty library).
         let body = api::EncryptLibrary { expect, commits, times, meta: meta.clone(), keys: keys.clone() };
-        match api.encrypt(lib, &body) {
+        // The answer lost (the connection cut, a server error): asked again, the service says it was
+        // switched already, or switches it now.
+        let mut r = api.encrypt(lib, &body);
+        for wait in [2, 10, 30] {
+            if !matches!(r, Err(Error::Offline(_))) { break }
+            std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) { 0 } else { wait }));
+            r = api.encrypt(lib, &body);
+        }
+        match r {
             Ok(head) => {
                 run.home.update(|c| c.encrypted.insert(lib.clone()))?;
+                forget();
                 // This device's sync state moves to the copy of where it was.
-                let dir = run.home.state_dir(&link.key);
-                if let Ok(mut st) = State::load(&dir) && let Some(c) = st.commit.clone() && let Some((_, s)) = copied.iter().find(|(p, _)| *p == c) { st.commit = Some(s.clone()); st.save(&dir)?; }
+                if let Ok(mut st) = State::load(&dir) && let Some(c) = st.commit.clone() && let Some(s) = by.get(c.as_str()) { st.commit = Some(s.to_string()); st.save(&dir)?; }
                 if let Some(h) = head.commit { run.home.set_floor(lib, &(copied.len() as u64, h)) }
                 return Ok(())
             }
             Err(Error::Rejected) => continue,   // another device synced meanwhile: its commits too
-            Err(e) => return Err(e),
+            Err(Error::Offline(m)) => return Err(Error::Offline(m)),
+            // Refused (copies the service no longer has, say): the next try copies all of it again.
+            Err(e) => { forget(); return Err(e) }
         }
     }
     Err(Error::Rejected)
@@ -1321,6 +1443,12 @@ fn sync_inner(run: &Run, link: &Link, folder: &dyn Folder, assume: bool, paused:
     let mut o = Options::new(&copy, &message);
     o.record_conflict = Some(&record);
     o.other = Some(&other);
+    // 合并 two folders: a file each had apart, differently, both kept — this device's beside the cloud's, by its name.
+    let kept = |p: &str| {
+        let who = if run.device.name.trim().is_empty() { "this device".to_string() } else { run.device.name.trim().replace(['/', '\\', ':'], " ") };
+        match p.rsplit_once('.') { Some((s, e)) if !s.is_empty() && !s.ends_with('/') && !e.contains('/') => format!("{s} ({who}).{e}"), _ => format!("{p} ({who})") }
+    };
+    if link.apart { o.both_kept = Some(&kept); }
     // This device's own metadata, by the id its library files go by (FORMAT 6's).
     let own = crate::store::device().id;
     o.own = Some(&own);
@@ -1535,7 +1663,9 @@ pub fn turn_on(home: &Home, api: &Api, key: &str, path: &Path, name: &str, join:
     if home.other_sync(key) { return Err(Error::Local("this folder already syncs with GitHub".into())) }
     let c = home.load();
     if let Some(l) = c.link(key) { return Ok(l.clone()) }
-    let libraries = api.libraries()?;
+    let mut libraries = api.libraries()?;
+    // An encrypted folder's name is sealed: opened (keys at hand), so it is known by name here as it is in the app.
+    home.open_names(api, &mut libraries, &mut Default::default());
     let free = |l: &&Library| !c.folders.iter().any(|x| x.library == l.id);
     // The library this folder last synced with here: its sync state outlives signing out (and the
     // account must still have it, a folder of nobody else's here).
@@ -1555,7 +1685,7 @@ pub fn turn_on(home: &Home, api: &Api, key: &str, path: &Path, name: &str, join:
         },
     };
     if libraries.iter().any(|l| l.id == library && l.encrypted()) { home.update(|c| c.encrypted.insert(library.clone()))?; }
-    let link = Link { key: key.into(), path: path.into(), library, merge, paused: false };
+    let link = Link { key: key.into(), path: path.into(), library, merge, paused: false, apart: false };
     let l = link.clone();
     home.update(|c| { c.folders.retain(|x| x.key != key); c.former.remove(key); c.folders.push(l) })?;
     Ok(link)
@@ -1627,6 +1757,64 @@ pub fn alike(path: &Path, own: &[&engine::Local], tree: &[Entry]) -> bool {
 pub fn fresh_name(name: &str, libraries: &[Library]) -> String {
     if !libraries.iter().any(|l| l.name == name) { return name.into() }
     (2..).map(|n| format!("{name} ({n})")).find(|c| !libraries.iter().any(|l| &l.name == c)).unwrap_or_else(|| name.into())
+}
+
+/// 合并: folder `key` at `path` syncs with `library` from now on, what both hold put together (a file both have,
+/// differently, keeps this one's and gets the cloud's as a conflict copy); syncing with another library before,
+/// it lets go of that one (left in the cloud as it is). A snapshot of the folder is taken first ([`snapshot`]):
+/// where it went, for 撤销.
+pub fn merge_into(home: &Home, api: &Api, key: &str, path: &Path, name: &str, library: &str) -> Result<(Link, PathBuf)> {
+    let shot = snapshot(home, path).map_err(|e| Error::Local(format!("couldn't keep a copy of {} first: {e}", path.display())))?;
+    if home.load().link(key).is_some_and(|l| l.library != library) { turn_off(home, key)?; }
+    let mut link = turn_on(home, api, key, path, name, Some(&format!("+{library}")))?;
+    home.update(|c| if let Some(l) = c.link_mut(key) { l.apart = true })?;
+    link.apart = true;
+    Ok((link, shot))
+}
+
+/// A copy of the folder at `path` as it is now, for a merge to be undone ([`undo_merge`]): under the app data's
+/// `before-merge/<time> <name>` (a clone where the disk can, so no second copy of the bytes on a Mac). Its
+/// thumbnails and sync records are left out.
+pub fn snapshot(home: &Home, path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "folder".into());
+    let dir = home.data.join("before-merge");
+    let stamp = now();
+    let to = (0..).map(|i| dir.join(if i == 0 { format!("{stamp} {name}") } else { format!("{stamp}-{i} {name}") })).find(|p| !p.fs_exists()).expect("a free name");
+    fn copy(from: &Path, to: &Path, rel: &str) -> std::io::Result<()> {
+        crate::vfs::create_dir_all(to)?;
+        for e in crate::vfs::read_dir(from)? {
+            let e = e?;
+            let n = e.file_name().to_string_lossy().into_owned();
+            let r = if rel.is_empty() { n.clone() } else { format!("{rel}/{n}") };
+            if r == ".assets/thumbs" || n == ".DS_Store" { continue }
+            let p = e.path();
+            if e.file_type()?.is_symlink() { continue }
+            if p.fs_is_dir() { copy(&p, &to.join(&n), &r)? } else { crate::vfs::copy(&p, to.join(&n))?; }
+        }
+        Ok(())
+    }
+    copy(path, &to, "").inspect_err(|_| { let _ = crate::vfs::remove_dir_all(&to); })?;
+    Ok(to)
+}
+
+/// 撤销合并: folder `key` stops syncing and is put back as the snapshot has it (`shot`, from [`merge_into`]); what it
+/// is now goes to `aside` first (the Trash, the app's `removed/`: the caller's), so nothing is lost either way. The
+/// cloud folder keeps what the merge put in it (its history has it as it was before).
+pub fn undo_merge(home: &Home, key: &str, path: &Path, shot: &Path, aside: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
+    if !shot.fs_is_dir() { return Err(Error::Local(format!("the copy taken before the merge is gone ({})", shot.display()))) }
+    turn_off(home, key)?;
+    let _ = home.update(|c| { c.former.remove(key); });
+    aside(path).map_err(|e| Error::Local(format!("couldn't move {} aside: {e}", path.display())))?;
+    if crate::vfs::rename(shot, path).is_err() {
+        fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+            crate::vfs::create_dir_all(to)?;
+            for e in crate::vfs::read_dir(from)? { let e = e?; let p = e.path(); if p.fs_is_dir() { copy(&p, &to.join(e.file_name()))? } else { crate::vfs::copy(&p, to.join(e.file_name()))?; } }
+            Ok(())
+        }
+        copy(shot, path).map_err(|e| Error::Local(format!("couldn't put {} back: {e}", path.display())))?;
+        let _ = crate::vfs::remove_dir_all(shot);
+    }
+    Ok(())
 }
 
 /// Stops syncing folder `key`: its files stay, what this device knew of the library goes.

@@ -145,6 +145,45 @@ pub fn temp_dir() -> PathBuf {
     #[cfg(target_family = "wasm")] { PathBuf::from("/tmp") }
 }
 
+/// A test's own folder under [`temp_dir`], removed with everything in it when the guard drops (a
+/// failed test's too: unwinding drops it). Derefs to its path. `QUIET_KEEP_TEST_DIRS=1` keeps it and
+/// prints where it is. Tests run all day on a shared machine, so none may leave its folder behind.
+pub struct TestDir { root: PathBuf, path: PathBuf, owned: bool }
+impl TestDir {
+    /// `<temp>/<prefix>-<uuid>`, created.
+    pub fn new(prefix: &str) -> TestDir {
+        let root = temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        create_dir_all(&root).expect("test folder");
+        TestDir { path: root.clone(), root, owned: true }
+    }
+    /// `name` inside a fresh [`TestDir::new`], not created: what's put beside it
+    /// (`with_extension`, a sibling) goes when the guard does.
+    pub fn inside(prefix: &str, name: &str) -> TestDir { let mut d = TestDir::new(prefix); d.path = d.root.join(name); d }
+    /// Takes over a folder made elsewhere (removed whole on drop).
+    pub fn adopt(path: impl Into<PathBuf>) -> TestDir { let root = path.into(); TestDir { path: root.clone(), root, owned: true } }
+    /// Another guard's folder (or one inside it), left for that guard to remove.
+    pub fn alias(path: impl Into<PathBuf>) -> TestDir { let root = path.into(); TestDir { path: root.clone(), root, owned: false } }
+    /// The same folder by its resolved path (`/private/var` for `/var`; on Windows in its ordinary form, not
+    /// `\\?\C:\…`, as the app's own `top_folders::canonical` gives it), still removed on drop.
+    #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+    pub fn canonical(mut self) -> TestDir {
+        #[cfg(not(target_family = "wasm"))] if let Ok(p) = std::fs::canonicalize(&self.path) { self.path = crate::top_folders::plain(p); }
+        self
+    }
+    pub fn path(&self) -> &Path { &self.path }
+}
+impl std::ops::Deref for TestDir { type Target = Path; fn deref(&self) -> &Path { &self.path } }
+impl AsRef<Path> for TestDir { fn as_ref(&self) -> &Path { &self.path } }
+impl AsRef<std::ffi::OsStr> for TestDir { fn as_ref(&self) -> &std::ffi::OsStr { self.path.as_os_str() } }
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        if !self.owned { return }
+        if std::env::var_os("QUIET_KEEP_TEST_DIRS").is_some_and(|v| v == "1") { eprintln!("kept test folder {}", self.root.display()); return }
+        #[cfg(not(target_family = "wasm"))] let _ = std::fs::remove_dir_all(&self.root);  // not `writers`' copy: nobody watches a test's end
+        #[cfg(target_family = "wasm")] let _ = remove_dir_all(&self.root);
+    }
+}
+
 /// `std::process::id()`, which panics in the browser.
 pub fn process_id() -> u32 {
     #[cfg(not(target_family = "wasm"))] { std::process::id() }
@@ -189,6 +228,13 @@ pub fn set_modified(path: &Path, secs: u64) -> io::Result<()> {
 pub fn pending(path: &Path) -> bool {
     #[cfg(target_family = "wasm")] { mem::pending(path) }
     #[cfg(not(target_family = "wasm"))] { let _ = path; false }
+}
+
+/// A lazy file's pixel size, when whoever added it knew it (`mem::add_lazy_sized`): a picture is
+/// laid out at it before it comes. None natively.
+pub fn lazy_size(path: &Path) -> Option<(f32, f32)> {
+    #[cfg(target_family = "wasm")] { mem::lazy_size(path) }
+    #[cfg(not(target_family = "wasm"))] { let _ = path; None }
 }
 
 /// Whether `path` is a lazy file not fetched yet (web build), without starting
@@ -362,6 +408,13 @@ mod mem {
 
     /// `path` will be fetched from `url` on first use, by the fetcher.
     pub fn add_lazy(path: &Path, url: String) { LAZY.lock().unwrap().insert(norm(path), Lazy::Remote(url)); }
+    static SIZES: LazyLock<Mutex<BTreeMap<PathBuf, (f32, f32)>>> = LazyLock::new(Default::default);
+    /// `add_lazy`, with the picture's pixel size known beforehand (`lazy_size`).
+    pub fn add_lazy_sized(path: &Path, url: String, size: Option<(f32, f32)>) {
+        if let Some(s) = size { SIZES.lock().unwrap().insert(norm(path), s); }
+        add_lazy(path, url);
+    }
+    pub(super) fn lazy_size(p: &Path) -> Option<(f32, f32)> { let p = norm(p); if !LAZY.lock().unwrap().contains_key(&p) { return None } SIZES.lock().unwrap().get(&p).copied() }
     /// Fetches a lazy file, then calls `finish_lazy` with what came (or didn't).
     pub fn set_fetcher(f: fn(PathBuf, String)) { *FETCHER.lock().unwrap() = Some(f); }
     pub(super) fn pending(p: &Path) -> bool {
@@ -444,7 +497,17 @@ mod mem {
             Some(Node::Dir(_)) => Err(Err(io::Error::new(io::ErrorKind::IsADirectory, "is a directory"))),
             None => Err(Err(not_found(&p))),
         });
-        match key { Ok(k) => load(&k), Err(r) => r }
+        match key {
+            // In an agent's panel each read of a file not held was a request to the disk's server, made while the
+            // page waits (a picture drawn twice, read twice): held from the first one, as an opened file is.
+            Ok(k) if BACKEND.lock().unwrap().is_some() => {
+                let bytes = load(&k)?;
+                with(|m| { if let Some(Node::Backed { key, at, .. }) = m.get(&p) && *key == k { let at = *at; m.insert(p.clone(), Node::File(Arc::new(Mutex::new(bytes.clone())), at)); } });
+                Ok(bytes)
+            }
+            Ok(k) => load(&k),
+            Err(r) => r,
+        }
     }
     pub fn read_to_string<P: AsRef<Path>>(p: P) -> io::Result<String> {
         String::from_utf8(read(p)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))

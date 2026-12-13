@@ -232,7 +232,7 @@ impl Worker {
         }
     }
 
-    /// 用恢复码找回 (cloud-e2ee.md §9.3, the fallback): the 24 words, or the recovery password
+    /// 用恢复码找回 (cloud-e2ee.md §9.3, the fallback): the recovery code (or an older one's 24 words), or the recovery password
     /// (`password`), let this browser in without another device; the request it had open goes.
     /// The errors start `recovery: ` / `password: `, as the apps' do (what the page says of them).
     pub fn recover(&mut self, text: &str, password: bool) -> Result<Unlock> {
@@ -292,7 +292,7 @@ impl Worker {
         let path = (1..).map(|n| self.root.join(if n == 1 { base.clone() } else { format!("{base} ({n})") }))
             .find(|p| !p.fs_exists() && !self.opened.iter().any(|o| &o.path == p)).expect("a free name");
         vfs::create_dir_all(&path).map_err(other)?;
-        let link = Link { key: lib.id.clone(), path: path.clone(), library: lib.id.clone(), merge: true, paused: false };
+        let link = Link { key: lib.id.clone(), path: path.clone(), library: lib.id.clone(), merge: true, paused: false, apart: false };
         self.home.update(|c| { c.folders.retain(|l| l.key != lib.id); c.folders.push(link) })?;
         let o = Opened { id: lib.id.clone(), name, path };
         self.opened.push(o.clone());

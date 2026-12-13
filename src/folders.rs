@@ -161,7 +161,7 @@ impl Workspace {
         self.row_menu = None;
         self.create_menu = None;
         self.doc_menu = false;
-        // The sidebar's folders stay as they are (#556); only a folder row's chevron folds it (`sidebar_click`, #623).
+        // The sidebar's folders stay as they are (#556); a click on the folder's own row unfolds it (`sidebar_click`).
         window.focus(&self.focus, cx);
         cx.notify();
         true
@@ -243,7 +243,7 @@ impl Workspace {
                 .child(crate::design::MenuSeparator::new()))
             .children(made.into_iter().enumerate().map(|(i, r)| r.selected(sel == Some(i + o)).on_hover(hover_sub(None))))
             .child(crate::design::MenuSeparator::new()).child(template).child(import);
-        let mut out = div().child(deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(3));
+        let mut out = div().child(deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu)).with_priority(3));
         // `DropdownMenuSubContent`: beside the menu, its first row level with its row; on the left where the right has no room
         let row = match sub { Some(Sub::Template) => nav.template_row.get(), Some(Sub::Import) => nav.row.get(), None => None };
         if let (Some(which), Some(row)) = (sub, row) {
@@ -459,7 +459,8 @@ impl Workspace {
 
     pub(crate) fn folder_row_menu(&self, m: crate::app::RowMenu, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (doc, folder, rename, dup, mv, del, win, cm) = (m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone());
-        let tpl = m.id.clone();
+        let (tpl, pin) = (m.id.clone(), m.id.clone());
+        let pinned = self.entries.iter().any(|e| e.id == m.id && e.meta.pinned);
         let row = |id: &'static str, glyph: &'static str, label: &'static str| crate::design::MenuItem::new(id).icon(glyph).label(label);
         let pos = m.pos;
         // The row's "…" only manages the folder (新建 is the "+" beside it); a
@@ -491,12 +492,16 @@ impl Workspace {
             // a folder as a template: a project's pages made at once (从模板新建)
             .when(self.can_save_as_template(&tpl), |d| d.child(row("fr-template", "template", tr("存为模板", "Save as Template")).on_click(cx.listener(move |w, _, _, cx| w.save_as_template(&tpl, cx)))))
             .child(row("fr-move", "folder-input", tr("移动到", "Move to")).on_click(cx.listener(move |w, _, window, cx| w.open_move(vec![mv.clone()], window, cx))))
-            // 文件夹级排序: how this folder sorts what is in it
-            .child(self.folder_sort_row("fr-sort", crate::settings::text("排序"), m.sub, sub.clone(), cx))
+            // 文件夹级排序: how this folder sorts what is in it; not in its page's "…", where 显示 › 仅此文件夹
+            // is the same thing
+            .when(!page, |d| d.child(self.folder_sort_row("fr-sort", crate::settings::text("排序"), m.sub, sub.clone(), cx)))
             .when_some(self.store.folder_dir(Some(&m.id)).filter(|_| crate::local_folders::can_reveal()), |d, dir| d.child(row("fr-reveal", "folder", crate::local_folders::show_in_files()).on_click(cx.listener(move |w, _, _, cx| { w.row_menu = None; cx.reveal_path(&dir); cx.notify(); }))))
             .children(crate::copy_path::items(&m.id, true, cx))
+            // 置顶 takes a folder as it takes a page: its row there opens the folder's page
+            .child(row("fr-pin", if pinned { "pin-off" } else { "pin" }, if pinned { crate::settings::text("从“置顶”移除") } else { crate::settings::text("添加到“置顶”") })
+                .on_click(cx.listener(move |w, _, _, cx| w.toggle_pin(&pin, cx))))
             .child(row("fr-delete", "bin", tr("删除", "Delete")).on_click(cx.listener(move |w, _, _, cx| w.ask_delete(&del, cx))));
-        let mut out = vec![deferred(anchored().anchor(m.corner).position(pos).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(2).into_any_element()];
+        let mut out = vec![deferred(anchored().anchor(m.corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu)).with_priority(2).into_any_element()];
         out.extend(self.folder_sort_sub(&m.id, m.sub, sub, cx));
         out
     }
@@ -537,7 +542,7 @@ impl Workspace {
                     match &target { Some(t) => { w.open(t, window, cx); } None => w.show_view(View::Default, cx) }
                     cx.notify();
                 }))));
-        Some(deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(3).into_any_element())
+        Some(deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu)).with_priority(3).into_any_element())
     }
 
     /// Where a path's top-level folder crumb goes: its own page when it has one, else the default page.

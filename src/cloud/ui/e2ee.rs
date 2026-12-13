@@ -1,6 +1,6 @@
 //! End-to-end encryption in 设置 › 同步 (docs/design/cloud-e2ee.md §15; the user, 2026-12-10: 足够安全，又不给用户增加
 //! 心智负担): one quiet 端到端加密 row with a lock on the home and its page (what it means in a sentence, the devices
-//! that can open the files with 移除, a QR code for a phone, the recovery words, optional), a lock beside each
+//! that can open the files with 移除, a QR code for a phone, the recovery code, optional), a lock beside each
 //! encrypted folder, and on top of the home only what needs the person: a new device asking (允许, after the four
 //! digits match), this device waiting to be let in, how a pairing ended, and once, 导出恢复码 while only this
 //! device can open the files. No warnings, nothing to fill in, never the word 密钥.
@@ -86,12 +86,19 @@ pub fn note(e: &E2ee) -> (Option<AnyElement>, String) {
     if e.waiting { (Some(lock), tr("等待允许", "Waiting to be allowed").into()) } else { (Some(lock), tr("已开启", "On").into()) }
 }
 
+/// Why a browser waits for the account's first app: its folders already encrypted, or (synced in the clear so far,
+/// they go on syncing) the next ones will be once an app has made the keys.
+fn needs_app_text(e: &E2ee) -> &'static str {
+    if e.encrypted.is_empty() { tr("这个账号开启了端到端加密，但还没有设备生成密钥。现在的文件夹照常同步；在电脑或手机上打开 Quiet 之后，就能在那里允许这个浏览器。", "End-to-end encryption is on for this account, but no device has made the keys yet. Your folders keep syncing as they are. Once you open Quiet on a computer or phone, you can allow this browser from there.") }
+    else { tr("这个账号的文件夹是端到端加密的。在电脑或手机上登录 Quiet 之后，就能在那里允许这个浏览器。", "This account’s folders are end-to-end encrypted. Once you sign in to Quiet on a computer or phone, you can allow this browser from there.") }
+}
+
 /// The main area's note while this device (a browser above all) waits to be let in and no folder is open: what
 /// to do and, with 打开同步设置, where; None when it doesn't wait.
 pub fn waiting_note(e: &E2ee) -> Option<Notice> {
     if !e.on || !e.waiting { return None }
     if e.needs_app {
-        return Some(Notice::new(tr("这个账号的文件夹是端到端加密的。在电脑或手机上登录 Quiet 之后，就能在那里允许这个浏览器。", "This account’s folders are end-to-end encrypted. Once you sign in to Quiet on a computer or phone, you can allow this browser from there."))
+        return Some(Notice::new(needs_app_text(e))
             .title(tr("先在电脑或手机上打开 Quiet", "Open Quiet on a computer or phone first")))
     }
     Some(match &e.pairing {
@@ -146,7 +153,7 @@ pub fn alerts(e: &E2ee, on: &OnAct) -> Vec<AnyElement> {
         (Some(Pairing::Stopped(why)), true) => out.push(Notice::new(why.clone()).title(join_title())
             .action(sm("sync-e2ee-retry", tr("再试一次", "Try Again")).on_click(act(on, E2eeAct::Retry))).action(recover_link(on)).into_any_element()),
         // the account's first device is an app, never a browser (cloud-e2ee.md §9.3)
-        (_, true) if e.needs_app => out.push(Notice::new(tr("这个账号的文件夹是端到端加密的。在电脑或手机上登录 Quiet 之后，就能在那里允许这个浏览器。", "This account’s folders are end-to-end encrypted. Once you sign in to Quiet on a computer or phone, you can allow this browser from there."))
+        (_, true) if e.needs_app => out.push(Notice::new(needs_app_text(e))
             .title(tr("先在电脑或手机上打开 Quiet", "Open Quiet on a computer or phone first")).into_any_element()),
         // the browser (the one that says which request is its own): 允许 on a signed-in device, or a phone scans it
         (_, true) if e.request.is_some() => {
@@ -194,7 +201,7 @@ pub fn alerts(e: &E2ee, on: &OnAct) -> Vec<AnyElement> {
     out
 }
 
-/// The page: what it means, a QR code being shown, the devices, adding one, the recovery words.
+/// The page: what it means, a QR code being shown, the devices, adding one, the recovery code.
 pub fn page(e: &E2ee, on: &OnAct) -> Vec<AnyElement> {
     let g = geo();
     let mut out: Vec<AnyElement> = vec![];
@@ -299,7 +306,7 @@ impl Workspace {
     pub(crate) fn open_e2ee_form(&mut self, kind: FormKind, window: &mut Window, cx: &mut Context<Self>) {
         let field = |hint: &str, masked: bool, cx: &mut Context<Self>| cx.new(|cx| { let mut f = crate::input::TextField::new(hint.to_string(), cx); f.max_len = Some(400); f.size = 14.; f.masked = masked; f });
         let (a, b) = match kind {
-            FormKind::Words => (field(tr("24 个词，用空格隔开", "24 words, separated by spaces"), false, cx), field("", true, cx)),
+            FormKind::Words => (field(tr("如 ABCD-EFGH-…，以前的 24 个词也可以", "Like ABCD-EFGH-…, or the 24 words of an older code"), false, cx), field("", true, cx)),
             FormKind::Password => (field(tr("恢复密码", "Recovery password"), true, cx), field("", true, cx)),
             FormKind::SetPassword => (field(tr("至少 12 位", "At least 12 characters"), true, cx), field(tr("再输一次", "Type it again"), true, cx)),
         };

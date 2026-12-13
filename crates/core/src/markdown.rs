@@ -450,11 +450,13 @@ impl Writer<'_> {
             BlockKind::Image { src, caption, width: Some(w), .. } if self.opts.in_place && self.opts.original.is_some_and(pipe_widths) => {
                 format!("![{}|{}]({})", escape(caption.as_deref().unwrap_or_default()), w.round(), link_target(&self.keep(src, true)))
             }
-            BlockKind::Image { src, caption, width: Some(w), .. } if self.opts.in_place => {
+            BlockKind::Image { src, caption, width, share, .. } if self.opts.in_place && (width.is_some() || share.is_some()) => {
                 let attr = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
                 // (`alt`'s spaces at its ends are the attribute's, not words: a reader trims them)
                 let alt = caption.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(|c| format!(" alt=\"{}\"", attr(c))).unwrap_or_default();
-                format!("<img src=\"{}\"{alt} width=\"{}\">", attr(&self.keep(src, true)), w.round())
+                // set to a share of the page (50%): so, as GitHub reads it too
+                let width = match (share, width) { (Some(r), _) => format!("{}%", (r * 100.).round()), (None, w) => format!("{}", w.unwrap_or_default().round()) };
+                format!("<img src=\"{}\"{alt} width=\"{width}\">", attr(&self.keep(src, true)))
             }
             BlockKind::Image { src, caption, .. } if self.opts.in_place => {
                 format!("![{}]({})", escape(caption.as_deref().unwrap_or_default()), link_target(&self.keep(src, true)))
@@ -790,15 +792,34 @@ pub fn wraps(blocks: &[Block]) -> Vec<String> {
     out
 }
 
+/// The code blocks of `blocks` set not to wrap, for a Markdown file's Meta when 代码块自动换行 is on
+/// (a file read wraps them all then): each known by its `fold_key`.
+pub fn unwraps(blocks: &[Block]) -> Vec<String> {
+    let mut out = vec![];
+    fold_keys(blocks, &mut std::collections::HashMap::new(), &mut |b, key| if matches!(b.kind, BlockKind::Code { wrap: false, .. }) { out.push(key) });
+    out
+}
+
+/// What a Markdown file's Meta keeps of its code blocks' wrapping, `(wraps, unwraps)`: only those
+/// set apart from 代码块自动换行 (`model::code_wrap`), which the rest follow when the file is read.
+pub fn wrap_marks(blocks: &[Block]) -> (Vec<String>, Vec<String>) {
+    if crate::model::code_wrap() { (vec![], unwraps(blocks)) } else { (wraps(blocks), vec![]) }
+}
+
 /// `wraps` given back to the code blocks of `blocks` that still say the same.
-pub fn apply_wraps(blocks: &mut [Block], wraps: &[String]) {
-    fn walk(blocks: &mut [Block], seen: &mut std::collections::HashMap<String, usize>, wraps: &std::collections::HashSet<&str>) {
+pub fn apply_wraps(blocks: &mut [Block], wraps: &[String]) { set_wraps(blocks, wraps, true) }
+
+/// `unwraps` given back.
+pub fn apply_unwraps(blocks: &mut [Block], unwraps: &[String]) { set_wraps(blocks, unwraps, false) }
+
+fn set_wraps(blocks: &mut [Block], keys: &[String], on: bool) {
+    fn walk(blocks: &mut [Block], seen: &mut std::collections::HashMap<String, usize>, keys: &std::collections::HashSet<&str>, on: bool) {
         for b in blocks {
-            if let Some(key) = fold_key(b, seen) && wraps.contains(key.as_str()) && let BlockKind::Code { wrap, .. } = &mut b.kind { *wrap = true; }
-            walk(&mut b.children, seen, wraps);
+            if let Some(key) = fold_key(b, seen) && keys.contains(key.as_str()) && let BlockKind::Code { wrap, .. } = &mut b.kind { *wrap = on; }
+            walk(&mut b.children, seen, keys, on);
         }
     }
-    walk(blocks, &mut std::collections::HashMap::new(), &wraps.iter().map(String::as_str).collect());
+    walk(blocks, &mut std::collections::HashMap::new(), &keys.iter().map(String::as_str).collect(), on);
 }
 
 /// The named code blocks of `blocks` for a Markdown file's Meta (#587), which its text cannot
@@ -1131,7 +1152,7 @@ fn wiki_walk(blocks: &mut [Block], find: &mut dyn FnMut(&str) -> Option<PathBuf>
         let Some(path) = find(name) else { continue };
         // `|300` or `|300x200`: the width.
         let width = size.and_then(|s| s.trim().split('x').next()?.trim().parse::<f32>().ok()).filter(|w| *w > 0.);
-        b.kind = BlockKind::Image { src_kind: "src".into(), src: path.to_string_lossy().into_owned(), width, height: None, caption: None, crop: None };
+        b.kind = BlockKind::Image { src_kind: "src".into(), src: path.to_string_lossy().into_owned(), width, height: None, caption: None, crop: None, share: None };
         b.text = RichText::default();
     }
 }
@@ -1518,8 +1539,14 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
         });
     }
     let mut out = String::new();
+    // A paragraph's line whose `\` at its end is its break (`md_blocks`), the paragraph going on under it.
+    let breaks = |k: usize| tight_at(k + 1) && { let t = text_of(old[k].1); crate::paste::escaped(t.as_bytes(), t.len()) };
+    // What goes after the line just written if the paragraph goes on under it: the break's `\` it had, or one that
+    // keeps a `\` ending its words a character. Elsewhere a break would be a character shown, so it isn't written.
+    let mut hold_next = String::new();
     for (j, p) in pieces.iter().enumerate() {
         let m = matched[j];
+        let end = out.len();
         // A changed paragraph after a paragraph, where the file's are tight:
         // the gap it took over, the one after its neighbour, or at the end
         // the one before that neighbour.
@@ -1548,7 +1575,15 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
             }
             _ => out.push_str(sep),
         }
+        let hold = std::mem::take(&mut hold_next);
+        if p.para && &out[end..] == "\n" { out.insert_str(end, &hold); }
         match m {
+            Some(k) if breaks(k) => {
+                let t = text_of(old[k].1);
+                let words = t[..t.len() - 1].trim_end();
+                out.push_str(words);
+                hold_next = t[words.len()..].to_string();
+            }
             Some(k) => out.push_str(&text_of(old[k].1)),
             None => {
                 let was = at[j].map(|k| text_of(old[k].1)).unwrap_or_default();
@@ -1557,8 +1592,10 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
                     Some(s) => out.push_str(&s),
                     None => out.push_str(&edited(&p.text, &was)),
                 }
+                if p.para && at[j].is_some_and(breaks) { hold_next.push('\\'); }
             }
         }
+        if p.para && hold_next.is_empty() && crate::paste::escaped(out.as_bytes(), out.len()) { hold_next.push('\\'); }
     }
     // The file's own ending when its last block is still last.
     match (at.last().copied().flatten(), old.last()) {
@@ -2184,7 +2221,7 @@ fn lost_in(bs: &[Block], cell: bool, out: &mut std::collections::BTreeSet<Loss>)
                 if *level > 6 { add(Loss::DeepHeadings); }
                 if !b.children.is_empty() { add(Loss::Indent); }
             }
-            BlockKind::Code { caption, wrap, show_code, .. } if caption.is_some() || *wrap || *show_code => add(Loss::CodeOptions),
+            BlockKind::Code { caption, wrap, show_code, lines, .. } if caption.is_some() || *wrap != crate::model::code_wrap() || *show_code || !*lines => add(Loss::CodeOptions),
             BlockKind::Callout { .. } => add(Loss::Callout),
             BlockKind::Grid | BlockKind::Column { .. } => add(Loss::Grid),
             BlockKind::Table(t) => {
@@ -2248,6 +2285,37 @@ mod tests {
         // Another editor's spacer lines are empty paragraphs too; a paste, a copy are as before.
         assert_eq!(texts(&parse_file("a\n\n&nbsp;\n\nb\n", "t", None)), ["a", "", "b"]);
         assert_eq!(clipboard(None, &doc(&["a", "", "b "]).blocks, Path::new("/")), "a\n\nb\n");
+    }
+    /// A backslash ending a line with more under it is a line break (#676), not shown; the file keeps it,
+    /// its line edited or not. At a paragraph's end, or escaped, it is the character.
+    #[test]
+    fn a_backslash_at_a_lines_end_is_a_break() {
+        use super::*;
+        let texts = |d: &Document| d.blocks.iter().map(|b| b.text.text.clone()).collect::<Vec<_>>();
+        let src = "one\\\ntwo \\\nthree\n\nend\\\n\nkept\\\\\nlast\n";
+        assert_eq!(texts(&parse_file(src, "t", None)), ["one", "two", "three", "end\\", "kept\\", "last"]);
+        let save = |edit: &dyn Fn(&mut Document)| { let mut d = parse_file(src, "t", None); edit(&mut d); write_file_with(&d, "", &Options { original: Some(src), ..Default::default() }).text };
+        assert_eq!(save(&|_| {}), src);
+        assert_eq!(save(&|d| d.blocks[5].text = RichText::plain("new")), src.replace("last", "new"));
+        assert_eq!(save(&|d| d.blocks[0].text = RichText::plain("ONE")), src.replace("one", "ONE"));
+        // Where the paragraph no longer goes on, the break goes, and only it; a `\` that was a character stays one.
+        for (src, left) in [("one \\\ntwo\n", "one\n"), ("one\\\ntwo\n\n- item  \n", "one\n\n- item  \n")] {
+            let mut d = parse_file(src, "t", None);
+            d.blocks.remove(1);
+            assert_eq!(write_file_with(&d, "", &Options { original: Some(src), ..Default::default() }).text, left, "the line under it gone");
+        }
+        assert_eq!(save(&|d| { d.blocks.remove(2); }), src.replace("three\n\n", ""), "the next paragraph takes its place");
+        assert_eq!(save(&|d| { d.blocks.remove(1); }), src.replace("two \\\n", ""), "the one between gone");
+        let more = save(&|d| d.blocks.insert(4, Block::text("new")));
+        assert_eq!(texts(&parse_file(&more, "t", None)), ["one", "two", "three", "end\\", "new", "kept\\", "last"], "{more}");
+        assert!(more.starts_with("one\\\ntwo \\\nthree\n\n") && more.ends_with("kept\\\\\nlast\n"), "{more}");
+        assert_eq!(texts(&parse_file("in C:\\dir\\\n- item\n", "t", None)), ["in C:\\dir\\", "item"], "a list ends the paragraph");
+        // Typed at the end of a line, it is written so that it reads back.
+        let d = Document { blocks: vec![Block::text("C:\\dir\\"), Block::text("next")], ..Default::default() };
+        for vault in [None, Some(Attach::of(Path::new("/no-such-vault")))] {
+            let md = write_file_with(&d, "", &Options { attach: vault.as_ref(), ..Default::default() }).text;
+            assert_eq!(texts(&parse_file(&md, "t", None)), ["C:\\dir\\", "next"], "{md}");
+        }
     }
     /// In an Obsidian vault, a paragraph typed after another is the next line of the file, as
     /// Obsidian writes lines, not one after an empty line (which Obsidian shows as one, #463):
@@ -2347,7 +2415,7 @@ mod tests {
 
     #[test]
     fn inline_attachments_export_links_and_copies_including_tables() {
-        let root = crate::vfs::temp_dir().join(format!("quiet-export-{}", uuid::Uuid::new_v4()));
+        let root = crate::vfs::TestDir::new("quiet-export");
         crate::vfs::create_dir_all(root.join("assets")).unwrap();
         crate::vfs::write(root.join("assets/report (1).pdf"), b"pdf").unwrap();
         let file = FileBlock { src_kind: "path".into(), src: "assets/report (1).pdf".into(), name: "Report [1]".into(), view: FileView::Card };
@@ -2461,7 +2529,7 @@ mod tests {
     /// it is written back byte for byte, resized it keeps the `|width` form.
     #[test]
     fn obsidian_picture_queries_and_widths() {
-        let root = crate::vfs::temp_dir().join(format!("fdl-query-{}", uuid::Uuid::new_v4()));
+        let root = crate::vfs::TestDir::new("fdl-query");
         let dir = root.join("matplotlib讲义/images");
         crate::vfs::create_dir_all(&dir).unwrap();
         crate::vfs::write(dir.join("fig1_charts.png"), b"png").unwrap();
@@ -2544,7 +2612,7 @@ mod tests {
             Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain("小节")),
             Block::new(BlockKind::Todo { done: true }, RichText::plain("done")),
             Block::new(BlockKind::Text, eq),
-            Block::new(BlockKind::Image { src_kind: "path".into(), src: ".assets/a b.png".into(), width: None, height: None, caption: None, crop: None }, RichText::default()),
+            Block::new(BlockKind::Image { src_kind: "path".into(), src: ".assets/a b.png".into(), width: None, height: None, caption: None, crop: None, share: None }, RichText::default()),
         ];
         let md = clipboard(Some("T"), &blocks, &root);
         let img = root.join(".assets/a b.png").to_string_lossy().replace(' ', "%20");
@@ -2567,7 +2635,7 @@ mod tests {
                     .with_children(vec![Block::new(BlockKind::Bullet, RichText::plain("sub"))]),
                 Block::new(BlockKind::Ordered { seq: None }, RichText::plain("two")),
                 Block::new(BlockKind::Todo { done: true }, RichText::plain("done")),
-                Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, raw: false }, RichText::plain("fn main() {}")),
+                Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, raw: false, lines: true }, RichText::plain("fn main() {}")),
                 Block::new(BlockKind::Quote, RichText::default()).with_children(vec![Block::text("q")]),
                 Block::new(BlockKind::Divider, RichText::default()),
             ],
@@ -3322,7 +3390,7 @@ mod tests {
         let md = write_file(&doc, "", None);
         assert_eq!(md, "`` ` ``\n\n``` ``x ``` and ````a```b````\n\n`` x` ``\n");
         assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
-        assert_eq!(parse_file("```rust\nx\n```\n", "", None).blocks[0].kind, BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, raw: false });
+        assert_eq!(parse_file("```rust\nx\n```\n", "", None).blocks[0].kind, BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, raw: false, lines: true });
     }
 
     /// Found by the format fuzzer: spaces around a table cell's words were lost on reading.
@@ -3536,7 +3604,7 @@ mod tests {
     /// in the vault's attachment folder, or by a name only one file has.
     #[test]
     fn wiki_embeds_become_pictures_when_the_file_is_there() {
-        let root = crate::vfs::temp_dir().join(format!("fdl-embed-{}", uuid::Uuid::new_v4()));
+        let root = crate::vfs::TestDir::new("fdl-embed");
         let notes = root.join("notes");
         for d in ["notes", ".obsidian", "files", "deep/er"] { crate::vfs::create_dir_all(root.join(d)).unwrap(); }
         crate::vfs::write(root.join(".obsidian/app.json"), r#"{"attachmentFolderPath":"files"}"#).unwrap();
@@ -3563,7 +3631,7 @@ mod tests {
     /// Obsidian; two equally short stay the text they were.
     #[test]
     fn wiki_embeds_take_the_shortest_path_of_a_shared_name() {
-        let root = crate::vfs::temp_dir().join(format!("fdl-shortest-{}", uuid::Uuid::new_v4()));
+        let root = crate::vfs::TestDir::new("fdl-shortest");
         let notes = root.join("notes");
         for d in ["notes", ".obsidian", "a/b/c", "d", "e"] { crate::vfs::create_dir_all(root.join(d)).unwrap(); }
         for f in ["a/b/c/pic.png", "d/pic.png", "d/tie.png", "e/tie.png"] { crate::vfs::write(root.join(f), b"png").unwrap(); }
@@ -3579,7 +3647,7 @@ mod tests {
     /// a block beside them changed. Another picture in one's place is `![](…)`.
     #[test]
     fn wiki_embeds_round_trip_in_place() {
-        let root = crate::vfs::temp_dir().join(format!("fdl-embed-rt-{}", uuid::Uuid::new_v4()));
+        let root = crate::vfs::TestDir::new("fdl-embed-rt");
         let notes = root.join("notes");
         for d in ["notes", ".obsidian", "files"] { crate::vfs::create_dir_all(root.join(d)).unwrap(); }
         crate::vfs::write(root.join(".obsidian/app.json"), r#"{"attachmentFolderPath":"files"}"#).unwrap();
@@ -3634,11 +3702,11 @@ mod tests {
     /// on any platform with `/`. A local file (`base`) the same way.
     #[test]
     fn in_place_pictures_are_relative_to_the_file() {
-        let root = crate::vfs::temp_dir().join(format!("fdl-relative-{}", uuid::Uuid::new_v4()));
+        let root = crate::vfs::TestDir::new("fdl-relative");
         let notes = root.join("notes");
         for d in ["notes/pics", "files", "far/away"] { crate::vfs::create_dir_all(root.join(d)).unwrap(); }
         for f in ["notes/pics/a.png", "files/b.png", "far/away/c.png"] { crate::vfs::write(root.join(f), b"png").unwrap(); }
-        let pic = |p: PathBuf, w: Option<f32>| Block::new(BlockKind::Image { src_kind: "src".into(), src: p.to_string_lossy().into_owned(), width: w, height: None, caption: None, crop: None }, RichText::default());
+        let pic = |p: PathBuf, w: Option<f32>| Block::new(BlockKind::Image { src_kind: "src".into(), src: p.to_string_lossy().into_owned(), width: w, height: None, caption: None, crop: None, share: None }, RichText::default());
         let doc = Document { blocks: vec![pic(notes.join("pics").join("a.png"), None), pic(root.join("files").join("b.png"), Some(50.)), pic(root.join("far").join("away").join("c.png"), None)], ..Default::default() };
         let want = "![](pics/a.png)\n\n<img src=\"../files/b.png\" width=\"50\">\n\n![](../far/away/c.png)\n";
         assert_eq!(write_file_with(&doc, "", &Options { dir: Some(&notes), ..Default::default() }).text, want);
@@ -3661,7 +3729,7 @@ mod tests {
     /// any system, from the file's folder (a library note) or `base` (an import), each is the file.
     #[test]
     fn windows_separators_in_a_picture_reach_the_file() {
-        let root = crate::vfs::temp_dir().join(format!("fdl-backslash-{}", uuid::Uuid::new_v4()));
+        let root = crate::vfs::TestDir::new("fdl-backslash");
         crate::vfs::create_dir_all(root.join("pics/sub")).unwrap();
         for f in ["pics/a.png", "pics/sub/b c.png"] { crate::vfs::write(root.join(f), b"png").unwrap(); }
         let text = "![](pics\\a.png)\n\n![](pics\\sub/b%20c.png)\n\n![](.\\pics\\a.png)\n";
@@ -3680,7 +3748,7 @@ mod tests {
     /// library's own folders are still not the vault's.
     #[test]
     fn wiki_embeds_reach_pictures_in_a_hidden_attachment_folder() {
-        let root = crate::vfs::temp_dir().join(format!("fdl-hidden-{}", uuid::Uuid::new_v4()));
+        let root = crate::vfs::TestDir::new("fdl-hidden");
         let notes = root.join("notes");
         for d in ["notes", ".obsidian", ".attachments/sub", "normal", ".cache", ".backups", ".quiet", ".git"] {
             crate::vfs::create_dir_all(root.join(d)).unwrap();
@@ -3793,7 +3861,7 @@ mod tests {
     /// path picks among same names; a missing page is nothing.
     #[test]
     fn wiki_links_resolve_like_obsidian() {
-        let v = crate::vfs::temp_dir().join(format!("fdl-wiki-{}", uuid::Uuid::new_v4()));
+        let v = crate::vfs::TestDir::new("fdl-wiki");
         for f in ["Top.md", "notes/Page.md", "notes/deep/Page.md", "other/Same.md", "notes/Same.md", "x/y/Same.md", "a/b/Only Here.md",
             "Note v1.2.md", "files/report.pdf", "Ratio：Odds.md", ".trash/Gone.md", "notes/Here.md", ".attachments/hidden.pdf"] {
             let p = v.join(f);
@@ -3832,12 +3900,12 @@ mod tests {
     /// vault's top folder in the library, else the page's folder.
     #[test]
     fn attachments_follow_the_vaults_settings() {
-        let v = crate::vfs::temp_dir().join(format!("fdl-attach-{}", uuid::Uuid::new_v4()));
+        let v = crate::vfs::TestDir::new("fdl-attach");
         let dir = v.join("notes");
         for d in [".obsidian", "notes", "a", "b"] { crate::vfs::create_dir_all(v.join(d)).unwrap(); }
         let set = |json: &str| { crate::vfs::write(v.join(".obsidian/app.json"), json).unwrap(); Attach::of(&v) };
         // Where: the top (unset, `/`), beside the file (`./`), under it (`./x`), a folder in the vault.
-        for (json, at) in [("{}", v.clone()), (r#"{"attachmentFolderPath":"/"}"#, v.clone()), (r#"{"attachmentFolderPath":"./"}"#, dir.clone()),
+        for (json, at) in [("{}", v.to_path_buf()), (r#"{"attachmentFolderPath":"/"}"#, v.to_path_buf()), (r#"{"attachmentFolderPath":"./"}"#, dir.clone()),
             (r#"{"attachmentFolderPath":"./img"}"#, dir.join("img")), (r#"{"attachmentFolderPath":"files/pics/"}"#, v.join("files/pics"))] {
             assert_eq!(set(json).folder(&dir), at, "{json}");
         }
@@ -3857,7 +3925,7 @@ mod tests {
 
     #[test]
     fn new_documents_are_markdown_where_markdown_lives() {
-        let t = crate::vfs::temp_dir().join(format!("fdl-md-default-{}", uuid::Uuid::new_v4()));
+        let t = crate::vfs::TestDir::new("fdl-md-default");
         for d in ["vault/.obsidian", "vault/sub", "mixed", "docs", "empty"] { crate::vfs::create_dir_all(t.join(d)).unwrap(); }
         for f in ["mixed/a.md", "mixed/b.md", "mixed/c.xml", "docs/a.xml", "docs/b.md", "docs/c.xml"] { crate::vfs::write(t.join(f), "x").unwrap(); }
         assert!(markdown_by_default(&t.join("vault")) && markdown_by_default(&t.join("vault/sub")) && markdown_by_default(&t.join("mixed")));
@@ -3867,7 +3935,7 @@ mod tests {
 
     #[test]
     fn wiki_vault_is_the_nearest_sensible_root() {
-        let t = crate::vfs::temp_dir().join(format!("fdl-vault-{}", uuid::Uuid::new_v4()));
+        let t = crate::vfs::TestDir::new("fdl-vault");
         for d in ["obs/.obsidian", "obs/sub", "lib/Vault/notes", "mnt/a", "loose"] { crate::vfs::create_dir_all(t.join(d)).unwrap(); }
         let lib = t.join("lib");
         let mounts = [t.join("mnt")];

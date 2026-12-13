@@ -533,10 +533,21 @@ pub(crate) fn emoji_first() -> resvg::usvg::FallbackSelectionFn<'static> {
 
 /// A scene from a file or a picture put in at `at` (`addElementsFromPasteOrLibrary`).
 pub fn insert_scene(me: &mut BoardView, els: &[super::types::Element], files: Option<&std::collections::BTreeMap<String, super::types::FileData>>, at: [f64; 2], retain_seed: bool, cx: &mut Context<BoardView>) {
+    insert_scene_as(me, els, files, at, retain_seed, false, cx)
+}
+
+/// `insert_scene` of something made in one piece (a chart, a Mermaid
+/// diagram): into the frame there only if all of it fits inside.
+pub fn insert_whole(me: &mut BoardView, els: &[super::types::Element], files: Option<&std::collections::BTreeMap<String, super::types::FileData>>, at: [f64; 2], cx: &mut Context<BoardView>) {
+    insert_scene_as(me, els, files, at, false, true, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_scene_as(me: &mut BoardView, els: &[super::types::Element], files: Option<&std::collections::BTreeMap<String, super::types::FileData>>, at: [f64; 2], retain_seed: bool, whole: bool, cx: &mut Context<BoardView>) {
     let m = me.m.clone();
     let hooks = Hooks(&*m);
     let frame = me.top_frame_at(at, &Default::default());
-    let o = PasteOpts { scene_point: at, grid_size: me.grid(Default::default()), retain_seed, preserve_frame_children_order: false, top_layer_frame: frame.as_deref(), measure: &*m, hooks: &hooks };
+    let o = PasteOpts { scene_point: at, grid_size: me.grid(Default::default()), retain_seed, preserve_frame_children_order: false, top_layer_frame: frame.as_deref(), whole, measure: &*m, hooks: &hooks };
     let app = me.app.clone();
     // pictures that came inline (excalidraw.com's, another library's) go into `.assets`
     let mut files = files.cloned();
@@ -560,7 +571,7 @@ pub(crate) fn view_center(me: &BoardView) -> [f64; 2] {
 pub(crate) fn insert_scene_fitted(me: &mut BoardView, els: &[super::types::Element], files: &std::collections::BTreeMap<String, super::types::FileData>, cx: &mut Context<BoardView>) {
     use super::viewport::{Fit, FitOpts, zoom_to_fit_bounds};
     let at = view_center(me);
-    insert_scene(me, els, Some(files), at, false, cx);
+    insert_whole(me, els, Some(files), at, cx);
     let b = { let sel = me.selected_elements(); if sel.is_empty() { return; } super::bounds::get_common_bounds(sel.iter().copied(), &me.scene) };
     let v = zoom_to_fit_bounds(b, me.viewport(), me.canvas(), FitOpts { fit: Fit::ScaleDown, offsets: Some(FIT_OFFSETS), ..Default::default() });
     me.set_viewport(v, cx);
@@ -573,11 +584,16 @@ pub(crate) fn insert_scene_fitted(me: &mut BoardView, els: &[super::types::Eleme
 /// dialog's retry with `"` as `'` (`convertMermaidToExcalidraw`), the first
 /// error kept.
 pub(crate) fn mermaid_scene(me: &BoardView, def: &str, quotes: bool) -> Result<(Vec<super::types::Element>, std::collections::BTreeMap<String, super::types::FileData>), String> {
-    use super::mermaid::{Parsed, parse_mermaid_to_excalidraw};
+    use super::mermaid::Parsed;
     use super::types::{FileData, ImageStatus};
     let m = me.m.clone();
-    let parsed = match parse_mermaid_to_excalidraw(def, m.clone()) {
-        Err(e) if quotes && def.contains('"') => parse_mermaid_to_excalidraw(&def.replace('"', "'"), m.clone()).map_err(|_| e),
+    #[cfg(not(target_family = "wasm"))]
+    let parse = |d: &str| super::mermaid::parse_mermaid_to_excalidraw(d, m.clone());
+    // the web: in Mermaid's own part, fetched with the dialog (`chrome::mermaid::open`)
+    #[cfg(target_family = "wasm")]
+    let parse = |d: &str| crate::web_parts::mermaid_board(d, m.clone()).unwrap_or_else(|| Err(crate::settings::tr("正在载入 Mermaid…", "Loading Mermaid…").into()));
+    let parsed = match parse(def) {
+        Err(e) if quotes && def.contains('"') => parse(&def.replace('"', "'")).map_err(|_| e),
         r => r,
     }?;
     let mut files = std::collections::BTreeMap::new();
@@ -659,7 +675,7 @@ pub fn paste(me: &mut BoardView, plain: bool, window: &mut Window, cx: &mut Cont
         PasteContent::Spreadsheet { data, raw } => super::chrome::charts::open(me, data, raw, cx),
         // "Successful Mermaid": its elements at the pointer, else the text as text
         PasteContent::Mermaid(t) => match mermaid_scene(me, &t, false) {
-            Ok((els, mut files)) => { store_files(&mut files); insert_scene(me, &els, Some(&files), at, false, cx) }
+            Ok((els, mut files)) => { store_files(&mut files); insert_whole(me, &els, Some(&files), at, cx) }
             Err(_) => if !paste_embeds(me, &t, plain, at, cx) { paste_text(me, &t, plain, at, cx) },
         },
         PasteContent::Text(t) => if !paste_embeds(me, &t, plain, at, cx) { paste_text(me, &t, plain, at, cx) },

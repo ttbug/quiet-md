@@ -244,7 +244,6 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
         fn confirm(&self, digits: &str) -> bool { ask(&format!("Both screens show {digits}? [y/N] ")).is_some_and(|s| s.eq_ignore_ascii_case("y")) }
     }
     let unlocked = || home.unlocked(&api).map_err(err)?.ok_or_else(|| fail("locked", "this device has no keys for end-to-end encryption").hint("`quiet sync e2ee setup` (the first device), `join` (pair with one that has them) or `recover`"));
-    let words_of = |rk: &RecoveryKey| rk.words(a.has("chinese")).join(" ");
     match a.pos.get(1).map(String::as_str).unwrap_or("status") {
         "status" => {
             let has = home.device_keys().is_some();
@@ -264,12 +263,13 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
             if home.device_keys().is_some() { return Err(fail("exists", "this device has its keys already")) }
             let (u, rk) = acc::setup(&api, DeviceKeys::generate(&me.id), &me.name).map_err(|e| fail("e2ee", e.0).hint("another device set the keys up already? `quiet sync e2ee join` pairs with it"))?;
             home.keep_unlocked(u);
-            let w = words_of(&rk);
-            *out += &if json_out { format!("{}\n", json!({ "recovery_key": w })) } else { format!("End-to-end encryption is set up. Your recovery key (write it down; it is shown once, and without it and your devices nothing can be read again):\n\n{w}\n") };
+            let w = rk.code().expect("a new key is made from a code");
+            *out += &if json_out { format!("{}\n", json!({ "recovery_key": w })) } else { format!("End-to-end encryption is set up. Your recovery code (write it down; it is shown once, and without it and your devices nothing can be read again):\n\n{w}\n") };
             Ok(())
         }
         "recover" => {
-            let text = match a.get("words") { Some(w) => w.to_string(), None => ask("Recovery key: ").unwrap_or_default() };
+            // --words: the flag before codes, for a script still passing an old code's 24 words.
+            let text = match a.get("code").or(a.get("words")) { Some(w) => w.to_string(), None => ask("Recovery code: ").unwrap_or_default() };
             let rk = RecoveryKey::parse(&text).map_err(e2)?;
             let u = acc::recover(&api, &rk, DeviceKeys::generate(&me.id), &me.name).map_err(e2)?;
             home.keep_unlocked(u);
@@ -337,8 +337,8 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
         }
         // A new recovery code (导出恢复码): the one before stops working.
         "recovery-code" => {
-            let w = home.new_recovery_words(&api, a.has("chinese")).map_err(err)?;
-            *out += &if json_out { format!("{}\n", json!({ "recovery_key": w })) } else { format!("Your new recovery key (write it down; it is shown once, and the one before no longer works):\n\n{w}\n") };
+            let w = home.new_recovery_code(&api).map_err(err)?;
+            *out += &if json_out { format!("{}\n", json!({ "recovery_key": w })) } else { format!("Your new recovery code (write it down; it is shown once, and the one before no longer works):\n\n{w}\n") };
             Ok(())
         }
         // A synced folder's cloud copy encrypted, its history with it; the service lets go of the plaintext.
@@ -389,12 +389,33 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
                 (Some(addr), Some(k)) => format!("{addr} {k}"),
                 (Some(l), None) => l.to_string(),
             };
-            let c = Connection::parse(&text).ok_or_else(|| fail("bad_args", "that isn't a connection link").hint("paste the whole link, https://…/pair#…, or the address and the key"))?;
+            let c = Connection::parse(&text).ok_or_else(|| match Connection::address_only(&text) {
+                Some(b) => fail("key_missing", format!("{b} is the server's address; connecting also takes its key")).hint(format!("`quiet sync pair` on a connected device gives a link with one; with none connected, `quiet sync recover {b}` makes a new key with the Cloudflare account it runs on")),
+                None => fail("bad_args", "that isn't a connection link").hint("paste the whole link, https://…/pair#…, or the address and the key"),
+            })?;
             let (home, _) = local::connect(http_for(&c.base), &c, PLATFORM).map_err(|e| match e {
                 Error::Auth(m) => fail("bad_key", m).hint("the key may have been replaced, or the code used or run out: `quiet sync pair` on a connected device gives a new one"),
                 e => err(e),
             })?;
             *out += &if json_out { format!("{}\n", json!({ "server": home.base })) } else { format!("connected to {}; this computer syncs with it from now on (`quiet sync on FOLDER`)\n", local::host(&home.base).replace('_', ":")) };
+            Ok(())
+        }
+        // A new key made with the Cloudflare account the server runs on (the link lost, no device connected), then connected.
+        "recover" => {
+            let base = local::server_base(arg(1, "the server's address")?).ok_or_else(|| fail("bad_args", "that isn't a server address"))?;
+            let kept = Home::for_base(&base).cloudflare_token();
+            let token = match kept { Some(t) if !a.has("wrangler") && !a.has("token-stdin") => t, _ => cf_token(a)? };
+            let cf = local::http_for(deploy::API, None);
+            let c = deploy::recover(&*cf, &token, &base).map_err(|e| match e {
+                Error::NotFound(m) => fail("not_found", m).hint(format!("sign in to the Cloudflare account it was deployed with and make a token at {}", deploy::token_page())),
+                e => deploy_err(e),
+            })?;
+            let (home, _) = local::connect(http_for(&c.base), &c, PLATFORM)
+                .map_err(|e| { let h = format!("the new key is made; connect with `quiet sync connect {}` (keep the link to yourself)", c.link()); err(e).hint(h) })?;
+            let _ = home.set_cloudflare_token(&token);
+            *out += &if json_out { format!("{}\n", json!({ "server": home.base, "link": c.link() })) } else {
+                format!("A new key is made and this computer syncs with {} again.\nThe old key and links no longer connect anything; devices already connected stay connected.\nThe new link (keep it; it connects any device):\n{}\n", local::host(&home.base).replace('_', ":"), c.link())
+            };
             Ok(())
         }
         "server" => {
@@ -484,12 +505,20 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
             };
             let quiet = probe(format!("{}/v1/status", home.base.trim_end_matches('/')));
             let google = probe("https://oauth2.googleapis.com/".into());
-            let v = json!({ "proxy": { "from": from, "proxies": r.proxies, "direct": r.direct }, "quiet": quiet, "google": google });
+            let own = home.self_hosted();
+            let host = home.base.split("://").nth(1).unwrap_or(&home.base).trim_end_matches('/').to_string();
+            // what to try when the server can't be reached: the proxy; for workers.dev, a domain of one's own
+            let hint = (quiet["ok"] != true).then(|| format!("{}{}",
+                if r.proxies.is_empty() { "no proxy is in use: if the browser reaches it through a proxy, give Quiet the proxy's address (Settings › Network & Privacy › Proxy, or HTTPS_PROXY) or turn on the proxy app's TUN mode" } else { "the proxy above didn't get through: check that it is running and that it can reach the server" },
+                if host.ends_with(".workers.dev") { "; workers.dev addresses are unreliable in some regions (mainland China): add a custom domain to the Worker on Cloudflare and connect with the link's address replaced by it (or `quiet sync deploy --domain HOST`)" } else { "" }));
+            let v = json!({ "proxy": { "from": from, "proxies": r.proxies, "direct": r.direct }, "server": { "host": host, "own": own }, "quiet": quiet, "google": google, "hint": hint });
             if json_out { *out += &format!("{v}\n"); return Ok(()) }
             *out += &format!("proxy: {from}{}\n", if r.proxies.is_empty() { String::new() } else { format!(": {}{}", r.proxies.join(", "), if r.direct { ", then direct" } else { "" }) });
-            for (name, x) in [(home.base.split("://").nth(1).unwrap_or(&home.base).to_string(), &v["quiet"]), ("oauth2.googleapis.com (Google sign-in)".into(), &v["google"])] {
+            let name = if own { format!("{host} (your own server)") } else { host.clone() };
+            for (name, x) in [(name, &v["quiet"]), ("oauth2.googleapis.com (Google sign-in)".into(), &v["google"])] {
                 *out += &if x["ok"] == true { format!("{name}: reachable via {} ({} ms)\n", x["via"].as_str().unwrap_or(""), x["ms"]) } else { format!("{name}: can't connect: {}\n", x["error"].as_str().unwrap_or("")) };
             }
+            if let Some(h) = v["hint"].as_str() { *out += &format!("hint: {h}\n"); }
             Ok(())
         }
         "status" => {
@@ -514,8 +543,32 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
             let t = top(arg(1, "a folder")?)?;
             let run = run(&home)?;
             let api = api(&home);
-            let link = local::turn_on(&home, &api, &t.key, &t.path, &name_of(&t.path), a.get("join")).map_err(|e| noting(&home, e))?;
-            if !json_out { *out += &format!("{} syncs with the cloud now\n", name_of(&t.path)); }
+            // --merge: put together with the --join library, a copy of the folder kept first; from another library too
+            let link = match (a.get("join"), a.has("merge")) {
+                (Some(lib), true) => {
+                    let mut libs = api.libraries().map_err(|e| noting(&home, e))?;
+                    home.open_names(&api, &mut libs, &mut Default::default());
+                    let id = libs.iter().find(|l| l.id == lib || l.name == lib).map(|l| l.id.clone()).ok_or_else(|| fail("not_found", format!("no cloud folder {lib}")).hint("`quiet sync list-remote` lists them"))?;
+                    let (link, shot) = local::merge_into(&home, &api, &t.key, &t.path, &name_of(&t.path), &id).map_err(|e| noting(&home, e))?;
+                    if !json_out { *out += &format!("{} put together with the cloud folder {id}; a copy of it as it was is at {}\n", name_of(&t.path), shot.display()); }
+                    link
+                }
+                (_, true) => return Err(fail("usage", "--merge needs --join LIBRARY")),
+                (join, false) => {
+                    let had = home.load().link(&t.key).is_some();
+                    let link = local::turn_on(&home, &api, &t.key, &t.path, &name_of(&t.path), join).map_err(|e| noting(&home, e))?;
+                    if !json_out { *out += &format!("{} syncs with the cloud now\n", name_of(&t.path)); }
+                    // a namesake left apart: how to put the two together
+                    if !had && join.is_none() && !link.merge && !json_out && let Ok(mut libs) = api.libraries() {
+                        home.open_names(&api, &mut libs, &mut Default::default());
+                        let name = name_of(&t.path);
+                        if let Some(o) = libs.iter().find(|l| l.id != link.library && l.name == name && !home.load().folders.iter().any(|f| f.library == l.id)) {
+                            *out += &format!("the cloud has another {name} ({}); this one went up apart. To put the two together: quiet sync on {name} --join {} --merge\n", o.id, o.id);
+                        }
+                    }
+                    link
+                }
+            };
             let state = sync_one(&run, &link, out)?;
             if json_out { *out += &format!("{}\n", json!({ "folder": t.key, "library": link.library, "state": state })); }
             Ok(())
@@ -571,13 +624,16 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
         "e2ee" => e2ee(&home, a, out),
         "list-remote" | "ls" => {
             run(&home)?;
-            let libs = api(&home).libraries().map_err(|e| noting(&home, e))?;
+            let mut libs = api(&home).libraries().map_err(|e| noting(&home, e))?;
+            home.open_names(&api(&home), &mut libs, &mut Default::default());
             let c = home.load();
             if json_out { *out += &format!("{}\n", json!({ "libraries": libs })); return Ok(()) }
             if libs.is_empty() { *out += "nothing in the cloud yet\n"; }
             for l in libs {
                 let here = c.folders.iter().find(|x| x.library == l.id).map(|x| format!("\there: {}", x.path.display())).unwrap_or_default();
-                *out += &format!("{}\t{}\t{} files, {}\t{}{here}\n", l.name, l.id, l.files, size(l.bytes), ago(l.updated));
+                // An encrypted library's name opens with the keys; its counts the service can't see.
+                let what = if l.encrypted() { "end-to-end encrypted".into() } else { format!("{} files, {}", l.files, size(l.bytes)) };
+                *out += &format!("{}\t{}\t{what}\t{}{here}\n", l.name, l.id, ago(l.updated));
             }
             Ok(())
         }
@@ -816,7 +872,8 @@ pub(crate) fn fmt_time(ms: u64) -> String {
 fn size_b(b: u64) -> String { if b < 1024 { format!("{b} B") } else if b < 1 << 20 { format!("{:.1} KB", b as f64 / 1024.) } else { size(b) } }
 
 fn library(home: &Home, spec: &str) -> R<Library> {
-    let libs = api(home).libraries().map_err(|e| noting(home, e))?;
+    let mut libs = api(home).libraries().map_err(|e| noting(home, e))?;
+    if libs.iter().all(|l| l.id != spec) { home.open_names(&api(home), &mut libs, &mut Default::default()) }
     let hits: Vec<Library> = libs.into_iter().filter(|l| l.id == spec || l.name == spec).collect();
     match hits.len() {
         1 => Ok(hits.into_iter().next().unwrap()),
@@ -848,7 +905,7 @@ fn doc(home: &Home, spec: &str) -> R<(Link, String)> {
 fn clone(run: &Run, lib: &Library, dest: &Path, entries: Vec<TopFolderEntry>) -> Result<String, Error> {
     local::empty_dest(dest)?;
     let temp = format!("clone-{}", uuid::Uuid::new_v4().simple());
-    let link = Link { key: temp.clone(), path: dest.to_path_buf(), library: lib.id.clone(), merge: false, paused: false };
+    let link = Link { key: temp.clone(), path: dest.to_path_buf(), library: lib.id.clone(), merge: false, paused: false, apart: false };
     let first = local::sync_folder(run, &link, &|| false, &|_, d, t, _| if t > 0 { eprintln!("downloading {d}/{t}") });
     if let Err(e) = first { let _ = std::fs::remove_dir_all(run.home.state_dir(&temp)); return Err(e) }
     let mut tops = TopFolders::open_with(entries, false, crate::session::open_top);
@@ -885,7 +942,7 @@ pub fn status(home: &Home) -> CloudStatus {
         FolderSync { key: e.key.clone(), name: name_of(&e.path), library: link.map(|l| l.library.clone()), state, conflicts: home.conflicts(&e.key) }
     }).collect();
     let elsewhere = libs.into_iter().filter(|l| !c.folders.iter().any(|x| x.library == l.id)).collect();
-    let server = home.self_hosted().then(|| OwnServer { base: home.base.clone(), info: api.status().ok().and_then(|s| s.server) });
+    let server = home.self_hosted().then(|| OwnServer { base: home.base.clone(), info: api.status().ok().and_then(|s| s.server), cloudflare: false });
     CloudStatus { account, usage, folders, elsewhere, server, ..Default::default() }
 }
 

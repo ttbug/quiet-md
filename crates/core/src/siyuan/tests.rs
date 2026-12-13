@@ -16,8 +16,8 @@ fn convert(trees: Vec<Value>, assets: Option<&Path>) -> (Vec<Document>, Report) 
     let lib: Vec<String> = (0..docs.len()).map(|i| format!("lib-{i}")).collect();
     let files: Vec<Option<PathBuf>> = docs.iter().map(|d| Some(PathBuf::from(format!("/lib/{}.xml", d.title)))).collect();
     let mut report = Report::default();
-    let root = crate::vfs::temp_dir().join(format!("qmd-siyuan-test-{}", uuid::Uuid::new_v4()));
-    let mut assets = Assets::new(root.clone());
+    let root = crate::vfs::TestDir::new("qmd-siyuan-test");
+    let mut assets = Assets::new(root.to_path_buf());
     let labels = Labels::default();
     let out = (0..docs.len()).map(|at| Conv { src: &src, docs: &docs, index: &index, lib: &lib, files: &files, at, labels: &labels, dbs: &mut StaticTables, tables: &HashMap::new(), report: &mut report, assets: &mut assets, attrs: vec![], depth: 0, in_column: false }.document()).collect();
     let _ = crate::vfs::remove_dir_all(&root);
@@ -218,7 +218,7 @@ fn attributes_icon_and_times() {
 
 #[test]
 fn images_and_attachments_are_copied() {
-    let dir = crate::vfs::temp_dir().join(format!("qmd-siyuan-assets-{}", uuid::Uuid::new_v4()));
+    let dir = crate::vfs::TestDir::new("qmd-siyuan-assets");
     crate::vfs::create_dir_all(dir.join("av")).unwrap();
     crate::vfs::write(dir.join("图-20240101000000-abcdefg.png"), b"png").unwrap();
     crate::vfs::write(dir.join("说明-20240101000000-hijklmn.pdf"), b"pdf").unwrap();
@@ -246,7 +246,7 @@ fn images_and_attachments_are_copied() {
 
 #[test]
 fn databases_become_static_tables() {
-    let dir = crate::vfs::temp_dir().join(format!("qmd-siyuan-av-{}", uuid::Uuid::new_v4()));
+    let dir = crate::vfs::TestDir::new("qmd-siyuan-av");
     crate::vfs::create_dir_all(dir.join("av")).unwrap();
     crate::vfs::write(dir.join("av").join("20240101000000-avavavv.json"), r#"{"id":"20240101000000-avavavv","name":"书单","keyValues":[{"key":{"id":"k1","name":"书名","type":"block"},"values":[{"blockID":"r1","block":{"content":"三体"}}]}],"views":[{"id":"v","table":{"columns":[{"id":"k1"}],"rowIds":["r1"]}}]}"#).unwrap();
     let (xml, ..) = { let (d, r) = convert(vec![page("20240101000000-aaaaaaa", "页", vec![json!({"Type": "NodeAttributeView", "AttributeViewID": "20240101000000-avavavv", "AttributeViewType": "table"}), json!({"Type": "NodeAttributeView", "AttributeViewID": "20240101000000-missing"})])], Some(&dir)); (body(&d[0]), r) };
@@ -268,8 +268,9 @@ fn colors_map_to_the_palette() {
 
 /// The fixture workspace (tests/fixtures/siyuan, made by hand after Lute's
 /// node types): every page the import writes, by path, with the copies'
-/// random names written alike, then the report.
-fn snapshot(lib: &Path, report: &Report) -> String {
+/// random names and table ids written alike, then the report.
+fn snapshot(store: &Store, report: &Report) -> String {
+    let lib = store.top_dir();
     fn files(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in crate::vfs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
@@ -298,10 +299,17 @@ fn snapshot(lib: &Path, report: &Report) -> String {
             continue
         }
         let xml = crate::vfs::read_to_string(&p).unwrap();
+        let mut doc = crate::docxml::parse(&xml).unwrap();
         // What the import wrote reads back to the same file.
-        assert_eq!(crate::docxml::serialize(&crate::docxml::parse(&xml).unwrap()), xml, "{}", p.display());
+        assert_eq!(crate::docxml::serialize(&doc), xml, "{}", p.display());
         // The library's own files relative to it, with `/` (docs/FORMAT.md).
         assert!(!xml.contains(&*lib.to_string_lossy()) && !xml.contains('\\'), "{}", p.display());
+        doc.for_each_block_mut(|b| if let BlockKind::DataTable(t) = &mut b.kind {
+            let id = t.doc_id.as_mut().expect("an imported standalone table has a document id");
+            assert_eq!(store.file_path(id), Some(lib.join(&t.src)), "{}", p.display());
+            *id = "…".into();
+        });
+        let xml = crate::docxml::serialize(&doc);
         out.push_str(&format!("==== {}\n{}\n", p.strip_prefix(lib).unwrap().to_string_lossy().replace('\\', "/"), random.replace_all(&xml, ".assets/…/")));
     }
     out.push_str(&format!("==== 报告\n笔记本 {}，文档 {}，失败 {:?}\n降级 {:?}\n块引用 {:?}\n失效引用 {:?}\n嵌入 {}，查询 {}\n数据库 {:?}\n数据表 {:?}\n数据表降级 {:?}\n缺失资源 {:?}\n属性 {}\n闪卡 {}\n",
@@ -370,9 +378,9 @@ fn refs(r: &[Ref]) -> Vec<(&str, &str, &str)> { r.iter().map(|r| (r.doc.as_str()
 
 fn fixtures() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("siyuan") }
 
-fn import_into_new_library(src: &Path) -> (PathBuf, Store, Report) {
-    let lib = crate::vfs::temp_dir().join(format!("qmd-siyuan-lib-{}", uuid::Uuid::new_v4()));
-    let mut store = Store::open_at(lib.clone()).unwrap();
+fn import_into_new_library(src: &Path) -> (crate::vfs::TestDir, Store, Report) {
+    let lib = crate::vfs::TestDir::new("qmd-siyuan-lib");
+    let mut store = Store::open_at(lib.to_path_buf()).unwrap();
     store.begin_batch().unwrap();
     let report = import(&mut store, &open(src).unwrap(), None, &Labels::default(), &mut DataTables).unwrap();
     store.end_batch().unwrap();
@@ -382,7 +390,7 @@ fn import_into_new_library(src: &Path) -> (PathBuf, Store, Report) {
 #[test]
 fn the_fixture_workspace_imports_exactly_as_expected() {
     let (lib, mut store, report) = import_into_new_library(&fixtures().join("data"));
-    let got = snapshot(&lib, &report);
+    let got = snapshot(&store, &report);
     let want = fixtures().join("expected.txt");
     if std::env::var_os("FDL_UPDATE_FIXTURES").is_some() { crate::vfs::write(&want, &got).unwrap(); }
     let entries = store.list();
@@ -415,18 +423,18 @@ fn a_sy_zip_export_imports_like_its_notebook() {
     add(&data.join("assets"), "读书笔记/assets", &mut entries);
     add(&data.join("storage"), "读书笔记/storage", &mut entries);
     let refs: Vec<(&str, &[u8])> = entries.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
-    let dir = crate::vfs::temp_dir().join(format!("qmd-siyuan-zip-{}", uuid::Uuid::new_v4()));
+    let dir = crate::vfs::TestDir::new("qmd-siyuan-zip");
     crate::vfs::create_dir_all(&dir).unwrap();
     let zip_path = dir.join("读书笔记.sy.zip");
     crate::vfs::write(&zip_path, zip::pack(&refs)).unwrap();
     assert!(recognizes(&zip_path) && recognizes(&data) && recognizes(&nb) && !recognizes(&data.join("assets")));
     assert_eq!(count_docs(&data, 100), 4);
-    let (lib, _store, report) = import_into_new_library(&zip_path);
-    let got = snapshot(&lib, &report);
+    let (lib, store, report) = import_into_new_library(&zip_path);
+    let got = snapshot(&store, &report);
     let _ = crate::vfs::remove_dir_all(&lib);
     let _ = crate::vfs::remove_dir_all(&dir);
-    let (workspace_lib, _s, _) = import_into_new_library(&data);
-    let all = snapshot(&workspace_lib, &Report::default());
+    let (workspace_lib, workspace_store, _) = import_into_new_library(&data);
+    let all = snapshot(&workspace_store, &Report::default());
     let _ = crate::vfs::remove_dir_all(&workspace_lib);
     // The same pages as the workspace's 读书笔记, and nothing of 收件箱.
     let pages = |s: &str| s.split("==== ").filter(|p| p.starts_with("读书笔记/")).map(str::to_string).collect::<Vec<_>>();

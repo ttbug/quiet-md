@@ -68,7 +68,7 @@ pub(super) fn at(rel: Point<Pixels>, corner: Anchor, el: impl IntoElement) -> An
                     .position_mode(AnchoredPositionMode::Local)
                     .position(rel)
                     .anchor(corner)
-                    .snap_to_window_with_margin(px(8.))
+                    .snap_to_window_with_margin(crate::design::menu::margin())
                     .child(el),
             )
             .with_priority(1),
@@ -139,6 +139,15 @@ pub fn kind_color(k: &BlockKind) -> Hsla {
 
 /// A menu row: the editor's glyph (most aren't in the shell's set), the
 /// label, a chevron when it opens a submenu (lit while that is open).
+/// The block menu's 显示行号 switch and its state: code blocks (a Mermaid one only while its
+/// source shows), not in a Markdown file.
+fn menu_line_numbers(kind: &BlockKind, markdown: bool) -> Option<bool> {
+    match kind {
+        BlockKind::Code { lang, show_code, lines, .. } if !markdown && (lang != crate::mermaid::LANG || *show_code) => Some(*lines),
+        _ => None,
+    }
+}
+
 pub(super) fn row(id: impl Into<ElementId>, icon_name: &str, label: impl Into<SharedString>, sub: bool, open: bool) -> MenuItem {
     MenuItem::new(id).editor_icon(icon_name.to_string()).label(crate::settings::label(label.into())).submenu(sub).open(open)
 }
@@ -927,6 +936,10 @@ impl Editor {
                 .on_mouse_move(set_sub(Some(BlockSub::Indent)))
                 .on_mouse_down(MouseButton::Left, super::touch::tap_sub(cx, BlockSub::Indent)),
         );
+        // 显示行号: a code block's own (not in a Markdown file, which has nowhere to keep it).
+        if let Some(on) = menu_line_numbers(&kind, self.markdown) {
+            m = m.child(row("bm-lines", "list-ordered", crate::settings::text("显示行号"), false, false).switch(on).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::LineNumbers)));
+        }
         let colorable = shape == menus::MenuShape::Text && !self.markdown;
         if colorable {
             m = m.child(row("bm-color", "palette", crate::settings::text("颜色"), true, sub == Some(BlockSub::Color)).on_mouse_move(set_sub(Some(BlockSub::Color))).on_mouse_down(MouseButton::Left, super::touch::tap_sub(cx, BlockSub::Color)));
@@ -1026,7 +1039,8 @@ impl Editor {
         let shape = menus::MenuShape::of(&b.kind);
         let grid = if shape.turn_items().is_empty() { 0. } else { 4. + 24. * 2. + 12. + 4. + SEP_H };
         let color = if shape == menus::MenuShape::Text { ROW_H } else { 0. };
-        PAD + grid + ROW_H + color + tail
+        let lines = if menu_line_numbers(&b.kind, self.markdown).is_some() { ROW_H } else { 0. };
+        PAD + grid + ROW_H + color + lines + tail
     }
 
     // ---- color panels
@@ -1076,6 +1090,9 @@ impl Editor {
         }
         let title = color_title;
         let cur_custom_t = cur_t.clone();
+        // 我的配色 once a colour has been applied or a pair kept (never before the first colour).
+        let mine = block.is_none() && { let p = crate::settings::prefs(); p.last_colors.is_some() || !p.color_presets.is_empty() };
+        let mine_cur = (cur_t.clone(), cur_b.clone());
         Popover::new("color-panel")
             .w(px(CALLOUT_PANEL_W))
             .pt(px(4.))
@@ -1088,6 +1105,7 @@ impl Editor {
             .child(title(crate::settings::text("背景颜色")))
             .child(bgs)
             .child(self.custom_colors(true, block, cur_b, cx))
+            .when(mine, |p| p.child(title(crate::settings::text("我的配色"))).child(self.my_colors(mine_cur, cx)))
             .child(
                 Button::outline("color-reset")
                     .sized(ButtonSize::Xs)
@@ -1108,6 +1126,65 @@ impl Editor {
                         }),
                     ),
             )
+    }
+
+    /// 我的配色 (under the backgrounds, from the first colour applied on): the pairs kept, each an "A" as it would show (⌃⌥ with its number puts it on,
+    /// × on hover lets it go), then "+", which keeps the selection's colours (the ones last
+    /// applied when it has none).
+    fn my_colors(&self, cur: (Option<ColorName>, Option<ColorName>), cx: &mut Context<Self>) -> Div {
+        use crate::ui::TipExt;
+        let kept = crate::settings::prefs().color_presets;
+        let slots = crate::settings::COLOR_PRESETS;
+        let name = |c: &Option<ColorName>| c.as_ref().map(|c| c.0.clone());
+        let mut row = div().flex().justify_between();
+        for (i, p) in kept.iter().enumerate().take(slots) {
+            let (t, b) = (p.text.clone().map(ColorName), p.bg.clone().map(ColorName));
+            let sel = name(&cur.0) == p.text && name(&cur.1) == p.bg;
+            let keys = crate::shortcuts::pretty(&crate::shortcuts::key_of(cx, &format!("editor::ApplyColorPreset{}", i + 1)));
+            let group: SharedString = format!("my-color-{i}").into();
+            row = row.child(
+                swatch(("mc", i), sel, b.is_none(), color_glyph(t.as_ref(), b.as_ref(), 22., 14.))
+                    .relative()
+                    .group(group.clone())
+                    .children(crate::devtools::anchor_probe(format!("color-preset-{i}")))
+                    .tip_above(crate::settings::text("我的配色"), Some(&keys))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        e.apply_color(Some(t.clone()), Some(b.clone()), window, cx);
+                    }))
+                    .child(
+                        div().id(("mc-x", i)).absolute().top(px(-5.)).right(px(-5.)).size(px(14.)).rounded_full()
+                            .flex().items_center().justify_center()
+                            .bg(Theme::text_caption()).invisible().group_hover(group, |s| s.visible())
+                            .cursor_control()
+                            .child(icon("x", 10., Theme::bg_body()))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                crate::settings::remove_color_preset(i);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        let shown = kept.len().min(slots);
+        if shown < slots {
+            let pick = if cur.0.is_some() || cur.1.is_some() { cur.clone() } else { super::view::last_color() };
+            let preset = crate::settings::ColorPreset { text: name(&pick.0), bg: name(&pick.1) };
+            let can = !kept.contains(&preset) && (preset.text.is_some() || preset.bg.is_some());
+            row = row.child(
+                swatch(("mc", slots), false, true, div().flex().items_center().justify_center().child(icon("plus", 14., if can { Theme::text_caption() } else { Theme::block_placeholder() })))
+                    .relative()
+                    .when(!can, |d| d.cursor_default())
+                    .tip_above(crate::settings::text("保存当前配色"), None)
+                    .children(crate::devtools::anchor_probe("color-preset-add"))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        if crate::settings::add_color_preset(preset.clone()) { cx.notify(); }
+                    })),
+            );
+        }
+        for _ in shown + 1..slots { row = row.child(div().size(px(26.))); }
+        row
     }
 
     /// 自定义 under a colour row (#606): the colours of one's own used last (text ones as an
@@ -1504,13 +1581,11 @@ impl Editor {
         // above the first line box (below the last one when there is no room).
         let viewport = self.list.viewport_bounds();
         let view_top = viewport.top();
-        let pane_left = self.rel(point(viewport.left() + px(8.), px(0.))).x;
-        let pane_right = self.rel(point(viewport.right() - px(8.), px(0.))).x;
         // Keep the bar inside the pane on both sides: a selection near the right
         // edge used to push it, and its dropdowns, past the window (#95).
         let agent = self.agent_buttons();
         let (at_x, tw) = toolbar_layout(&toolbar_widths(self.markdown, agent));
-        let x = (hp.x - px(tw / 2.)).max(pane_left).min((pane_right - px(tw)).max(pane_left));
+        let x = bar_left(hp.x, px(tw), viewport, px(8.));
         let above = sp.y - px(45.) >= view_top;
         let pos = if above { point(x, sp.y - px(45.)) } else { point(x, ep.y + elh + px(5.)) };
 
@@ -1715,38 +1790,41 @@ fn table_toolbar_widths(md: bool, whole: bool) -> Vec<f32> {
     v
 }
 
+/// An "A" in a text colour on a highlight, as the colours would show in a note: the toolbar's A
+/// and 我的配色's chips.
+fn color_glyph(t: Option<&ColorName>, b: Option<&ColorName>, side: f32, text: f32) -> Div {
+    let bg = b.and_then(|c| theme::bg_color(&c.0));
+    let ink = t.and_then(|c| theme::text_color(&c.0)).unwrap_or(Theme::text());
+    div()
+        .size(px(side))
+        .rounded(px(2.))
+        .when_some(bg, |d, c| d.bg(c))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(text))
+        .text_color(match bg { Some(b) => crate::theme::on_mark(ink, b), None => ink })
+        .child("A")
+}
+
 impl Editor {
     /// The toolbars' A▾: a split button (`ButtonGroup` of two ghost
     /// `icon-sm` buttons). The A applies the last used colors at once (by
     /// default the yellow highlight); the chevron opens the panel on hover.
     /// The A's colours are content and stay.
     fn color_split(&self, id: &'static str, open: bool, cx: &Context<Self>) -> ButtonGroup {
-        let (lt, lb) = self.last_color.clone();
+        let (lt, lb) = super::view::last_color();
         ButtonGroup::new()
             .child(
                 Button::ghost((id, 0usize))
                     .sized(ButtonSize::Sm)
-                    .child(
-                        div()
-                            .size(px(20.))
-                            .rounded(px(2.))
-                            .when_some(lb.as_ref().and_then(|c| theme::bg_color(&c.0)), |d, c| d.bg(c))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(16.))
-                            .text_color({
-                                let c = lt.as_ref().and_then(|c| theme::text_color(&c.0)).unwrap_or(Theme::text());
-                                match lb.as_ref().and_then(|b| theme::bg_color(&b.0)) { Some(b) => crate::theme::on_mark(c, b), None => c }
-                            })
-                            .child("A"),
-                    )
+                    .child(color_glyph(lt.as_ref(), lb.as_ref(), 20., 16.))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|e, _, window, cx| {
                             cx.stop_propagation();
                             e.menu = None;
-                            let (t, b) = e.last_color.clone();
+                            let (t, b) = super::view::last_color();
                             e.apply_color(Some(t), Some(b), window, cx);
                         }),
                     ),
@@ -1801,10 +1879,8 @@ impl Editor {
         let md = self.markdown;
         let (at_x, w) = toolbar_layout(&table_toolbar_widths(md, whole));
         let viewport = self.list.viewport_bounds();
-        let pane_left = viewport.left() + px(12.);
-        let pane_right = viewport.right() - px(12.);
         // Same two-sided clamp as the text toolbar (#95).
-        let x = (rect.center().x - px(w / 2.)).max(pane_left).min((pane_right - px(w)).max(pane_left));
+        let x = bar_left(rect.center().x, px(w), viewport, px(12.));
         let bottom = if range_top == 0 { table_top - px(22.) } else { rect.top() - px(15.) };
         let y = if bottom - px(TOOLBAR_H) >= viewport.top() { bottom - px(TOOLBAR_H) } else { rect.bottom() + px(15.) };
 
@@ -2148,5 +2224,32 @@ impl Editor {
             .child(m)
             .children(sub_el);
         Some(at(self.rel(origin), Anchor::TopLeft, el))
+    }
+}
+
+/// Where a bar `w` wide centred on `at` starts, kept `margin` inside its pane on both sides (the left one
+/// when it is wider than the pane). All in window coordinates, as the pane's bounds are: the text toolbar's
+/// limits were the page's own, so in a pane to the right it sat over the one on the left (#673).
+fn bar_left(at: Pixels, w: Pixels, pane: Bounds<Pixels>, margin: Pixels) -> Pixels {
+    let left = pane.left() + margin;
+    (at - w / 2.).max(left).min((pane.right() - margin - w).max(left))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bar_left;
+    use gpui::{point, px, size, Bounds};
+
+    #[test]
+    fn a_bar_stays_in_its_own_pane() {
+        let pane = |x: f32, w: f32| Bounds::new(point(px(x), px(40.)), size(px(w), px(600.)));
+        let left = |at: f32, w: f32, p| f32::from(bar_left(px(at), px(w), p, px(8.)));
+        // the pane to the right of a split: over the words, not over the pane on the left
+        assert_eq!(left(1100., 500., pane(700., 700.)), 850.);
+        assert_eq!(left(720., 500., pane(700., 700.)), 708., "the pane's left edge");
+        assert_eq!(left(1390., 500., pane(700., 700.)), 892., "and its right one");
+        assert_eq!(left(1000., 900., pane(700., 700.)), 708., "wider than the pane: from its left");
+        // one pane from the window's edge, as before
+        assert_eq!(left(10., 500., pane(0., 700.)), 8.);
     }
 }

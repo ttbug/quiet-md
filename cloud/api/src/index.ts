@@ -190,6 +190,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   if (is("POST", "v1", "libraries", "*", "undelete")) return json(await ops.undeleteLibrary(env, who.user, parts[2]));
   if (is("POST", "v1", "libraries", "*", "purge")) return json(await ops.purgeLibrary(env, who.user, parts[2]));
   if (is("GET", "v1", "me", "space")) return json(await ops.space(env, who.user));
+  if (is("POST", "v1", "me", "space", "pending", "clear")) return json(await ops.clearPending(env, who.user));
   if (parts[0] === "v1" && parts[1] === "libraries" && parts[2]) return inLibrary(req, env, ctx, who, parts[2], parts.slice(3), url, protocol, seals);
 
   // End-to-end encryption's keys (keys.ts): only with the service's flag on.
@@ -352,6 +353,26 @@ async function index(env: Env, lib: string, m: Extract<Moved, { ok: true }>) {
 /** Whether encrypted libraries are on (cloud-e2ee.md §11). */
 const e2ee = (env: Env) => ops.e2eeMode(env) !== "off";
 
+/**
+ * Room past the quota while a folder is being encrypted (cloud-e2ee.md §8): the encrypted copy goes up beside the
+ * plaintext, which is let go of once the head is swapped, so for a while the folder is there twice. Without this a
+ * folder over half the quota could never finish (the copy hit 空间已满, and what went up of it sat as history). The
+ * copy's size, about: the plaintext's and a tenth (sealing pads each file), and 32 KB a file (its padding, the trees
+ * and commits), for each library with a key made in the last week and still plaintext. Asked only once the quota says no.
+ */
+async function migratingRoom(env: Env, user: string): Promise<number> {
+  const r = await env.DB.prepare(`SELECT COALESCE(SUM(l.bytes), 0) AS bytes, COALESCE(SUM(l.files), 0) AS files FROM libraries l WHERE l.user_id = ? AND l.deleted_at IS NULL AND l.enc = 'none'
+      AND EXISTS (SELECT 1 FROM library_keys k WHERE k.library_id = l.id AND k.created_at > ?)`).bind(user, now() - 7 * DAY_MS).first<{ bytes: number; files: number }>();
+  return r ? Math.ceil(r.bytes * 1.1) + r.files * 32 * 1024 : 0;
+}
+const DAY_MS = 86_400_000;
+
+/** No room: 空间已满, and a collection soon that frees what fills it if nothing will use it (Account.refused). */
+async function full(account: AccountStub, who: Who): Promise<void> {
+  await account.refused(who.user);
+  fail("quota_exceeded", "the account's space is full");
+}
+
 async function putObject(req: Request, env: Env, who: Who, account: AccountStub, sha: string): Promise<Response> {
   const kind = req.headers.get(P.headers.object);
   if (!isSha(sha) || !isKind(kind)) fail("bad_request", `an object id and ${P.headers.object}`);
@@ -362,14 +383,14 @@ async function putObject(req: Request, env: Env, who: Who, account: AccountStub,
   if (!(await acceptable(kind as Kind, sha, bytes, e2ee(env)))) fail("bad_object", "the object doesn't match its id");
   if (!(await account.take("upload", bytes.length, P.upload_bytes_per_hour, 3_600_000))) fail("rate_limited", "uploading too much at once", { retry_after: 60 });
   if (kind === "blob" && bytes.length > INLINE_BLOB) {
-    if (!(await account.reserve(sha, bytes.length))) fail("quota_exceeded", "the account's space is full");
+    if (!(await account.reserve(sha, bytes.length)) && !(await account.reserve(sha, bytes.length, await migratingRoom(env, who.user)))) await full(account, who);
     try { await env.OBJECTS.put(blobKey(who.user, sha), bytes); }
     catch (e) { await account.release(sha); throw e; }
     await account.stored(sha);
   } else if (bytes.length > 4 * 1024 * 1024) {
     fail("too_large", "a tree, commit or chunk list is at most 4 MB");
-  } else if (!(await account.putSmall(sha, kind as Kind, bytes.buffer as ArrayBuffer))) {
-    fail("quota_exceeded", "the account's space is full");
+  } else if (!(await account.putSmall(sha, kind as Kind, bytes.buffer as ArrayBuffer)) && !(await account.putSmall(sha, kind as Kind, bytes.buffer as ArrayBuffer, await migratingRoom(env, who.user)))) {
+    await full(account, who);
   }
   return json({});
 }
@@ -446,8 +467,10 @@ async function store(env: Env, who: Who, account: AccountStub, objs: [string, Ki
   }
   if (!objs.length) return;
   if (!(await account.take("upload", size, P.upload_bytes_per_hour, 3_600_000))) fail("rate_limited", "uploading too much at once", { retry_after: 60 });
-  const r = await account.accept(objs.map(([sha, kind, b]) => ({ sha, kind, size: b.length, ...(kind === "blob" && b.length > INLINE_BLOB ? {} : { bytes: b.slice().buffer as ArrayBuffer }) })));
-  if (!r.ok) fail("quota_exceeded", "the account's space is full");
+  const list = objs.map(([sha, kind, b]) => ({ sha, kind, size: b.length, ...(kind === "blob" && b.length > INLINE_BLOB ? {} : { bytes: b.slice().buffer as ArrayBuffer }) }));
+  let r = await account.accept(list);
+  if (!r.ok) r = await account.accept(list, await migratingRoom(env, who.user));
+  if (!r.ok) await full(account, who);
   const blobs = new Map(objs.map(([s, , b]) => [s, b]));
   await Promise.all(r.put.map((s) => env.OBJECTS.put(blobKey(who.user, s), blobs.get(s)!)));
   if (r.put.length) await account.storedMany(r.put);

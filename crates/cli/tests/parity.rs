@@ -3,24 +3,20 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU32, Ordering};
+use fdl_core::vfs::TestDir;
 
 use fdl_core::model::{Document, RichText};
 use fdl_core::store::Store;
 use serde_json::Value;
 
-static N: AtomicU32 = AtomicU32::new(0);
 
-fn temp(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("quiet-parity-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
-}
+/// `tag` (not made yet) in a folder of its own, removed with what's beside it when it drops.
+fn temp(tag: &str) -> TestDir { TestDir::inside(&format!("quiet-parity-{tag}"), tag) }
 
 /// A fresh library holding `docs` (title, Markdown body).
-fn library(docs: &[(&str, &str)]) -> PathBuf {
+fn library(docs: &[(&str, &str)]) -> TestDir {
     let dir = temp("lib");
-    let mut store = Store::open_at(dir.clone()).unwrap();
+    let mut store = Store::open_at(dir.to_path_buf()).unwrap();
     for (title, md) in docs {
         let blocks = fdl_core::paste::markdown_to_blocks(md, fdl_core::paste::Off { file: true, ..Default::default() });
         store.create_from(&Document { title: RichText::plain(*title), blocks, ..Default::default() }).unwrap();
@@ -59,13 +55,14 @@ fn paths(lib: &Path, args: &[&str]) -> Vec<String> {
 }
 
 /// Top-level folders named as given, in that order, and their `folders.json`.
-fn top_folders(names: &[&str]) -> (Vec<PathBuf>, PathBuf) {
+fn top_folders(names: &[&str]) -> (Vec<PathBuf>, PathBuf, TestDir) {
     let base = temp("tops");
+    std::fs::create_dir_all(&base).unwrap();
     let dirs: Vec<PathBuf> = names.iter().map(|n| { let d = base.join(n); Store::open_at(d.clone()).unwrap(); d }).collect();
     let list = serde_json::json!({ "v": 1, "folders": dirs.iter().enumerate().map(|(i, d)| serde_json::json!({ "key": format!("k{i}"), "path": d })).collect::<Vec<_>>() });
     let file = base.join("folders.json");
     std::fs::write(&file, list.to_string()).unwrap();
-    (dirs, file)
+    (dirs, file, base)
 }
 
 fn tops(file: &Path, args: &[&str]) -> Output {
@@ -80,6 +77,43 @@ fn tops_ok(file: &Path, args: &[&str]) -> String {
 
 /// A folder is renamed, copied, pinned, moved and trashed as a document is; a trailing `/`
 /// says it is the folder; several at once are one commit.
+/// A folder pins as a page does (置顶, its row opening the folder's page), and the pin is the
+/// folder's, not its path's: renamed and moved, it stays pinned (用户群「晚茶与夏」, 2026-12-12).
+#[test]
+fn a_pinned_folder_stays_pinned_through_rename_and_move() {
+    let lib = library(&[("Plan", "Ship it.")]);
+    ok(&lib, &["mkdir", "Work"]);
+    ok(&lib, &["mkdir", "Archive"]);
+    ok(&lib, &["mv", "Plan", "Work"]);
+    ok(&lib, &["pin", "Work/"]);
+    let pinned = |lib: &Path| -> Vec<String> { json(lib, &["ls", "-r"]).as_array().unwrap().iter().filter(|e| e["pinned"] == true).map(|e| e["path"].as_str().unwrap().to_string()).collect() };
+    assert_eq!(pinned(&lib), ["Work"]);
+    ok(&lib, &["rename", "Work/", "Projects"]);
+    assert_eq!(pinned(&lib), ["Projects"]);
+    ok(&lib, &["mv", "Projects/", "Archive"]);
+    assert_eq!(pinned(&lib), ["Archive/Projects"]);
+    // and 置顶 as the app reads it (`fdl_core::pins`) has the folder
+    let mut store = Store::open_at(lib.to_path_buf()).unwrap();
+    let list = store.list();
+    let pins = fdl_core::pins::sorted(list.iter());
+    assert_eq!(pins.iter().map(|e| (e.title.as_str(), e.meta.folder.is_some())).collect::<Vec<_>>(), [("Projects", true)]);
+}
+
+/// `ls --sort title` lists as a folder page sorted by 标题 does: folders first (文件夹优先), then
+/// names as the Finder orders them in Quiet's language, 拼音 in 简体中文 (X 用户反馈 2026-12-12).
+#[test]
+fn ls_by_title_lists_as_the_folder_page() {
+    let lib = library(&[("北京", ""), ("笔记", ""), ("apple", ""), ("周报 10", ""), ("周报 2", ""), ("啊", "")]);
+    for f in ["项目", "阿里巴巴", "Zeta"] { ok(&lib, &["mkdir", f]); }
+    std::fs::write(lib.join(".quiet").join("preferences.json"), r#"{"language":"zh"}"#).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_quiet")).env("QUIET_NO_TELEMETRY", "1").env("QUIET_MD_HOME", &*lib).env("QUIET_MD_OPEN_LOG", lib.with_extension("open.log"))
+        .args(["--library"]).arg(&*lib).args(["--json", "ls", "--sort", "title"]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let got: Vec<&str> = v.as_array().unwrap().iter().filter(|e| e["top"] != true).map(|e| e["path"].as_str().unwrap()).collect();
+    assert_eq!(got, ["阿里巴巴", "项目", "Zeta", "啊.xml", "北京.xml", "笔记.xml", "周报 2.xml", "周报 10.xml", "apple.xml"]);
+}
+
 #[test]
 fn folders_take_what_documents_take() {
     let lib = library(&[("Plan", "Ship it."), ("Notes", "Some.")]);
@@ -132,7 +166,7 @@ fn items_are_placed_among_their_siblings() {
 /// Into another top-level folder: the file goes over with its id, mentions of it keep working.
 #[test]
 fn moving_across_top_level_folders() {
-    let (dirs, file) = top_folders(&["Work", "Home"]);
+    let (dirs, file, _base) = top_folders(&["Work", "Home"]);
     tops_ok(&file, &["new", "Target", "--in", "Work"]);
     tops_ok(&file, &["new", "Source", "--in", "Work", "--md", "see [[Target]]"]);
     tops_ok(&file, &["mkdir", "Box", "--in", "Home"]);
@@ -167,7 +201,7 @@ fn child_pages() {
 /// The sidebar's top-level folders: renamed on disk, put in order.
 #[test]
 fn top_level_folders_rename_and_order() {
-    let (dirs, file) = top_folders(&["Alpha", "Beta"]);
+    let (dirs, file, _base) = top_folders(&["Alpha", "Beta"]);
     let out = tops_ok(&file, &["folders", "rename", "Alpha", "Gamma"]);
     assert!(out.contains("renamed Alpha → Gamma") && dirs[0].with_file_name("Gamma").is_dir() && !dirs[0].exists(), "{out}");
     tops_ok(&file, &["folders", "order", "Beta"]);

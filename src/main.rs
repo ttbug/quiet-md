@@ -31,6 +31,7 @@ mod devtools;
 mod devtools {
     pub static RENDER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub fn scripted() -> bool { crate::selftest::active() }
+    pub fn mark(_: &str) {}
     pub fn start(_: &mut gpui::Window, _: &mut gpui::App) {}
     pub fn opened(_: &mut gpui::Window, _: &mut gpui::App) {}
     pub fn parked(options: gpui::WindowOptions, _: &gpui::App) -> gpui::WindowOptions { options }
@@ -68,6 +69,7 @@ mod input;
 #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
 mod memos;
 mod logging;
+mod crash;
 mod modes;
 mod spelling;
 mod typewriter;
@@ -108,6 +110,8 @@ mod external_link;
 #[cfg(any(windows, target_os = "linux", test))]
 mod single_instance;
 mod tray;
+#[cfg(windows)]
+mod toast;
 mod autostart;
 mod sidebar_drag;
 mod sidebar_drop;
@@ -156,6 +160,8 @@ mod update;
 mod usage;
 #[cfg(target_family = "wasm")]
 mod web;
+#[cfg(target_family = "wasm")]
+mod web_parts;
 #[cfg(target_family = "wasm")]
 mod web_state;
 #[cfg(target_family = "wasm")]
@@ -259,6 +265,9 @@ fn start(existed: bool, scripted: bool, background: bool, opening: impl FnOnce()
     update::init(cx);
     cloud::init(cx);
     usage::init(cx);
+    crash::init(cx);
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    if !scripted { agent_connect::prefetch_panel_web(); }
     devtools::before_windows();
     // Started at login (autostart, #486): no window, only the tray icon or the Dock, unless something
     // needs saying (the library couldn't be made) or there is nowhere else to find it (no tray).
@@ -295,8 +304,11 @@ pub(crate) fn init_app(cx: &mut App) {
     input::bind_keys(cx);
     editor::keymap::bind_keys(cx);
     editor::image::bind_keys(cx);
-    board::bind_keys(cx);
     app::bind_keys(cx);
+    // after the window's keys, which have no context (they match as deep as anything; the later
+    // binding wins a tie): on a board ⌘[ ⌘] are its layers, not 后退 / 前进, ⌘↑ a flowchart node,
+    // not 上层文件夹, ⌘+ ⌘− ⌘0 its zoom, and off the Mac Alt+arrows walk its nodes, not the history
+    board::bind_keys(cx);
     board::bind_late_keys(cx);
     regions::bind_keys(cx);
     settings::load();
@@ -325,6 +337,9 @@ fn cli_args() -> Option<Vec<String>> {
 
 #[cfg(not(target_family = "wasm"))]
 fn main() {
+    // The restart into an update's helper (Windows), started by the copy that quits.
+    #[cfg(windows)]
+    if let Some(rest) = std::env::args_os().nth(1).filter(|a| a == "--update-swap").map(|_| std::env::args_os().skip(2).collect::<Vec<_>>()) { std::process::exit(update::swap_main(&rest)) }
     #[cfg(any(target_os = "macos", windows))]
     if let Some(args) = cli_args() { quiet_cli::main(args) }
     // `--self-test`: runs the built-in release checks in launches of its own.
@@ -371,7 +386,8 @@ fn main() {
     // start-up, which takes longer; `start` waits for them.
     // iOS holds only the account's cloud folders (`cloud::sync_first`): no library of its own, no guides.
     let local = !cloud::sync_first() || fixed;
-    let seed = local && (fixed || !existed) && (!scripted || selftest::active());
+    // FDL_SEED: a script on an empty library starts as a first launch does (tools/harness/sidebar_open.py)
+    let seed = local && (fixed || !existed) && (!scripted || selftest::active() || (cfg!(feature = "devtools") && std::env::var_os("FDL_SEED").is_some()));
     let first = local && !existed && !scripted && !fixed;
     let chinese = seed && settings::prefs().lang() == settings::Lang::Zh;
     let opening = std::thread::spawn(move || {
@@ -430,6 +446,7 @@ fn main() {
     gpui_android::run_with(app, launch);
     #[cfg(not(target_os = "android"))]
     app.run(launch);
+    devtools::mark("ran");
 }
 
 /// This system's GPUI application.

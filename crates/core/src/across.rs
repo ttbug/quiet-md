@@ -409,10 +409,10 @@ mod tests {
     use crate::model::{Block, BlockKind, InlineDocLink, InlineKind, Marks, RichText};
 
     /// A library in a fresh temporary folder, removed on drop.
-    struct Lib(PathBuf);
+    struct Lib(crate::vfs::TestDir);
     impl Lib {
-        fn new(name: &str) -> Self { Lib(crate::vfs::temp_dir().join(format!("fdl-across-{name}-{}", uuid::Uuid::new_v4()))) }
-        fn open(&self) -> Store { Store::open_at(self.0.clone()).unwrap() }
+        fn new(name: &str) -> Self { Lib(crate::vfs::TestDir::new(&format!("fdl-across-{name}"))) }
+        fn open(&self) -> Store { Store::open_at(self.0.to_path_buf()).unwrap() }
         fn read(&self, rel: &str) -> String { crate::vfs::read_to_string(self.0.join(rel)).unwrap() }
     }
     impl Drop for Lib {
@@ -430,7 +430,7 @@ mod tests {
         d.blocks.push(b);
     }
     fn picture(d: &mut Document, src: &Path) {
-        d.blocks.push(Block::new(BlockKind::Image { src_kind: "src".into(), src: src.to_string_lossy().into_owned(), width: None, height: None, caption: None, crop: None }, Default::default()));
+        d.blocks.push(Block::new(BlockKind::Image { src_kind: "src".into(), src: src.to_string_lossy().into_owned(), width: None, height: None, caption: None, crop: None, share: None }, Default::default()));
     }
     fn entry(s: &mut Store, id: &str) -> Option<Entry> { s.list().into_iter().find(|e| e.id == id) }
     fn moving_left(l: &Lib) -> usize { crate::vfs::read_dir(l.0.join(".quiet/moving")).map(|d| d.count()).unwrap_or(0) }

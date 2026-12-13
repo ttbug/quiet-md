@@ -113,11 +113,12 @@ const WINDOWS_TEXT: &[(&str, &str)] = &[
     ("show the file in the Finder,", "show the file in File Explorer,"),
     ("what you see in the Finder is what the sidebar shows.", "what you see in File Explorer is what the sidebar shows."),
     ("you put into the folder in the Finder show up", "you put into the folder in File Explorer show up"),
+    ("a file in its app and a folder in the Finder;", "a file in its app and a folder in File Explorer;"),
     ("a project banner from your Mac.", "a project banner from your computer."),
     ("<h2>Move to another Mac</h2><ol><li>Quit Quiet on the old Mac with", "<h2>Move to another computer</h2><ol><li>Quit Quiet on the old computer with"),
     ("Copy the complete documents folder into Documents on the new Mac.", "Copy the complete documents folder into Documents on the new computer."),
     ("Press a new combination containing Command, Control or Option.", "Press a new combination containing Ctrl or Alt."),
-    ("Hold <code>⌥</code> to do the same for every folder inside.", "Hold <code>Alt</code> to do the same for every folder inside."),
+    ("Hold <code>⌥</code> while clicking the arrow to do the same for every folder inside.", "Hold <code>Alt</code> while clicking the arrow to do the same for every folder inside."),
     // ⌃⌘D is Ctrl+Shift+D there (Ctrl+Alt reads as AltGr, #290); this entry serves the Chinese guides too
     ("<code>⌃ ⌘ D</code>", "<code>Ctrl+Shift+D</code>"),
     ("<code>⌃ ⌘ T</code>", "<code>Alt+Shift+T</code>"),
@@ -141,13 +142,14 @@ const WINDOWS_TEXT_ZH: &[(&str, &str)] = &[
     ("在访达中，也可以用“打开方式 › Quiet”打开。", "在文件资源管理器中，也可以用“打开方式 › Quiet”打开。"),
     ("在访达中显示该文件，", "在文件资源管理器中显示该文件，"),
     ("你在访达里看到的，就是侧栏里显示的。", "你在文件资源管理器里看到的，就是侧栏里显示的。"),
+    ("文件夹在访达里打开；", "文件夹在文件资源管理器里打开；"),
     ("在访达中放进这个文件夹", "在文件资源管理器中放进这个文件夹"),
     ("可以使用 Mac 里的照片、插画或项目横幅。", "可以使用电脑里的照片、插画或项目横幅。"),
     ("<h2>迁移到另一台 Mac</h2><ol><li>在旧 Mac 上按", "<h2>迁移到另一台电脑</h2><ol><li>在旧电脑上按"),
     ("把完整的文档文件夹拷贝到新 Mac 的“文稿”文件夹中。", "把完整的文档文件夹复制到新电脑的“文档”文件夹中。"),
     ("只要“文稿”文件夹在时间机器的备份范围内，它也会一并受到保护。", "只要“文档”文件夹在你的备份范围内，它也会一并受到保护。"),
     ("按下新的组合键，需包含 Command、Control 或 Option。", "按下新的组合键，需包含 Ctrl 或 Alt。"),
-    ("按住 <code>⌥</code> 点击，可以一并展开或收起里面的所有文件夹。", "按住 <code>Alt</code> 点击，可以一并展开或收起里面的所有文件夹。"),
+    ("按住 <code>⌥</code> 点击箭头，可以一并展开或收起里面的所有文件夹。", "按住 <code>Alt</code> 点击箭头，可以一并展开或收起里面的所有文件夹。"),
     ("按 <code>⌘ ↑</code>（前往 › 上层文件夹）回到文档所在的文件夹，在文件夹页里按就回到上一层，和访达一样；在文档里打字时，<code>⌘ ↑</code> 仍是移到文首。",
      "按 <code>Alt+↑</code>（前往 › 上层文件夹）回到文档所在的文件夹，在文件夹页里按就回到上一层，和文件资源管理器一样。"),
     ("<code>⌘ ↑</code></p></td><td><p>上层文件夹", "<code>Alt+↑</code></p></td><td><p>上层文件夹"),
@@ -247,8 +249,24 @@ fn seed(root: &Path, chinese: bool) -> anyhow::Result<()> {
         if !dest.fs_exists() { fs::rename(pending.join(&name), dest)?; }
     }
     fs::remove_dir_all(pending)?;
+    FRESH.lock().unwrap_or_else(|e| e.into_inner()).push(root.to_path_buf());
     Ok(())
 }
+
+/// Libraries the guides just went into, until a window has unfolded their folders (`fresh`).
+static FRESH: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// The libraries seeded since the last look, taken: a first launch shows the guides' folders
+/// open (the maintainer's call, 2026-12-12: more to see on the first look), once; after that they
+/// are folded and unfolded as any folder, and nothing else opens by itself.
+pub(crate) fn fresh() -> Vec<std::path::PathBuf> {
+    let mut f = FRESH.lock().unwrap_or_else(|e| e.into_inner());
+    if f.is_empty() { return vec![] }
+    std::mem::take(&mut *f)
+}
+
+/// A seeded library no window had listed yet goes back, for the next look.
+pub(crate) fn keep_fresh(root: std::path::PathBuf) { FRESH.lock().unwrap_or_else(|e| e.into_inner()).push(root) }
 
 #[cfg(test)]
 mod tests {
@@ -272,7 +290,7 @@ mod tests {
     #[test]
     fn only_the_guides_as_seeded_are_pristine() {
         for chinese in [false, true] {
-            let root = fdl_core::vfs::temp_dir().join(format!("qmd-pristine-{}", uuid::Uuid::new_v4()));
+            let root = fdl_core::vfs::TestDir::new("qmd-pristine");
             super::initialize(&root, chinese).unwrap();
             assert!(super::pristine(&root), "seeded");
             // The app's caches don't count.
@@ -297,7 +315,7 @@ mod tests {
             assert!(!super::pristine(&root), "trash");
             fdl_core::vfs::remove_dir_all(&root).unwrap();
         }
-        let empty = fdl_core::vfs::temp_dir().join(format!("qmd-pristine-{}", uuid::Uuid::new_v4()));
+        let empty = fdl_core::vfs::TestDir::new("qmd-pristine");
         fdl_core::vfs::create_dir_all(&empty).unwrap();
         assert!(!super::pristine(&empty), "an empty folder isn't the guides");
         fdl_core::vfs::remove_dir_all(&empty).unwrap();
@@ -305,7 +323,7 @@ mod tests {
 
     #[test]
     fn existing_library_is_never_reseeded() {
-        let root = fdl_core::vfs::temp_dir().join(format!("qmd-guides-{}", uuid::Uuid::new_v4()));
+        let root = fdl_core::vfs::TestDir::new("qmd-guides");
         super::initialize(&root, false).unwrap();
         let all = docs(&root);
         let first = all[0].clone();
@@ -347,14 +365,14 @@ mod tests {
     }
 
     fn seeded_library_opens(chinese: bool) {
-        let root = fdl_core::vfs::temp_dir().join(format!("qmd-guides-open-{}", uuid::Uuid::new_v4()));
+        let root = fdl_core::vfs::TestDir::new("qmd-guides-open");
         super::seed(&root, chinese).unwrap();
         let quiet = root.join(crate::store::INTERNAL);
         let me = crate::store::device().id;
         assert_eq!(fdl_core::vfs::read_dir(quiet.join("meta")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>(), std::slice::from_ref(&me));
         let shared = || (tree(&quiet.join("meta")), fdl_core::vfs::read(quiet.join("format.json")).unwrap());
         let before = shared();
-        let mut store = crate::store::Store::open_at(root.clone()).unwrap();
+        let mut store = crate::store::Store::open_at(root.to_path_buf()).unwrap();
         let list = store.list();
         assert!(store.warnings.is_empty(), "{:?}", store.warnings);
         // This computer's caches (`.quiet/local/`) aside.
@@ -466,8 +484,8 @@ mod tests {
     /// Copies launched together on a new library: one seeds it, none fails.
     #[test]
     fn simultaneous_first_launches() {
-        let root = fdl_core::vfs::temp_dir().join(format!("fdl-guides-{}", uuid::Uuid::new_v4()));
-        let runs: Vec<_> = (0..4).map(|_| { let root = root.clone(); std::thread::spawn(move || super::initialize(&root, false)) }).collect();
+        let root = fdl_core::vfs::TestDir::new("fdl-guides");
+        let runs: Vec<_> = (0..4).map(|_| { let root = root.to_path_buf(); std::thread::spawn(move || super::initialize(&root, false)) }).collect();
         for r in runs { r.join().unwrap().unwrap(); }
         let count = super::FILES.iter().filter(|(n, _)| super::is_doc(n)).count();
         assert!(count > 0);

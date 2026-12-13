@@ -365,7 +365,7 @@ fn thumb_block_in(b: &crate::model::Block, depth: usize, ink: Option<Hsla>, quot
         }
         BlockKind::Code { lang, caption, wrap, .. } => {
             node = node.rounded(px(bs::RADIUS * s)).border(px(s)).border_color(Theme::line_border()).bg(bs::code_surface()).font_family(theme::MONO_FONT)
-                .child(div().h(px(bs::CODE_HEADER * s)).pl(px(28. * s)).pr(px(8. * s)).rounded_t(px((bs::RADIUS - 1.) * s)).bg(bs::code_header()).flex().items_center().font_family(theme::ui_family()).text_size(px(13. * s)).text_color(Theme::text_caption()).child(caption.clone().unwrap_or_else(|| crate::settings::text("代码块").into())));
+                .child(div().h(px(bs::CODE_HEADER * s)).pl(px(28. * s)).pr(px(8. * s)).rounded_t(px((bs::RADIUS - 1.) * s)).bg(bs::code_header()).flex().items_center().font_family(theme::ui_family()).text_size(px(13. * s)).text_color(Theme::text_caption()).child(crate::editor::code_name(caption.as_deref(), lang)));
             let spans = crate::highlight::spans(lang, &b.text.text);
             let mut body = div().pt(px(14. * s)).pb(px(18. * s)).pr(px(20. * s)).flex().flex_col();
             let mut off = 0;
@@ -476,6 +476,8 @@ impl SortDir {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageSort { Manual, Visited, Modified, Created, Title, Kind }
+/// The orders as every 排序 menu lists them (显示, the sidebar's, 仅此文件夹 without 手动排序).
+pub(crate) const SORTS: [PageSort; 6] = [PageSort::Manual, PageSort::Title, PageSort::Created, PageSort::Modified, PageSort::Visited, PageSort::Kind];
 impl PageSort {
     fn key(self) -> &'static str { match self { Self::Manual => "manual", Self::Visited => "visited", Self::Modified => "modified", Self::Created => "created", Self::Title => "title", Self::Kind => "kind" } }
     fn of(key: &str) -> Self { match key { "manual" => Self::Manual, "modified" => Self::Modified, "created" => Self::Created, "title" => Self::Title, "kind" => Self::Kind, "visited" => Self::Visited, _ => Self::Manual } }
@@ -553,8 +555,6 @@ pub(crate) fn view_sort_sub() -> SortSubSet {
 
 pub struct FolderPage {
     pub grid: bool,
-    /// A phone's own choice: its pages are cards, two to a row, unless a list is asked for there.
-    pub phone_list: bool,
     /// The list's time columns turned off (#536: a list of titles alone).
     pub hidden_cols: Vec<Col>,
     /// A phone's cards: a preview not built yet is queued here and built between frames
@@ -608,7 +608,6 @@ impl Default for FolderPage {
     fn default() -> Self {
         FolderPage {
             grid: true,
-            phone_list: false,
             hidden_cols: vec![],
             thumb_queue: Default::default(),
             thumb_deferred: Default::default(),
@@ -623,7 +622,8 @@ impl Default for FolderPage {
             // Manual: the sidebar's order (`Meta::place`), so both lists read the same.
             sort: PageSort::Manual,
             sort_dir: SortDir::Desc,
-            folders_first: false,
+            // 文件夹优先 by default, as Windows lists them; `load_page_view` reads what was saved.
+            folders_first: true,
             overrides: Default::default(),
             saved_sorts: Default::default(),
             sort_sub: false,
@@ -756,28 +756,32 @@ pub(crate) struct Order {
 
 impl Order {
     pub(crate) fn cmp(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
-        // 多个顶层文件夹: their rows keep folders.json's order; only what is in a top-level folder is sorted.
-        let row = |e: &Entry| crate::shared_store::top_of_row(&e.id).is_some();
-        if row(a) || row(b) {
-            return row(b).cmp(&row(a)).then_with(|| (a.meta.place(), &a.id).cmp(&(b.meta.place(), &b.id)));
-        }
+        // 手动排序: every row keeps the hand order on disk, top-level folders' rows included
+        // (`folders.json`'s order, which a drag rewrites).
         if self.field == PageSort::Manual {
             return (a.meta.place(), &a.id).cmp(&(b.meta.place(), &b.id));
         }
-        let asc = |o: std::cmp::Ordering| if self.dir == SortDir::Asc { o } else { o.reverse() };
+        // 降序 is 升序 turned over whole, ties included (the Finder, Explorer): equal values keep the
+        // hand order going up and reverse it coming down, so a switch of direction always shows.
         let order = match self.field {
             // As the Finder lists names: `第2章` before `第10章`, `apple` beside `Apple`.
-            PageSort::Title => asc(fdl_core::natural::cmp(&a.title, &b.title)),
-            PageSort::Visited => asc(visited(a).cmp(&visited(b))),
-            PageSort::Modified => asc(a.meta.modified.cmp(&b.meta.modified)),
-            PageSort::Created => asc(a.meta.created.cmp(&b.meta.created)),
-            PageSort::Kind => asc(kind_class(a).cmp(&kind_class(b)).then_with(|| fdl_core::natural::cmp(&a.title, &b.title))),
+            PageSort::Title => fdl_core::natural::cmp(&a.title, &b.title),
+            PageSort::Visited => visited(a).cmp(&visited(b)),
+            PageSort::Modified => a.meta.modified.cmp(&b.meta.modified),
+            PageSort::Created => a.meta.created.cmp(&b.meta.created),
+            PageSort::Kind => kind_class(a).cmp(&kind_class(b)).then_with(|| fdl_core::natural::cmp(&a.title, &b.title)),
             PageSort::Manual => std::cmp::Ordering::Equal,
-        };
+        }.then_with(|| a.meta.place().cmp(&b.meta.place())).then_with(|| a.id.cmp(&b.id));
+        let order = if self.dir == SortDir::Asc { order } else { order.reverse() };
+        // 文件夹优先 holds in either direction.
         let group = if self.folders_first { b.meta.folder.is_some().cmp(&a.meta.folder.is_some()) } else { std::cmp::Ordering::Equal };
-        group.then(order).then_with(|| a.meta.place().cmp(&b.meta.place())).then_with(|| a.id.cmp(&b.id))
+        group.then(order)
     }
 }
+
+/// Folders never given a view open as cards unless a list was picked: one choice for both
+/// layouts, a phone's old one (`page_phone_list`, before 0.2.11) when the wide layout kept none.
+pub(crate) fn grid_of(s: &crate::store::Settings) -> bool { !(s.page_list || s.page_phone_list) }
 
 /// 按类型: folders, documents, Markdown, 画板, then 数据表. Names order equals kinds.
 fn kind_class(e: &Entry) -> u8 {
@@ -820,6 +824,9 @@ fn shared_level(rows: &std::sync::Arc<Vec<Entry>>, parent: Option<&str>, order: 
 
 /// Bumps whenever `HELD` changes, so the cached orders (`Level`, the sidebar's rows) are redone.
 pub(crate) fn held_generation() -> u64 { HELD.with_borrow(|h| h.0) }
+
+/// Names sort another way (the interface language changed, `fdl_core::natural`): the cached orders are redone.
+pub(crate) fn names_resorted() { HELD.with_borrow_mut(|h| h.0 += 1) }
 
 /// `e` sorts by the visit it has now until released; one held already keeps the first.
 pub(crate) fn hold(e: &Entry) {
@@ -977,11 +984,14 @@ impl Workspace {
     /// is `open`. Off under 手动排序, which uses no folder's own sort.
     pub(crate) fn folder_sort_row(&self, id: &'static str, label: &'static str, open: bool, set: SortSubSet, cx: &mut Context<Self>) -> MenuItem {
         let manual = self.folder_page.sort == PageSort::Manual;
-        let (hover, key) = (set.clone(), set);
+        let (hover, key, click) = (set.clone(), set.clone(), set);
         MenuItem::new(id).icon("sort-down").label(label).submenu(true).open(open && !manual).disabled(manual)
             .child(canvas(|b, _, _| SORT_ROW.with(|r| r.set(Some(b))), |_, _, _, _| {}).absolute().inset_0())
             .on_hover(crate::design::sub_hover(cx.listener(move |w, on: &bool, _, cx| { if *on && hover(w, true) { cx.notify(); } })))
             .opens(crate::docmenu::on_ws(cx, move |w, cx| { key(w, true); cx.notify(); }))
+            // A click opens it too (Radix's sub-trigger), which is all a finger has: a tap leaves no
+            // pointer resting on the row for the hover to open it (a phone's 显示 › 仅此文件夹 never did).
+            .on_click(cx.listener(move |w, _, _, cx| { if !manual { click(w, true); cx.notify(); } }))
     }
 
     /// For the menu holding the 排序 row: the pointer on any other row shuts its submenu (Radix),
@@ -1000,9 +1010,15 @@ impl Workspace {
         let row = SORT_ROW.with(|r| r.get()).filter(|_| open && self.folder_page.sort != PageSort::Manual);
         let Some(row) = row else { SORT_SUB.with(|s| s.set(None)); return None };
         let pad = px(crate::design::menu::PAD);
-        // the menu's span across, its top a row's padding above this one: the first row levels with it
-        let span = Bounds::new(point(row.left() - pad, row.top() - pad), size(row.size.width + pad * 2., px(0.)));
         let own = self.folder_page.own_sort(folder);
+        // the menu's span across, its top a row's padding above this one: the first row levels with it;
+        // lifted as far as it would reach under a phone's home indicator (the window only snaps a menu
+        // back that runs off its edge, not one that stops in the safe area)
+        use crate::design::menu::{PAD, ROW_H, SEP_H};
+        let h = 2. * PAD + if own.is_some() { 8. * ROW_H + 2. * SEP_H } else { 6. * ROW_H + SEP_H };
+        let top = row.top() - pad;
+        let top = top - px((h - crate::design::room(point(row.left(), top), Anchor::TopLeft)).max(0.));
+        let span = Bounds::new(point(row.left() - pad, top), size(row.size.width + pad * 2., px(0.)));
         let follow = folder.to_string();
         let mut sub = Popover::new("folder-sort-sub").menu().submenu().w(px(crate::design::menu_w::SM))
             .keyboard(crate::docmenu::on_ws(cx, move |w, cx| { set(w, false); cx.notify(); }))
@@ -1010,7 +1026,7 @@ impl Workspace {
             .child(MenuItem::new("folder-sort-follow").label(crate::settings::tr("跟随全局", "Follow global")).checked(own.is_none())
                 .on_click(cx.listener(move |w, _, _, cx| w.set_folder_sort(&follow, None, cx))))
             .child(MenuSeparator::new());
-        for (index, field) in [PageSort::Visited, PageSort::Modified, PageSort::Created, PageSort::Title, PageSort::Kind].into_iter().enumerate() {
+        for (index, field) in SORTS[1..].iter().copied().enumerate() {
             let f = folder.to_string();
             sub = sub.child(MenuItem::new(SharedString::from(format!("folder-sort-{index}"))).label(crate::settings::label(field.label()))
                 .checked(own.is_some_and(|s| s.field == field))
@@ -1033,7 +1049,7 @@ impl Workspace {
     /// Pick a sort field. Picking the current one flips 升序 / 降序; picking
     /// 手动排序 freezes the order shown right now, so later edits cannot
     /// reshuffle it.
-    fn sort_by(&mut self, field: PageSort, cx: &mut Context<Self>) {
+    pub(crate) fn sort_by(&mut self, field: PageSort, cx: &mut Context<Self>) {
         if field == PageSort::Manual {
             if self.folder_page.sort != PageSort::Manual && !self.prepare_manual_order(true, cx) { return; }
             self.folder_page.sort = PageSort::Manual;
@@ -1186,10 +1202,10 @@ impl Workspace {
     /// The grid's scroll position (a carried card scrolls it).
     pub(crate) fn page_grid_scroll(&self) -> ScrollHandle { self.folder_page.folder_grid_scroll.0.borrow().base_handle.clone() }
 
-    /// Folder pages as cards: the desktop's choice, or a phone's own (its pages are
-    /// cards unless a list is asked for, `phone.rs`; 批量管理 there keeps the cards it had).
+    /// Folder pages as cards: the desktop's choice, or on a phone the folder's view as near as
+    /// a phone shows it (`phone_list`; 批量管理 there keeps the cards it had).
     pub(crate) fn shows_grid(&self, window: &Window) -> bool {
-        if crate::theme::compact(f32::from(window.viewport_size().width)) { !self.folder_page.phone_list || self.batch.is_some() } else { self.folder_page.grid }
+        if crate::theme::compact(f32::from(window.viewport_size().width)) { !self.phone_list() || self.batch.is_some() } else { self.folder_page.grid }
     }
 
     fn open_row_menu(&mut self, id: &str, key: &str, cx: &mut Context<Self>) {
@@ -1232,10 +1248,9 @@ impl Workspace {
 
     pub(crate) fn load_page_view(&mut self) {
         let s = self.store.settings();
-        self.folder_page.grid = !s.page_list;
-        self.folder_page.phone_list = s.page_phone_list;
+        self.folder_page.grid = grid_of(&s);
         self.folder_page.hidden_cols = COLS.into_iter().filter(|c| s.page_hidden_cols.iter().any(|k| k == c.key())).collect();
-        self.folder_page.folders_first = s.page_folders_first;
+        self.folder_page.folders_first = s.page_folders_first.unwrap_or(true);
         // Never set: 手动排序, the sidebar's own order; one picked stays as it was saved.
         self.folder_page.sort = s.page_sort.as_deref().map(PageSort::of).unwrap_or(PageSort::Manual);
         release_visits(None);
@@ -1249,8 +1264,8 @@ impl Workspace {
 
     pub(crate) fn save_page_view(&mut self) {
         let mut s = self.store.settings();
-        s.page_folders_first = self.folder_page.folders_first;
-        s.page_phone_list = self.folder_page.phone_list;
+        s.page_folders_first = Some(self.folder_page.folders_first);
+        s.page_phone_list = false;
         s.page_hidden_cols = self.folder_page.hidden_cols.iter().map(|c| c.key().to_string()).collect();
         (s.page_list, s.page_sort) = (!self.folder_page.grid, Some(self.folder_page.sort.key().to_string()));
         s.page_sort_dir = Some(self.folder_page.sort_dir.key().to_string());
@@ -1531,7 +1546,7 @@ impl Workspace {
             return out;
         }
         let place = |pos: Point<Pixels>, corner: Anchor, menu: Popover| {
-            deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(px(8.)).child(menu.fit(crate::design::room(pos, corner)))).with_priority(2).into_any_element()
+            deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu.fit(crate::design::room(pos, corner)))).with_priority(2).into_any_element()
         };
         if self.folder_page.view_menu && let Some(b) = self.folder_page.anchor("page-view") {
             let (pos, corner) = crate::design::hang(b, crate::design::Align::End, None);
@@ -1683,11 +1698,12 @@ mod sort_tests {
     }
 
     #[test]
-    fn equal_values_keep_the_hand_order() {
-        // Same modification time: the hand order decides, in either direction.
+    fn equal_values_keep_the_hand_order_reversed_going_down() {
+        // Same modification time: the hand order going up, reversed coming down (降序 turns 升序
+        // over whole, as the Finder does, so switching direction always shows).
         let mut v = vec![page("a", "A", 10, 10, 2, false), page("b", "B", 10, 10, 1, false)];
         sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["b", "a"]);
+        assert_eq!(ids(&v), ["a", "b"]);
         sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Asc, folders_first: false });
         assert_eq!(ids(&v), ["b", "a"]);
         // Title has no eponymous column, but sorts the same way.
@@ -1708,21 +1724,46 @@ mod sort_tests {
         assert_eq!(ids(&v), ["d", "f"]);
     }
 
+    /// 0.2.9 and before wrote `home_folders_first: false` on every save; that is not a choice,
+    /// and 文件夹优先 is on after the update (0.2.10 read it as turned off, mixing everyone's lists).
     #[test]
-    fn top_rows_keep_their_order() {
-        // 多个顶层文件夹: the rows stay in folders.json's order (`top_order`) whatever the sort.
-        let row = |key: &str, title: &str, at: u64| {
-            let mut e = page(&crate::shared_store::top_row(key), title, 0, 0, 0, true);
+    fn folders_first_is_on_after_updating_from_before_its_default() {
+        let old: crate::store::Settings = serde_json::from_str(r#"{"home_sort":"title","home_folders_first":false}"#).unwrap();
+        assert_eq!(old.page_folders_first, None);
+        let off: crate::store::Settings = serde_json::from_str(r#"{"folders_first":false}"#).unwrap();
+        assert_eq!(off.page_folders_first, Some(false));
+        assert!(serde_json::to_string(&crate::store::Settings { page_folders_first: Some(true), ..Default::default() }).unwrap().contains(r#""folders_first":true"#));
+    }
+
+    #[test]
+    fn top_rows_sort_with_the_rest_of_the_root() {
+        // 多个顶层文件夹: their rows are rows of the root like any other and sort by the order
+        // picked; 手动排序 alone keeps folders.json's order (`top_order`). Their times come from
+        // what is in them (`with_top_rows`; a_top_row_carries_the_times_of_what_is_in_it), here 0.
+        let row = |key: &str, title: &str, at: u64, modified: u64| {
+            let mut e = page(&crate::shared_store::top_row(key), title, modified, 0, 0, true);
             (e.meta.parent, e.meta.top_order) = (None, Some(at));
             e
         };
-        let mut v = vec![row("b", "Alpha", 2), row("a", "Zulu", 1), page("x", "Middle", 5, 5, 0, false)];
-        for field in [PageSort::Title, PageSort::Kind, PageSort::Modified, PageSort::Manual] {
-            for dir in [SortDir::Asc, SortDir::Desc] {
-                sort_entries(&mut v, Order { field, dir, folders_first: false });
-                assert_eq!(ids(&v), ["top:a", "top:b", "x"]);
-            }
-        }
+        let mut v = vec![row("b", "Alpha", 2, 0), row("a", "Zulu", 1, 0), page("x", "Middle", 5, 5, 0, false)];
+        // 手动排序: nothing placed by hand comes first, then folders.json's order.
+        sort_entries(&mut v, Order { field: PageSort::Manual, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(ids(&v), ["x", "top:a", "top:b"]);
+        // 标题: the rows' names order them among the loose document.
+        sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(ids(&v), ["top:b", "x", "top:a"], "Alpha, Middle, Zulu");
+        sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(ids(&v), ["top:a", "x", "top:b"]);
+        // 最近修改时间, no row carrying one yet: x (5) first, the two rows tie at 0 and take
+        // folders.json's order turned over, as 降序 turns everything over.
+        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(ids(&v), ["x", "top:b", "top:a"]);
+        // 最近修改时间, with times in them: each row sorts among the others by the time it carries.
+        for (id, t) in [("top:b", 30), ("top:a", 9)] { v.iter_mut().find(|e| e.id == id).unwrap().meta.modified = t; }
+        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(ids(&v), ["top:b", "top:a", "x"], "30, 9, 5");
+        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(ids(&v), ["x", "top:a", "top:b"], "5, 9, 30");
     }
 
     /// An entry with a real parent (the `page` helper puts everyone in `p`).
@@ -1750,6 +1791,8 @@ mod sort_tests {
         let mut fp = FolderPage::default();
         fp.sort = PageSort::Title;
         fp.sort_dir = SortDir::Desc;
+        // These read the orders themselves, so they leave 文件夹优先 off whatever the default is.
+        fp.folders_first = false;
         fp.set_override("a", Some(SortSpec { field: PageSort::Created, dir: SortDir::Asc }));
         fp.set_override("b", Some(SortSpec { field: PageSort::Kind, dir: SortDir::Desc }));
         (entries, fp)
@@ -1805,6 +1848,10 @@ mod sort_tests {
         assert_eq!(parse_folder_sorts(&s.folder_sorts), *fp.overrides, "every field and direction comes back");
         // Older settings (no `folder_sorts`) load as none; an unknown field or folder id is ignored.
         let old: Settings = serde_json::from_str(r#"{"home_sort":"title","home_sort_dir":"desc"}"#).unwrap();
+        // One view for both layouts: the wide layout's list, else a phone's old one, else cards.
+        for (json, grid) in [(r#"{}"#, true), (r#"{"home_list":true}"#, false), (r#"{"page_phone_list":true}"#, false), (r#"{"home_list":true,"page_phone_list":true}"#, false)] {
+            assert_eq!(super::grid_of(&serde_json::from_str(json).unwrap()), grid, "{json}");
+        }
         assert!(old.folder_sorts.is_empty());
         let mut junk = Settings::default();
         junk.folder_sorts.insert("gone".into(), FolderSort { sort: Some("title".into()), dir: Some("asc".into()) });

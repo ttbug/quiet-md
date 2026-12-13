@@ -295,6 +295,7 @@ pub fn bind_keys(cx: &mut App) {
 /// (重试 / 放弃修改) and quits afterwards. Call it outside any window update
 /// (`cx.defer`): a window on the update stack cannot be asked to save.
 pub fn quit(cx: &mut App) {
+    crate::devtools::mark("quit");
     let ready = cx
         .windows()
         .into_iter()
@@ -303,6 +304,7 @@ pub fn quit(cx: &mut App) {
         .fold(true, |ready, saved| ready & saved);
     if ready {
         crate::usage::quitting();
+        crate::devtools::mark("quitting");
         cx.quit();
     }
 }
@@ -652,14 +654,28 @@ pub struct Workspace {
 }
 
 
-/// A macOS notification (only logged when scripted).
-pub(crate) fn notify_system(title: &str, body: &str) {
-    if crate::devtools::scripted() || cfg!(target_family = "wasm") {
+/// The system's notification (only logged when scripted): macOS's through osascript, a toast on
+/// Windows (toast.rs), the desktop's on Linux (GPUI's, over D-Bus). Until 0.2.11 only macOS had one:
+/// elsewhere 日期提醒 came due without a word.
+pub(crate) fn notify_system(title: &str, body: &str, cx: &mut App) {
+    if crate::devtools::scripted() || cfg!(any(target_family = "wasm", target_os = "ios", target_os = "android")) {
         return eprintln!("notification: {title} / {body}");
     }
-    let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("display notification \"{}\" with title \"{}\"", q(body), q(title));
-    std::thread::spawn(move || std::process::Command::new("osascript").arg("-e").arg(script).status());
+    crate::logging::write(&format!("notification: {title}"));
+    #[cfg(target_os = "macos")]
+    {
+        let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("display notification \"{}\" with title \"{}\"", q(body), q(title));
+        std::thread::spawn(move || std::process::Command::new("osascript").arg("-e").arg(script).status());
+    }
+    #[cfg(windows)]
+    if let Err(e) = crate::toast::show(title, body) {
+        crate::logging::write(&format!("toast: {e}"));
+        crate::tray::notify(title, body, cx);
+    }
+    #[cfg(target_os = "linux")]
+    cx.show_system_notification(gpui::SystemNotification { tag: format!("reminder-{title}-{body}").into(), title: title.to_string().into(), body: body.to_string().into(), actions: vec![] });
+    let _ = cx;
 }
 
 impl Workspace {
@@ -755,7 +771,9 @@ impl Workspace {
             // else the nearest thing around it, else the window's own keys (`sidebar_keys`).
             cx.on_focus_lost(window, |this, window, cx| if !crate::design::focus::restore(window, cx) {
                 let f = window.focus_lost_restore_target(cx).unwrap_or_else(|| this.focus.clone());
-                window.focus(&f, cx);
+                // (the image viewer closed over a note read without the keyboard: not the note)
+                let quiet = this.editor.as_ref().is_some_and(|e| e.read(cx).focus == f && e.read(cx).quiet_blur());
+                window.focus(if quiet { &this.focus } else { &f }, cx);
             }),
             // The system switched between light and dark (or the app's own look changed).
             cx.observe_window_appearance(window, |this, _, cx| if crate::settings::sync_dark(cx) { crate::settings::refresh_all(this, cx); }),
@@ -764,6 +782,7 @@ impl Workspace {
                 #[cfg(not(target_family = "wasm"))]
                 crate::cloud::e2ee::FRONT.store(window.is_window_active(), std::sync::atomic::Ordering::Relaxed);
                 if window.is_window_active() {
+                    crate::settings::reread(this, cx);
                     if let Some(id) = &this.current { crate::quick_note::used(id, cx); }
                     // Several windows share one top-level folder in front: the one coming forward
                     // puts its own back (its pasted images, its look).
@@ -805,7 +824,7 @@ impl Workspace {
             // go through `save_before` and ask when the save fails.
             cx.on_app_quit(|this, cx| {
                 crate::quick_note::persist(cx);
-                this.flush_view_state();
+                this.remember_scrolls(cx); this.flush_view_state(); this.save_tabs();
                 // A rename or move still on its way is made before the app goes.
                 if !this.store.file_task_busy() { this.settle_tree_writes(cx); }
                 if !this.store.file_task_busy() && !this.flush(cx) && let Some(ed) = &this.editor
@@ -821,7 +840,7 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             crate::quick_note::persist(cx);
             this.update(cx, |w, cx| {
-                w.cancel_shortcut_recording(cx); w.flush_view_state();
+                w.cancel_shortcut_recording(cx); w.remember_scrolls(cx); w.flush_view_state();
                 let saved = w.save_before(cx, |w, window, cx| { w.drop_blank_quick_note(cx); w.forget_on_close(window, cx); window.remove_window() });
                 if saved { w.drop_blank_quick_note(cx); w.forget_on_close(window, cx); }
                 saved
@@ -1136,6 +1155,23 @@ impl Workspace {
             }
         }
         self.sync_note_rows();
+        self.open_fresh_guides();
+    }
+
+    /// The guides just put into a new library (`guides::fresh`): their folders, and the library's
+    /// own row, open the first time they are listed.
+    fn open_fresh_guides(&mut self) {
+        // the same folder however written (/var and /private/var); a browser's paths are only ever its own
+        #[cfg(not(target_family = "wasm"))]
+        let same = |a: &std::path::Path, b: &std::path::Path| a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b);
+        #[cfg(target_family = "wasm")]
+        let same = |a: &std::path::Path, b: &std::path::Path| a == b;
+        for root in crate::guides::fresh() {
+            let key = self.store.shown_tops().into_iter().find(|t| same(&t.2, &root)).map(|t| t.0);
+            let parents: Vec<String> = key.map(|k| self.entries.iter().filter(|e| e.top == k).filter_map(|e| e.meta.parent.clone()).collect()).unwrap_or_default();
+            if parents.is_empty() { crate::guides::keep_fresh(root); continue }
+            self.expanded.extend(parents);
+        }
     }
 
     pub fn query(&self, cx: &App) -> String {
@@ -1462,17 +1498,17 @@ impl Workspace {
     /// ⌘W: the window goes once its note is saved (an empty 快速笔记 to the 回收站 first).
     pub(crate) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::quick_note::persist(cx);
-        self.save_tabs();
         if self.save_before(cx, |w, window, cx| { w.drop_blank_quick_note(cx); w.forget_on_close(window, cx); window.remove_window() }) { self.drop_blank_quick_note(cx); self.forget_on_close(window, cx); window.remove_window(); }
     }
 
-    /// The window is going, saved: the text of its page as last read or written (kept to tell
-    /// this app's writes from another program's) goes too, unless another window shows the
-    /// page, as when a page is left. A window closed on a 100 MB file kept its 100 MB.
+    /// The window is going, saved: its tabs are written down before the layout is cleared, and the
+    /// text of its page as last read or written (kept to tell this app's writes from another
+    /// program's) goes too, unless another window shows the page, as when a page is left. A window
+    /// closed on a 100 MB file kept its 100 MB.
     fn forget_on_close(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.save_tabs();
         // the tabs behind go first, so they don't count as other views of their pages (tabs.rs)
-        let parked = self.tabs.parked_pages();
-        self.tabs = Default::default();
+        let parked = self.tabs.close();
         if !self.unsaved && let Some(id) = self.current.clone() && self.document_peers(&id, window, cx).is_empty() { self.store.forget_loaded(&id); }
         for id in parked { if self.document_peers(&id, window, cx).is_empty() { self.store.forget_loaded(&id); } }
     }
@@ -1823,6 +1859,13 @@ impl Workspace {
         let top = editor.read(cx).scroll_top();
         self.store.remember_scroll(&id, top);
         self.schedule_view_state(cx);
+    }
+
+    /// 阅读位置 as the app quits or the window closes, with no page left first (#680): the page in
+    /// front's, and the tabs' behind it (a split's other pane scrolls without coming forward).
+    fn remember_scrolls(&mut self, cx: &mut Context<Self>) {
+        for (id, ed) in self.parked_pages_open() { self.store.remember_scroll(&id, ed.read(cx).scroll_top()); }
+        self.remember_scroll(cx);
     }
 
     /// 最近打开 and 阅读位置 go to disk once documents stop changing for a
@@ -2215,7 +2258,7 @@ impl Workspace {
             // A folder with a 正文 is mentioned as that document (#357).
             .filter(|(e, twin)| e.note.is_none() && !**twin)
             .map(|(e, _)| e)
-            .map(|e| crate::editor::links::DocRef { id: e.id.clone(), title: e.title.clone(), icon: e.icon.clone(), folder: e.meta.folder.is_some(), glyph: e.meta.named_by_file().then(|| crate::search::file_glyph(&e.meta)), modified: e.meta.modified, opened: e.meta.opened, aliases: e.aliases.clone() })
+            .map(|e| crate::editor::links::DocRef { id: e.id.clone(), title: e.title.clone(), icon: e.icon.clone(), folder: e.meta.folder.is_some(), glyph: e.meta.named_by_file().then(|| crate::search::file_glyph(&e.meta)), modified: e.meta.modified, opened: e.meta.opened, aliases: e.aliases.clone(), path: crate::entries::path_line(&self.entries.folder_path(&e.id)), top: crate::shared_store::top_of_row(&e.id).is_some() || (e.meta.parent.is_none() && e.meta.folder.is_some()) })
             .collect();
         let backlinks = self
             .entries
@@ -2623,6 +2666,7 @@ impl Render for Workspace {
         // No page picked: the default folder's page (iOS: the top-level folder read in last, `start_top`);
         // with no folder open, the empty state. There is no page above the top-level folders.
         self.settle_default(cx);
+        self.note_shown(cx);
         crate::design::menu::set_viewport(window);
         self.sync_note_rows();
         self.phone_tick(window);
@@ -2725,7 +2769,7 @@ impl Render for Workspace {
         let assets_page = self.render_assets_page(window, cx);
         let email_login = self.render_email_login(window, cx);
         let e2ee_recover = self.render_e2ee_recover(window, cx);
-        let history = self.render_history(cx);
+        let history = self.render_history(window, cx);
         // The mouse's back / forward side buttons (and on a Mac the system's swipe between pages,
         // which GPUI reports as the same buttons): the same 后退 / 前进 as the 前往 menu and ⌘[ / ⌘].
         // A window listener rather than a mouse handler on the root, whose `is_hovered` a child over
@@ -3082,6 +3126,7 @@ impl Render for Workspace {
             .children(crumb_menu)
             .children(forced_update)
             .children(toast)
+            .children(crate::ui::resize_edges(window))
             .children(crate::devtools::frame_probe())
             .into_any_element()
     }
