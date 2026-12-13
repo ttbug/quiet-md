@@ -536,12 +536,14 @@ pub struct Typing {
     pub auto_pair: bool,
     /// Straight quotes typed become curly ones, `--` a dash, `...` an ellipsis (`smart_typed`).
     pub smart_punct: bool,
+    /// `=` typed after a sum brings its answer (`calc_typed`).
+    pub calc: bool,
     /// What Tab puts in a code block: 2 or 4 spaces, or 0 for a tab.
     pub code_indent: u8,
 }
 
 impl Default for Typing {
-    fn default() -> Self { Typing { md_shortcuts: true, auto_pair: false, smart_punct: false, code_indent: 4 } }
+    fn default() -> Self { Typing { md_shortcuts: true, auto_pair: false, smart_punct: false, calc: false, code_indent: 4 } }
 }
 
 impl Typing {
@@ -3942,6 +3944,24 @@ impl Core {
         true
     }
 
+    /// 输入算式得出结果 (#570), right after `typed` went in before the caret: an `=` after a sum brings its answer
+    /// (`calc::answer`), the caret after it. Not in code, nor before a word or another `=`. ⌘Z takes the answer alone.
+    pub fn calc_typed(&mut self, typed: &str) -> bool {
+        let p = self.sel.head;
+        if !self.typing.calc || !self.sel.is_collapsed() || !matches!(typed, "=" | "＝") || p.block == TITLE || self.code_at(p.block, p.offset) { return false; }
+        let Some(t) = self.text_of(p.block) else { return false };
+        if t.text[p.offset..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '=' | '＝')) { return false; }
+        let Some(n) = t.text[..p.offset].strip_suffix(typed).and_then(super::calc::answer) else { return false };
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let marks = self.text_of(p.block).unwrap().marks_at(p.offset);
+        let mut r = RichText::default();
+        r.push(&n, marks);
+        self.text_mut(p.block).unwrap().replace(p.offset..p.offset, &r);
+        self.sel = Selection::caret(Pos::new(p.block, p.offset + n.len()));
+        true
+    }
+
     /// The closing bracket or quote of `typed`, when it opens a pair (`PAIRS`).
     fn closer(typed: &str) -> Option<char> {
         let mut cs = typed.chars();
@@ -4100,6 +4120,10 @@ impl Core {
                 continue;
             }
             if bounded && !(md_boundary(before[..open].chars().next_back()) && md_boundary(after.chars().next())) {
+                continue;
+            }
+            // 2*3*4 with 输入算式得出结果 on: times, not slanted
+            if self.typing.calc && delim == "*" && before[..open].trim_end().ends_with(|c: char| c.is_ascii_digit() || matches!(c, ')' | '）')) && inner.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '(' | '（' | '√' | '-' | '.')) {
                 continue;
             }
             if dc != '`' && t.slice(open..inner_end).runs.iter().any(|r| r.marks.code) {
@@ -5594,10 +5618,78 @@ mod tests {
             if c.pair_before(&t) { c.markdown_inline_shortcut(); continue; }
             c.insert_text(&t);
             c.smart_typed(&t);
+            c.calc_typed(&t);
             c.pair_typed(&t);
             if t == " " { let _ = c.markdown_block_shortcut() || c.markdown_divider(); } else if t == "-" { c.markdown_divider(); }
             c.markdown_inline_shortcut();
         }
+    }
+
+    /// #570: `=` after a sum, when the option is on; ⌘Z takes the answer, not the sum.
+    #[test]
+    fn a_sum_typed_gets_its_answer() {
+        let text = |c: &Core, n| c.text_of(id(c, n)).unwrap().text.clone();
+        let sheet = |on: bool| { let mut c = doc("<title>T</title><p></p><p>了</p><pre><code></code></pre>"); c.typing.calc = on; c.sel = Selection::caret(Pos::new(id(&c, 1), 0)); c };
+        let mut c = sheet(false);
+        type_like_view(&mut c, "1+2=");
+        assert_eq!(text(&c, 1), "1+2=", "off until turned on");
+        for pairs in [false, true] {
+            let mut c = sheet(true);
+            c.typing.auto_pair = pairs;
+            type_like_view(&mut c, "3.14*2.5+(144)^0.5=");
+            assert_eq!(text(&c, 1), "3.14*2.5+(144)^0.5=19.85");
+            assert_eq!(c.sel.head.offset, text(&c, 1).len());
+            c.undo();
+            assert_eq!(text(&c, 1), "3.14*2.5+(144)^0.5=");
+        }
+        let mut c = sheet(true);
+        type_like_view(&mut c, "2*3*4= 好 *5* 3*a* 4*5=");
+        assert_eq!(text(&c, 1), "2*3*4=24 好 5 3a 4*5=20");
+        assert!(xml(&c).contains("<p>2*3*4=24 好 <em>5</em> 3<em>a</em> 4*5=20</p>"), "still slanted: {}", xml(&c));
+        c.sel = Selection::caret(Pos::new(id(&c, 2), 0));
+        type_like_view(&mut c, "1+2=");
+        assert_eq!(text(&c, 2), "1+2=了", "before a word: as typed");
+        let code = c.doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Code { .. })).unwrap().id;
+        c.sel = Selection::caret(Pos::new(code, 0));
+        type_like_view(&mut c, "1+2=");
+        assert_eq!(c.text_of(code).unwrap().text, "1+2=");
+    }
+
+    /// #570: the Chinese `＝`, a second `=`, the title, bold words, a selection typed over, and an `=` that isn't typed.
+    #[test]
+    fn a_sum_is_answered_once_and_only_in_the_text() {
+        let sheet = || { let mut c = doc("<title>T</title><p></p><p><b>3*4</b></p><ul><li></li></ul>"); c.typing.calc = true; c.sel = Selection::caret(Pos::new(id(&c, 1), 0)); c };
+        let text = |c: &Core, b| c.text_of(b).unwrap().text.clone();
+        let mut c = sheet();
+        let p = id(&c, 1);
+        type_like_view(&mut c, "（1＋2）×3＝");
+        assert_eq!(text(&c, p), "（1＋2）×3＝9");
+        type_like_view(&mut c, "=");
+        assert_eq!(text(&c, p), "（1＋2）×3＝9=", "the answer is no sum");
+        assert!(!c.calc_typed("x") && !c.calc_typed(""));
+        // `==` is typed as it is
+        let mut c = sheet();
+        type_like_view(&mut c, "1+2=");
+        c.undo();
+        type_like_view(&mut c, "=");
+        assert_eq!(text(&c, id(&c, 1)), "1+2==");
+        // the title keeps to its words
+        let mut c = sheet();
+        c.sel = Selection::caret(Pos::new(TITLE, 1));
+        type_like_view(&mut c, " 1+2=");
+        assert_eq!(c.doc.title.text, "T 1+2=");
+        // bold goes on into the answer
+        let mut c = sheet();
+        let b = id(&c, 2);
+        c.sel = Selection::caret(Pos::new(b, 3));
+        type_like_view(&mut c, "=");
+        assert_eq!(text(&c, b), "3*4=12");
+        assert!(xml(&c).contains("<b>3*4=12</b>"), "{}", xml(&c));
+        // over a selection
+        c.sel = Selection { anchor: Pos::new(b, 3), head: Pos::new(b, 6) };
+        assert!(!c.calc_typed("="), "a selection is not a caret");
+        type_like_view(&mut c, "=");
+        assert_eq!(text(&c, b), "3*4=12");
     }
 
     #[test]

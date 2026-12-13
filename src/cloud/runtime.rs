@@ -313,7 +313,36 @@ impl Runtime {
         if let Some(l) = libraries { self.libraries = l }
         if let Some(d) = deleted { self.deleted = d }
         if let Some(x) = export { self.export = x }
+        if token.is_some() { self.remember_seen() }
     }
+
+    /// 设置 › 同步 as last seen, for the next start to draw at once: the account's space, folders,
+    /// devices, ways to sign in, the server's account of itself and end-to-end encryption's state came
+    /// a request at a time and each moved the page down as it came (12-13, a server of one's own a
+    /// second a request away). Kept for the one signed in, beside the session; what comes replaces it.
+    pub fn remember_seen(&self) {
+        let Some(user) = self.home.load().user.map(|u| u.id) else { return };
+        let seen = Seen { user, usage: self.usage, libraries: self.libraries.clone(), sessions: self.sessions.clone(), deleted: self.deleted.clone(), export: self.export.clone(),
+            sign_ins: self.sign_ins.clone(), server: self.server.clone(), e2ee: self.e2ee.seen() };
+        if let Ok(b) = serde_json::to_vec(&seen) { let p = seen_file(&self.home); let tmp = p.with_extension("json.tmp"); if std::fs::write(&tmp, &b).is_ok() { let _ = std::fs::rename(&tmp, &p); } }
+    }
+
+    /// The page as last seen ([`Runtime::remember_seen`]), where nothing newer has come yet and the same person is signed in.
+    pub fn recall_seen(&mut self) {
+        let Some(user) = self.home.load().user.map(|u| u.id) else { return };
+        let Some(seen) = std::fs::read(seen_file(&self.home)).ok().and_then(|b| serde_json::from_slice::<Seen>(&b).ok()).filter(|s| s.user == user) else { return };
+        if self.usage.is_none() { self.usage = seen.usage }
+        if self.libraries.is_empty() { self.libraries = seen.libraries }
+        if self.sessions.is_empty() { self.sessions = seen.sessions }
+        if self.deleted.is_empty() { self.deleted = seen.deleted }
+        if self.export.is_none() { self.export = seen.export }
+        if self.sign_ins.is_empty() { self.sign_ins = seen.sign_ins }
+        if self.server.is_none() { self.server = seen.server }
+        if let Some(e) = seen.e2ee { self.e2ee.recall(e) }
+    }
+
+    /// Signed out: the page as last seen goes too.
+    pub fn forget_seen(&self) { let _ = std::fs::remove_file(seen_file(&self.home)); }
 
     /// The account asked again now if the last look missed its folders and the wait is over.
     pub fn retry_account(&mut self) {
@@ -363,6 +392,22 @@ const ACCOUNT_RETRY: [Duration; 5] = [Duration::from_secs(2), Duration::from_sec
 pub fn background(name: &str, f: impl FnOnce() + Send + 'static) { let _ = std::thread::Builder::new().name(name.into()).spawn(f); }
 
 pub fn log(s: &str) { crate::logging::write(s) }
+
+/// [`Runtime::remember_seen`]'s file: per service, in the app's data.
+fn seen_file(home: &Home) -> PathBuf { home.data.join("cloud").join(format!("seen-{}.json", local::host(&home.base))) }
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Seen {
+    user: String,
+    #[serde(default)] usage: Option<Usage>,
+    #[serde(default)] libraries: Vec<Library>,
+    #[serde(default)] sessions: Vec<api::Session>,
+    #[serde(default)] deleted: Vec<DeletedLibrary>,
+    #[serde(default)] export: Option<Export>,
+    #[serde(default)] sign_ins: Vec<api::SignInMethod>,
+    #[serde(default)] server: Option<api::ServerInfo>,
+    #[serde(default)] e2ee: Option<super::e2ee::Seen>,
+}
 
 // ------------------------------------------------------------ one folder's threads
 

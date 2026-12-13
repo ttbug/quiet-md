@@ -362,7 +362,8 @@ impl Writer<'_> {
             let eqs: Vec<_> = b.text.spans().filter_map(|(r, m)| m.inline.as_ref().and_then(Inline::equation).filter(|s| s.contains('\n')).map(|s| (r, s.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")))).collect();
             for (r, src) in eqs { one_line.update_marks(r, |m| m.inline = Some(crate::docxml::to_inline(InlineKind::Equation(src.clone())))) }
         }
-        let text = inline(&one_line, &mut |k| self.object_link(k));
+        // (`[TOC]` is a mark other editors read, not words: no backslashes)
+        let text = if b.is_toc() { b.text.text.clone() } else { inline(&one_line, &mut |k| self.object_link(k)) };
         let text = if !self.opts.file { text } else if b.kind == BlockKind::Text && b.text.is_empty() { BLANK.into() } else if text == BLANK { format!("\\{BLANK}") } else { hold_end(text) };
         let nested = |w: &mut Self, head: String| -> String {
             // (children written as nothing, a 电子表格 alone, add no line)
@@ -2257,6 +2258,42 @@ fn lost_in(bs: &[Block], cell: bool, out: &mut std::collections::BTreeSet<Loss>)
 
 #[cfg(test)]
 mod tests {
+    /// Typora's `[TOC]` (#709): a line of its own is the page's headings, and is written back as it was.
+    #[test]
+    fn a_toc_line_is_told_and_kept() {
+        let md = "# A\n\n[TOC]\n\n## B\n\n[toc]\n\nsee \\[TOC\\] here\n\n`[TOC]`\n\n- \\[TOC\\]\n";
+        let mut doc = parse_file(md, "t", None);
+        let tocs = doc.blocks.iter().filter(|b| b.is_toc()).map(|b| b.text.text.clone()).collect::<Vec<_>>();
+        assert_eq!(tocs, ["[TOC]", "[toc]"]);
+        assert_eq!(write_file(&doc, "", None), md);
+        // another line changed, and all of it written anew
+        doc.blocks.last_mut().unwrap().text = RichText::plain("x");
+        assert!(write_file(&doc, "", None).starts_with("# A\n\n[TOC]\n\n## B\n\n[toc]\n\n"), "{}", write_file(&doc, "", None));
+        assert!(to_markdown(&doc).contains("\n\n[TOC]\n\n"), "{}", to_markdown(&doc));
+    }
+
+    /// What is and isn't a `[TOC]` line: spaces and case are let go, other words, marks, kinds of block and sub-blocks are not.
+    #[test]
+    fn a_toc_line_is_a_plain_line_of_its_own() {
+        use super::*;
+        for t in ["[TOC]", "[toc]", "[Toc]", " [TOC] "] { assert!(Block::text(t).is_toc(), "{t}") }
+        for t in ["", "TOC", "[TOC", "[ TOC ]", "[TOC].", "[TOC][TOC]", "[TOC]\n[TOC]", "［TOC］"] { assert!(!Block::text(t).is_toc(), "{t}") }
+        let mut bold = RichText::default();
+        bold.push("[TOC]", Marks { bold: true, ..Default::default() });
+        assert!(!Block::new(BlockKind::Text, bold).is_toc());
+        assert!(!Block::new(BlockKind::Quote, RichText::plain("[TOC]")).is_toc());
+        assert!(!Block::text("[TOC]").with_children(vec![Block::text("x")]).is_toc());
+        // a Quiet document keeps the line too
+        let doc = Document { blocks: vec![Block::text("[TOC]")], ..Default::default() };
+        assert!(crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap().blocks[0].is_toc());
+        // the first line of a file, the only one, and with Windows line ends
+        for md in ["[TOC]\n", "[TOC]\r\n\r\n# A\r\n"] {
+            let d = parse_file(md, "t", None);
+            assert!(d.blocks[0].is_toc(), "{md:?}");
+            assert_eq!(write_file_with(&d, "", &Options { original: Some(md), ..Default::default() }).text, md);
+        }
+    }
+
     /// What a page holds, as typed: an empty paragraph, a row of them, one of
     /// only spaces, spaces at the start, in the middle and at the end, a line
     /// break (and a blank line) inside a paragraph.

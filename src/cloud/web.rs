@@ -1128,6 +1128,7 @@ fn follow_renames(cx: &mut App) {
 pub fn saved(_: &Path, _: &mut App) {}
 pub fn watched(_: &Path, _: &mut App) -> bool { false }
 pub fn focused(_: &mut App) { post("focus", |_| {}); refresh_account() }
+pub fn check_joins(_: &mut App) {}
 
 pub fn conflicts(key: &str, path: &str) -> Vec<(PathBuf, Conflict)> { conflict::load(&fdl_core::store::local_data_dir(), key, path) }
 

@@ -227,6 +227,7 @@ pub fn state_line(f: &FolderSync) -> String {
         // no network, or the service's own trouble (a 5xx): either way it passes and sync goes on
         SyncState::Offline => tr("暂时连不上云端 · 改动稍后自动补传", "Can’t reach the cloud right now · changes upload automatically").to_string(),
         SyncState::Paused { done, total } => crate::localized_format!("已暂停 · {} / {}", "Paused · {} of {}", count(*done), count(*total)),
+        SyncState::Attention(Reason::Locked) => tr("本机文件完好 · 暂不能同步", "Local files are safe · can’t sync yet").to_string(),
         SyncState::Attention(_) => tr("需要处理", "Needs attention").to_string(),
     };
     if f.conflicts > 0 && matches!(f.state, SyncState::Synced { .. }) {
@@ -277,7 +278,7 @@ pub fn reason(f: &FolderSync, r: &Reason, quota: Option<u64>) -> (String, Vec<Fi
             vec![again()],
         ),
         Reason::Locked => (
-            tr("这个文件夹已端到端加密。和另一台设备配对，或输入恢复码，就能在这台设备上同步。", "This folder is end-to-end encrypted. Pair this device with another one, or enter your recovery code, to sync it here.").to_string(),
+            tr("本机文件都完好，只是这台设备还不能同步这个加密文件夹。在另一台已登录的设备上允许，或输入恢复码，就能恢复同步。", "Your local files are safe; this device just can’t sync this encrypted folder yet. Allow this device on another signed-in device, or enter your recovery code, to start syncing.").to_string(),
             vec![fix(tr("输入恢复码…", "Enter Recovery Code…"), Act::RecoverWords, true), again()],
         ),
         Reason::SignIn => (

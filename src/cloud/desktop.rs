@@ -52,8 +52,12 @@ pub fn init(cx: &mut App) {
                 if ticks.is_multiple_of(10) { adopt_downloads(cx); rebuild(cx); twins(cx) } else if changed { rebuild(cx) }
                 if super::sync_first() && (changed || ticks.is_multiple_of(10)) { join_all(cx) }
                 if let Some(rt) = the(cx) { rt.retry_account() }
-                // new devices asking to be let in (允许), every half minute while this one has the keys
-                if let Some(rt) = the(cx) && rt.e2ee.on() && rt.e2ee.last_joins.is_none_or(|t| t.elapsed() >= super::e2ee::JOINS_EVERY) && let Some(w) = rt.e2ee_with() {
+                // re-ask automatically if a pairing request expired, was refused, or hit a transient error
+                if let Some(rt) = the(cx) && rt.e2ee.due_reask() && let Some(w) = rt.e2ee_with() {
+                    rt.e2ee.start(super::e2ee::Start::Ask, w);
+                }
+                // new devices asking to be let in (允许), every 5 s in front (30 s behind) while this one has the keys
+                if let Some(rt) = the(cx) && rt.e2ee.joins_due() && let Some(w) = rt.e2ee_with() {
                     rt.e2ee.last_joins = Some(std::time::Instant::now());
                     super::e2ee::look_for_joins(w);
                 }
@@ -69,7 +73,7 @@ pub fn init(cx: &mut App) {
 fn apply(e: Event, cx: &mut App) {
     let Some(rt) = the(cx) else { return };
     match e {
-        Event::Boot(token, device, cloudflare) => { rt.token = token; rt.cloudflare = cloudflare; rt.device = Some(device); rt.reconcile(); rt.refresh_account(true) }
+        Event::Boot(token, device, cloudflare) => { rt.token = token; rt.cloudflare = cloudflare; rt.device = Some(device); if rt.token.is_some() { rt.recall_seen() } rt.reconcile(); rt.refresh_account(true) }
         Event::Folder(key, s) => {
             // A sync that ended after its folder stopped syncing (or a download's stand-in) says nothing worth showing, a problem aside.
             if rt.home.load().link(&key).is_none() && !matches!(s, SyncState::Attention(_)) { rt.states.remove(&key); return }
@@ -160,7 +164,7 @@ fn apply(e: Event, cx: &mut App) {
             }
         }
         Event::Flush(ack) => { flush_windows(cx); let _ = ack.send(()); }
-        Event::Server(info) => rt.server = Some(info),
+        Event::Server(info) => { rt.server = Some(info); rt.remember_seen() }
         // The country found once the token page was left (or the deploy begun) changes nothing.
         Event::Setup(Some(Setup::Token { china, .. })) => if let Some(Setup::Token { china: c, .. }) = &mut rt.setup { *c = china },
         Event::Setup(s) => rt.setup = s,
@@ -173,6 +177,7 @@ fn apply(e: Event, cx: &mut App) {
         Event::E2ee(n) => {
             let with = rt.e2ee_with();
             let after = rt.e2ee.took(n, with);
+            rt.remember_seen();
             if after.refresh { rt.refresh_account(true) }
             if after.sync { rt.sync_now(None) }
             if let Some(m) = after.toast { toast(cx, crate::design::ToastTone::Success, m) }
@@ -429,6 +434,7 @@ pub fn sign_out(everywhere: bool, cx: &mut App) {
     if let Some((_, c)) = rt.adding.take() { c.store(true, Ordering::SeqCst) }
     rt.sessions.clear(); rt.deleted.clear(); rt.export = None;
     rt.e2ee.reset();
+    rt.forget_seen();
     let token = rt.token.take();
     let (home, http) = (rt.home.clone(), rt.http.clone());
     // The keychain and the service off the main thread; the config at once, so the status reads signed out.
@@ -567,7 +573,24 @@ pub fn pause(key: &str, paused: bool, cx: &mut App) {
 }
 pub fn saved(file: &Path, cx: &mut App) { if let Some(rt) = the(cx) { rt.saved(file) } }
 pub fn watched(file: &Path, cx: &mut App) -> bool { the(cx).is_some_and(|rt| rt.watched(file)) }
-pub fn focused(cx: &mut App) { if let Some(rt) = the(cx) { rt.pull_on_focus(); rt.refresh_account(false) } }
+pub fn focused(cx: &mut App) {
+    if let Some(rt) = the(cx) {
+        rt.pull_on_focus();
+        rt.refresh_account(false);
+        if rt.e2ee.joins_focus_due() && let Some(w) = rt.e2ee_with() {
+            rt.e2ee.last_joins = Some(std::time::Instant::now());
+            super::e2ee::look_for_joins(w);
+        }
+    }
+}
+
+/// Checks for new devices asking to join right now (debounced by `JOINS_FOCUS_GAP`).
+pub fn check_joins(cx: &mut App) {
+    if let Some(rt) = the(cx) && rt.e2ee.joins_focus_due() && let Some(w) = rt.e2ee_with() {
+        rt.e2ee.last_joins = Some(std::time::Instant::now());
+        super::e2ee::look_for_joins(w);
+    }
+}
 
 /// Brings cloud folder `library` to this computer at `into` in one step: the folder is made and listed in
 /// the sidebar at once, linked, and its first sync downloads it (retried like any sync), the sidebar's

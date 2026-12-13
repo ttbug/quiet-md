@@ -492,6 +492,8 @@ pub struct Workspace {
     /// Keyboard highlight inside search results.
     pub search_sel: Option<usize>,
     pub sidebar_open: bool,
+    /// The sidebar sliding open or shut (`sidebar_slide`); None at rest.
+    pub(crate) slide: Option<crate::sidebar_slide::Slide>,
     /// Dragged width (300 by default, 268 to min(800, window − 540)).
     pub sidebar_width: f32,
     /// The resize handle is being dragged.
@@ -907,6 +909,7 @@ impl Workspace {
             search_sel: None,
             // A phone starts on its page; the sidebar is a drawer it opens.
             sidebar_open: sidebar_open && !theme::compact(f32::from(window.viewport_size().width)),
+            slide: None,
             sidebar_width,
             // a sidebar taken from the main window is already there: too narrow, it hides rather than widening the window (`render`)
             sidebar_was_open: quick && sidebar_open,
@@ -2591,6 +2594,9 @@ impl Workspace {
     }
 }
 
+/// Whether a window at `at` has `by` more of `screen` to its right (no display known: it is taken to).
+fn widens(at: Bounds<Pixels>, by: f32, screen: Option<Bounds<Pixels>>) -> bool { screen.is_none_or(|s| at.right() + px(by) <= s.right() + px(1.)) }
+
 /// Header and action group share an 8px top/right inset.
 pub const HEADER_H: f32 = 48.;
 /// The narrowest the main pane (document, folder page, settings) gets and the
@@ -2709,7 +2715,9 @@ impl Render for Workspace {
         if let (Some(id), Some(ed)) = (&self.current, &self.editor) && ed.read(cx).table_file && let Some(p) = self.store.file_path(id) { ed.update(cx, |e, cx| e.table_file_at(&p, cx)); }
         // Full screen: the sidebar is solid (`Theme::window`) and the native glass stays hidden.
         crate::theme::set_fullscreen(window.is_fullscreen());
-        self.native_sidebar.sync(if self.sidebar_open && !crate::theme::fullscreen() { self.sidebar_w(window) } else { 0. }, window);
+        // sliding (`sidebar_slide`): how much of it shows
+        let slide = self.slide_out(window);
+        self.native_sidebar.sync(if (self.sidebar_open || slide.is_some()) && !crate::theme::fullscreen() { self.sidebar_w(window) * slide.unwrap_or(1.) } else { 0. }, window);
         // The pane keeps its minimum beside the sidebar: opening the sidebar in
         // a narrow window widens the window rather than squeezing the note, and
         // narrowing the window below that (half-screen snapping) hides the
@@ -2733,7 +2741,13 @@ impl Render for Workspace {
         if !window.is_fullscreen() && !cfg!(target_family = "wasm") {
             let need = DOC_MIN_W + self.sidebar_w(window);
             if self.sidebar_open && vw < need - 0.5 {
-                if !self.sidebar_was_open { window.resize(size(px(need), vs.height)); self.widen_from = Some(vw); }
+                if !self.sidebar_was_open {
+                    // Snapped to the screen's right edge, or near it, the window stays as it is and the note gives the
+                    // room: widened, its right side and its buttons went off the screen (#697).
+                    let screen = window.display(cx).map(|d| d.visible_bounds());
+                    if widens(window.bounds(), need - vw, screen) { window.resize(size(px(need), vs.height)); }
+                    self.widen_from = Some(vw);
+                }
                 else if self.widen_from.is_none() { self.sidebar_open = false; self.sidebar_auto_hidden = true; }
             } else if self.sidebar_auto_hidden && vw >= need - 0.5 {
                 self.sidebar_open = true;
@@ -2747,7 +2761,8 @@ impl Render for Workspace {
         if drawer && self.sidebar_open && self.drawer_from.is_none() && let Some(e) = self.editor.clone() { e.update(cx, |e, cx| e.step_aside(window, cx)); }
         if !crate::sidebar::drawer_stays(&mut self.drawer_from, drawer && self.sidebar_open, &(self.view, self.current.clone())) && drawer { self.sidebar_open = false; }
         // A phone's drawer is always the documents': 设置 lists its sections on its own page.
-        let sidebar = if self.sidebar_open { Some(if matches!(self.view, View::Settings | View::Trash) && !drawer { self.render_settings_sidebar(window, cx) } else { self.render_sidebar(window, cx) }) } else { None };
+        let slide = slide.map(|out| crate::sidebar_slide::shift(self.sidebar_open, out, self.sidebar_w(window)));
+        let sidebar = if self.sidebar_open || slide.is_some() { Some(if matches!(self.view, View::Settings | View::Trash) && !drawer { self.render_settings_sidebar(window, cx) } else { self.render_sidebar(window, cx) }) } else { None };
         let sidebar = sidebar.map(|s| if inset_top + inset_bottom > 0. { div().flex_none().h_full().pt(px(inset_top)).pb(px(if keyboard > 0. { 0. } else { inset_bottom })).child(s).into_any_element() } else { s });
         // A phone: over the note instead of beside it.
         let (sidebar, drawer_el) = if drawer { (None, sidebar.map(|s| self.render_drawer(s, window, cx))) } else { (sidebar, None) };
@@ -2755,7 +2770,7 @@ impl Render for Workspace {
         row_menu.extend(self.render_cloud_pop(cx));
         if cx.has_global::<crate::cloud::Cloud>() { self.sync_conflicts(cx); }
         let phone_held = self.render_phone_held(window, cx);
-        let resize = (self.sidebar_open && !drawer).then(|| self.render_resize_handle(window, cx));
+        let resize = (self.sidebar_open && !drawer && slide.is_none()).then(|| self.render_resize_handle(window, cx));
         let resize_overlay = self.render_resize_overlay(cx);
         let folder_drag_overlay = self.render_folder_drag_overlay(window, cx);
         let card_drag_overlay = self.render_card_drag_overlay(window, cx);
@@ -2868,6 +2883,7 @@ impl Render for Workspace {
         });
         let note = crate::regions::part(div().id("note"), &self.parts.page, &self.focus).relative().flex_1().min_w_0().h_full().pt(px(inset_top)).flex().bg(page).shadow(crate::design::shadow::plane()).child(main)
             .when_some(swipe, |d, p| d.left(px(p * vw_now)))
+            .when_some(slide, |d, x| d.left(px(x)))
             // A click on the page, the keys on the sidebar and nothing in the page taking them itself (its
             // margins, the backlinks): the page has them again, its caret where it was (VS Code's editor
             // group, clicked after the Explorer).
@@ -3083,7 +3099,12 @@ impl Render for Workspace {
             .when(can_swipe, |d| d.on_back_gesture(cx.listener(|w, ev: &BackGestureEvent, window, cx| w.back_gesture(ev, window, cx))))
             .children(under_keyboard)
             .children(swipe_down)
-            .children(sidebar.map(|s| crate::regions::part(div().flex_none().h_full(), &self.parts.sidebar, &self.focus).child(s)))
+            .children(sidebar.map(|s| crate::regions::part(div().flex_none().h_full(), &self.parts.sidebar, &self.focus)
+                // closing, it is out of the row already and goes with the page's edge
+                .when_some(slide, |d, x| if self.sidebar_open { d.relative().left(px(x)) } else { d.absolute().top_0().left(px(x - self.sidebar_w(window))) })
+                .child(s)))
+            // opening, the page isn't at the window's right edge yet: its colour there
+            .when_some(slide.filter(|x| *x < 0.), |d, x| d.child(div().absolute().top_0().right_0().h_full().w(px(-x)).bg(page)))
             .children(back_layer)
             .child(note)
             .when(show_agent, |d| d.child(self.agent.clone()))
@@ -3194,6 +3215,39 @@ pub(crate) fn check_save_safety(phase: &str, cx: &mut App) {
         }).unwrap();
         eprintln!("save-safety: PASS; remaining conflict blocked quit; copy preserved; edit after reload saved cleanly");
         for (handle, _) in windows { handle.update(cx, |_, window, _| window.remove_window()).unwrap(); }
+    }
+}
+
+#[cfg(test)]
+mod widen_tests {
+    use super::widens;
+    use gpui::{point, px, size, Bounds};
+
+    /// #697: opening the sidebar never pushes the window's right side off the screen.
+    #[test]
+    fn a_window_by_the_screens_right_edge_is_not_widened() {
+        let b = |x: f32, w: f32| Bounds::new(point(px(x), px(0.)), size(px(w), px(800.)));
+        let screen = Some(b(0., 1920.));
+        assert!(widens(b(0., 500.), 260., screen), "snapped to the left: there is room");
+        assert!(widens(b(1160., 500.), 260., screen), "up to the edge");
+        assert!(!widens(b(1420., 500.), 260., screen), "snapped to the right");
+        assert!(!widens(b(1300., 500.), 260., screen), "near it");
+        assert!(widens(b(2420., 500.), 260., Some(b(1920., 1920.))), "a second screen's own edge");
+        assert!(widens(b(1420., 500.), 260., None));
+    }
+
+    /// A screen to the left of the main one, a rounding's worth over, a window already past the edge or wider than the screen.
+    #[test]
+    fn widening_minds_odd_screens() {
+        let b = |x: f32, w: f32| Bounds::new(point(px(x), px(0.)), size(px(w), px(800.)));
+        let left = Some(b(-1920., 1920.));
+        assert!(widens(b(-1920., 500.), 260., left));
+        assert!(!widens(b(-500., 500.), 260., left), "its right edge is the main screen's left");
+        let screen = Some(b(0., 1920.));
+        assert!(widens(b(1160.5, 500.), 260., screen), "half a point over is rounding");
+        assert!(!widens(b(1162., 500.), 260., screen));
+        assert!(!widens(b(1700., 500.), 0., screen), "past the edge already");
+        assert!(!widens(b(0., 2400.), 1., screen));
     }
 }
 

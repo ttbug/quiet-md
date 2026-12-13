@@ -41,13 +41,18 @@ pub fn mark(f: &FolderSync, open: impl Fn(Point<Pixels>, &mut Window, &mut App) 
         SyncState::Syncing { .. } => slot().child(Spinner::new(12.).id(SharedString::from(format!("{id}-spin")))).tip(&line, None).into_any_element(),
         SyncState::Paused { .. } => slot().child(icon("sync-ring", 12., color::muted_foreground())).tip(&line, None).into_any_element(),
         SyncState::Offline => slot().child(icon("cloud-slash", 12., color::muted_foreground())).tip(&line, None).into_any_element(),
-        SyncState::Attention(_) => {
+        SyncState::Attention(r) => {
             // hung on the dot itself (Radix: bottom, start, sideOffset 4), wherever on it the click landed
             let at = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
             let set = at.clone();
+            let dot_tip = if matches!(r, Reason::Locked) {
+                tr("本机文件完好，只是这台设备还不能同步这个加密文件夹", "Local files are safe; this device can’t sync this encrypted folder yet")
+            } else {
+                tr("需要处理", "Needs attention")
+            };
             slot().relative().cursor_control().rounded(px(5.)).hover(|s| s.bg(crate::theme::Theme::sidebar_hover())).child(StatusDot::new().size(px(7.)))
             .child(canvas(move |b, _, _| set.set(b), |_, _, _, _| {}).absolute().inset_0())
-            .tip(tr("需要处理", "Needs attention"), None)
+            .tip(dot_tip, None)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| { cx.stop_propagation(); let b = at.get(); open(point(b.left(), b.bottom() + px(4.)), window, cx) })
             .into_any_element()
