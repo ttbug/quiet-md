@@ -39,7 +39,7 @@ thread_local! {
 /// 2026-12-13: two levels at most, 窗口保持在最前 in the menu itself),
 /// then what is done to it.
 #[derive(Clone, Copy, PartialEq)]
-enum Item { Setup, View, Read, Typewriter, Paragraph, FocusToggle, Refs, Mark, OnTop, Find, IndentAll, Move, Pin, Child, Window, Copy, Template, CopyMenu, Export, CopyMd, CopyPath, CopyRel, Print, Info, History, Comments, Delete, Shortcuts, Rule }
+enum Item { Setup, View, Read, Typewriter, Paragraph, FocusToggle, Refs, Mark, OnTop, Find, IndentAll, Move, Pin, Child, Window, Copy, Template, CopyMenu, Export, CopyMd, CopyPath, CopyRel, Print, Info, History, PageComment, Comments, Delete, Shortcuts, Rule }
 
 /// The page open: a document, one with a 画板 opened in its place, a 画板 file, a 数据库 file.
 #[derive(Clone, Copy, PartialEq)]
@@ -53,7 +53,7 @@ fn items(page: Page, child: bool) -> Vec<Item> {
     let top: &[Item] = if crate::on_top::SUPPORTED { &[OnTop] } else { &[] };
     let list: Vec<&[Item]> = match page {
         // 在新窗口中打开 where the sidebar row's menu has it: after 新建子文档, before 创建副本
-        Page::Doc => vec![&[Setup, View], top, &[Find, Rule, Move, Pin], child, &[Rule, Window, Copy, Template, Rule, CopyMenu, Export, Rule, Info, History, Comments, Rule, Delete, Rule, Shortcuts]],
+        Page::Doc => vec![&[Setup, View], top, &[Find, Rule, Move, Pin], child, &[Rule, Window, Copy, Template, Rule, CopyMenu, Export, Rule, Info, History, PageComment, Comments, Rule, Delete, Rule, Shortcuts]],
         // a board isn't the page: no page setup, no find in its text, its own shortcut help (`?`)
         Page::Board => vec![&[View], top, &[Rule, Move, Pin], child, &[Rule, Window, Copy, Template, Rule, CopyMenu, Export, Rule, Info, History, Rule, Delete]],
         // a board file: no Markdown, no reading mode or references either
@@ -485,6 +485,15 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, window, cx| {
                         w.close_doc_menu(cx);
                         if let Some(id) = w.current.clone() { w.open_history(&id, window, cx) }
+                    })).into_any_element(),
+                // 全文评论: a comment on the whole page, in the box at its end (the top bar has no 评论: the
+                // floating tab shows only on a page with comments, 飞书's)
+                Item::PageComment => menu_item("dm-page-comment", "comment", crate::settings::tr("全文评论", "Comment on page"), false, false)
+                    .children(crate::devtools::anchor_probe("dm-page-comment"))
+                    .on_hover(hover_sub(stay))
+                    .on_click(cx.listener(|w, _, window, cx| {
+                        w.close_doc_menu(cx);
+                        if let Some(ed) = w.editor.clone() { ed.update(cx, |e, cx| e.start_page_comment(window, cx)); }
                     })).into_any_element(),
                 // 历史评论 (飞书's, right after 历史记录): the page's solved comments
                 Item::Comments => menu_item("dm-comments", "comment", crate::settings::tr("历史评论", "Comment history"), false, false)

@@ -2218,6 +2218,7 @@ impl Editor {
             row(id, ic, label, false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(a))
         };
         let toggle = |id: &'static str, ic: &'static str, label: &'static str, on: bool, a: BlockAct| plain(id, ic, label, a).switch(on);
+        let has_caption = self.core.block(block).is_some_and(|b| matches!(&b.kind, BlockKind::Table(t) if t.caption.as_deref().is_some_and(|c| !c.trim().is_empty())));
         let m = Popover::new("block-menu")
             .menu()
             .w(px(MENU_W))
@@ -2230,6 +2231,7 @@ impl Editor {
             .child(toggle("bm-hrow", "header-row", crate::settings::text("标题行"), hrow, BlockAct::HeaderRow))
             .child(toggle("bm-hcol", "header-col", crate::settings::text("标题列"), hcol, BlockAct::HeaderCol))
             .child(plain("bm-dist", "distribute-cols", crate::settings::text("均分列宽"), BlockAct::DistributeCols))
+            .child(plain("bm-caption", "caption", if has_caption { crate::settings::text("编辑标题") } else { crate::settings::text("添加标题") }, BlockAct::Caption))
             .child(separator_h().on_mouse_move(set_sub(None)))
             .child(add_below_row(matches!(sub, Some(BlockSub::Add(_))), cx));
         let sub_el = (sub == Some(BlockSub::Indent)).then(|| {

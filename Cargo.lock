@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "fdl_core"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -2005,10 +2005,12 @@ dependencies = [
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "html5ever",
+ "icu_provider",
  "icu_segmenter",
  "js-sys",
  "keyring",
  "keyring-core",
+ "libc",
  "markup5ever_rcdom",
  "miniz_oxide 0.9.1",
  "ml-kem",
@@ -5976,7 +5978,7 @@ dependencies = [
 
 [[package]]
 name = "quiet_cli"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "brotli-decompressor",
@@ -6001,7 +6003,7 @@ dependencies = [
 
 [[package]]
 name = "quiet_md"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "android-native-keyring-store",
  "anyhow",

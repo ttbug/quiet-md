@@ -2242,6 +2242,10 @@ impl Render for Editor {
             .find(|(_, (f, _))| f.read(cx).focus_handle(cx).is_focused(window))
             .map(|(id, _)| *id);
         self.caption_editing = (!self.read_only).then_some(editing).flatten();
+        // 添加标题's line closes once its field has had the caret and lost it (empty: it takes no room again).
+        if let Some((o, seen)) = self.tables.caption_open {
+            if editing == Some(o) { self.tables.caption_open = Some((o, true)) } else if seen { self.tables.caption_open = None }
+        }
         let el = self.render_editor(window, cx).into_any_element();
         crate::devtools::RENDER_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         el

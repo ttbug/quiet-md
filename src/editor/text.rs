@@ -2361,6 +2361,33 @@ mod tests {
         assert_eq!(super::bidi::x_for_index(&widened, text, px(0.)..px(100.), 5), Some(px(75.)));
     }
 
+    /// #743: bold runs in a Latin family with `PingFang SC` in `fallbacks`
+    /// must fall back to PingFang's Semibold face (not Regular) for Chinese
+    /// characters, matching the weight of the primary face.
+    #[test]
+    fn bold_cjk_fallback_uses_bold_face() {
+        use gpui::{FontFallbacks, FontRun, FontWeight, PlatformTextSystem, px};
+        let fonts = gpui_apple::AppleTextSystem::new();
+        let text = "中文123abc";
+        let fb = Some(FontFallbacks::from_fonts(vec!["PingFang SC".into(), "Apple Color Emoji".into()]));
+        let shape = |family: &str, weight| {
+            let id = fonts.font_id(&gpui::Font { weight, fallbacks: fb.clone(), ..gpui::font(family.to_string()) }).unwrap();
+            let layout = fonts.layout_line(text, px(16.), &[FontRun { font_id: id, len: text.len() }]);
+            let pick = |target: char| layout.runs.iter().find_map(|r| r.glyphs.iter().find(|g| text[g.index..].starts_with(target)).map(|g| (r.font_id, fonts.glyph_outline(r.font_id, g.id)))).unwrap();
+            (pick('中'), pick('a'))
+        };
+        for family in [".SystemUIFont", "Helvetica Neue", "Georgia", "Menlo"] {
+            let (reg_han, reg_asc) = shape(family, FontWeight::NORMAL);
+            for weight in [FontWeight::SEMIBOLD, FontWeight::BOLD] {
+                let (han, asc) = shape(family, weight);
+                assert_ne!(han.0, reg_han.0, "{family} {weight:?}: Chinese kept Regular face");
+                assert_ne!(han.1, reg_han.1, "{family} {weight:?}: Chinese kept Regular outline");
+                assert_ne!(asc.0, reg_asc.0, "{family} {weight:?}: ASCII kept Regular face");
+                assert_ne!(asc.1, reg_asc.1, "{family} {weight:?}: ASCII kept Regular outline");
+            }
+        }
+    }
+
     #[test]
     fn code_blocks_stay_left_aligned_for_rtl_lines() {
         use crate::model::Align;

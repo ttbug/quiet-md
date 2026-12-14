@@ -144,6 +144,9 @@ pub enum Which { New, Reply, Edit, Page }
 pub struct At { pub field: Which, trigger: usize, start: usize, selected: usize }
 
 /// 回应's choices (飞书's 默认表情, the first row).
+/// 展开评论's tab: its top in the page and its height.
+const TAB_TOP: f32 = 8.;
+const TAB_H: f32 = 32.;
 pub const REACTIONS: &[&str] = &["👍", "👌", "😊", "🎉", "❤️", "👏", "🙏", "😂", "🤔", "✅"];
 
 #[derive(Clone)]
@@ -340,8 +343,8 @@ impl Editor {
     /// 评论（N）: the pane's threads, and a new one being written (飞书 counts it).
     pub fn open_comments(&self) -> usize { self.pane_threads().len() + usize::from(self.cm.draft.as_ref().is_some_and(|d| !d.page)) }
 
-    /// The top bar's 评论: the pane (or a narrow pane's sheet) unfolded or folded; on a page
-    /// without comments, 全文评论 at its end.
+    /// 展开评论's tab (and the pane's >>): the pane (or a narrow pane's sheet) unfolded or folded; on a
+    /// page without comments, 全文评论 at its end.
     pub fn toggle_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pane_threads().is_empty() && self.cm.draft.is_none() {
             // no column to show: the page-end box, a second press putting it away (#671); what was typed
@@ -368,11 +371,6 @@ impl Editor {
         cx.notify();
     }
 
-    /// Whether the pane is showing (the top bar's button, pressed).
-    pub fn comments_shown(&self) -> bool {
-        if self.cm.page_open && self.pane_threads().is_empty() && self.cm.draft.is_none() { return true }
-        if self.wide() { self.comment_column() } else { self.cm.sheet }
-    }
 
     /// 评论 (⌘⌥M, the toolbar, the menus): a card for a new comment on what is selected.
     pub fn start_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -615,14 +613,18 @@ impl Editor {
         if !self.wide() {
             let sheet = self.comment_sheet(window, cx);
             // a narrow pane beside another: folded to marks, as >> does
-            let marks = if sheet.is_none() && !crate::theme::compact(pane.width.as_f32()) { self.fold_marks(cx) } else { vec![] };
+            let mut marks = if sheet.is_none() && !crate::theme::compact(pane.width.as_f32()) { self.fold_marks(cx) } else { vec![] };
+            // the way to the sheet: the tab at the right edge, on a page with comments only (no 评论 in the top bar)
+            if sheet.is_none() && !self.pane_threads().is_empty() { marks.push(self.unfold_tab(cx)) }
             if bars.is_empty() && sheet.is_none() && marks.is_empty() && history.is_none() { return None }
             return Some(div().absolute().top_0().left_0().size_full().children(bars).children(marks).children(sheet).children(history).into_any_element());
         }
         if !self.comment_column() {
             // opened when needed: the words' underline alone, no marks in the margin
             let mut marks = if self.cm.hidden && !on_demand() { self.fold_marks(cx) } else { vec![] };
-            if !marks.is_empty() { marks.push(self.unfold_tab(cx)) }
+            // 飞书's: the tab floats at the right edge while the page has comments, none on a page without
+            // (the top bar has no 评论 for people who never comment)
+            if !self.pane_threads().is_empty() { marks.push(self.unfold_tab(cx)) }
             if bars.is_empty() && marks.is_empty() && history.is_none() { return None }
             return Some(div().absolute().top_0().left_0().size_full().children(bars).children(marks).children(history).into_any_element());
         }
@@ -710,7 +712,7 @@ impl Editor {
             .bg(pane_ground())
             .child(div().flex_1().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(color::foreground())
                 .child(if matches!(crate::settings::lang(), crate::settings::Lang::Zh | crate::settings::Lang::ZhTw) { format!("评论（{n}）") } else { format!("{} ({n})", tr("评论", "Comments")) }))
-            .child(icon_btn("cm-fold", "chevrons-right", 0.).tip(tr("收起评论", "Hide comments"), None)
+            .child(icon_btn("cm-fold", "chevrons-right", 0.).el().children(crate::devtools::anchor_probe("cm-fold")).tip(tr("收起评论", "Hide comments"), None)
                 .on_click(cx.listener(|e, _, _, cx| { e.cm.hidden = true; e.cm.active = None; e.cm.hover = None; e.cm.menu = None; e.cm.reacting = None; cx.notify() })))
     }
 
@@ -719,8 +721,12 @@ impl Editor {
     fn fold_marks(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let x = self.pane_size().width.as_f32() - 40.;
         let mut lines: Vec<(f32, Vec<String>)> = vec![];
+        // the tab's band (and 4 under it): a mark there slips below the tab rather than under it, where its
+        // corner showed blue past the tab's rounded one
+        let (tab_top, tab_end) = (TAB_TOP - 18., TAB_TOP + TAB_H + 4.);
         for t in self.pane_threads() {
             let Some(y) = self.anchor_y(t) else { continue };
+            let y = if y + 1. > tab_top && y + 1. < tab_end { tab_end - 1. } else { y };
             match lines.iter_mut().find(|(ly, _)| (ly - y).abs() < 4.) { Some((_, ids)) => ids.push(t.id.clone()), None => lines.push((y, vec![t.id.clone()])) }
         }
         lines.into_iter().map(|(y, ids)| {
@@ -736,14 +742,16 @@ impl Editor {
         }).collect()
     }
 
-    /// Folded: a tab at the page's right edge under the top bar, 展开评论 (飞书's, 23 / 31).
+    /// Folded: a tab at the page's right edge under the top bar, 展开评论 (飞书's, 23 / 31), on a page with
+    /// open comments.
     fn unfold_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        div().id("cm-unfold").absolute().top(px(8.)).right_0().w(px(40.)).h(px(32.)).flex().items_center().justify_center()
+        div().id("cm-unfold").absolute().top(px(TAB_TOP)).right_0().w(px(40.)).h(px(TAB_H)).flex().items_center().justify_center()
             .rounded_l(px(crate::design::R - 2.)).border_1().border_r_0().border_color(color::border()).bg(color::background())
             .cursor_pointer().hover(|s| s.bg(color::accent_hover()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|e, _, window, cx| e.toggle_comments(window, cx)))
             .child(crate::design::icon("comment", 16., color::muted_foreground()))
+            .children(crate::devtools::anchor_probe("cm-unfold"))
             .tip(tr("展开评论", "Show comments"), None)
             .into_any_element()
     }

@@ -2454,6 +2454,9 @@ impl Editor {
             // Vim: Esc goes back to Normal, never into a block selection.
             self.discard_marked();
             self.vim.enter_normal(&mut self.core);
+        } else if let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block).filter(|_| self.core.sel.is_collapsed()) {
+            // In a table cell, as 飞书: Esc selects the cell itself (the cell outlined, its 填充柄 at the corner).
+            self.core.select_cells(super::table::CellSel { table, anchor: (r, c), head: (r, c), kind: super::table::CellSelKind::Range });
         } else {
             let h = self.core.sel.head.block;
             self.core.select_block(h);
@@ -3115,7 +3118,6 @@ impl Editor {
         window.focus(&self.focus, cx);
         self.cm.text_sel = None;
         self.hide_peek(cx);
-        self.tables.quiet_caption = None;
         let was = (showing && self.core.sel.is_collapsed()).then_some(self.core.sel.head);
         self.touch.menu = false;
         self.touch_down(ev, window, cx);
@@ -3706,6 +3708,13 @@ impl Editor {
             BlockAct::HeaderRow => self.core.table_toggle_header_row(block),
             BlockAct::HeaderCol => self.core.table_toggle_header_col(block),
             BlockAct::DistributeCols => self.core.table_distribute(block),
+            BlockAct::Caption => {
+                self.core.clear_block_sel();
+                self.core.cell_sel = None;
+                self.tables.caption_open = Some((block, false));
+                self.focus_caption(block, super::caption::CaptionKind::Table, window, cx);
+                return;
+            }
         }
         window.focus(&self.focus, cx);
         self.changed(window, cx);
@@ -3846,6 +3855,8 @@ pub enum BlockAct {
     HeaderRow,
     HeaderCol,
     DistributeCols,
+    /// A table's 添加标题 / 编辑标题: its caption line opens with the caret in it.
+    Caption,
 }
 
 impl EntityInputHandler for Editor {

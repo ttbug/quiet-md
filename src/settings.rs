@@ -3187,6 +3187,8 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "标题行" => "Header row",
         "标题列" => "Header column",
         "均分列宽" => "Distribute columns evenly",
+        "添加标题" => "Add caption",
+        "编辑标题" => "Edit caption",
         "粘贴或输入链接" => "Paste or enter a link",
         "输入文本" => "Enter text",
         "在文档内查找" => "Find in document",
