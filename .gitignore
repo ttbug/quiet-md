@@ -20,3 +20,4 @@
 
 # The iOS Xcode project, made from packaging/ios/project.yml by archive.sh
 packaging/ios/Quiet.xcodeproj/
+.tmp
