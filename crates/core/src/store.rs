@@ -6491,7 +6491,9 @@ mod tests {
             let asset = Store::assets_in(s.top_dir()).join("pasted.png");
             crate::vfs::create_dir_all(asset.parent().unwrap()).unwrap();
             crate::vfs::write(&asset, b"png").unwrap();
-            doc.blocks.push(crate::model::Block::new(crate::model::BlockKind::Image { src_kind: "src".into(), src: asset.to_string_lossy().into_owned(), width: None, height: None, caption: None, crop: None, share: None }, Default::default()));
+            let mut pasted = crate::model::Block::new(crate::model::BlockKind::Image { src_kind: "src".into(), src: asset.to_string_lossy().into_owned(), width: None, height: None, caption: None, crop: None, share: None }, Default::default());
+            pasted.align = crate::model::Align::Center;
+            doc.blocks.push(pasted);
             s.save(&id, &doc).unwrap();
             let text = crate::vfs::read_to_string(&file).unwrap();
             let want = if id == local {
@@ -6898,7 +6900,7 @@ mod tests {
         crate::vfs::write(dir.join("Plan.assets/Plan-1.png"), b"old").unwrap();
         let id = s.open_local(&file).unwrap();
         let mut d = s.load_for_edit(&id, false).unwrap();
-        let image = |src: &std::path::Path| crate::model::Block::new(crate::model::BlockKind::Image { src_kind: "src".into(), src: src.to_string_lossy().into(), width: None, height: None, caption: None, crop: None, share: None }, Default::default());
+        let image = |src: &std::path::Path| { let mut b = crate::model::Block::new(crate::model::BlockKind::Image { src_kind: "src".into(), src: src.to_string_lossy().into(), width: None, height: None, caption: None, crop: None, share: None }, Default::default()); b.align = crate::model::Align::Center; b };
         d.blocks.push(image(&pasted));
         d.blocks.push(image(&picked));
         s.save(&id, &d).unwrap();
