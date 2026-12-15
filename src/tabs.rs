@@ -760,7 +760,7 @@ impl Workspace {
 
     /// The layout written down last time, back: each pane's tab in front opened (it is drawn), the
     /// others when they come forward. False when there was none, or nothing of it is still there.
-    pub(crate) fn restore_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn restore_tabs(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.frame != crate::quick_note::Frame::Main { return false }
         let Some(saved) = self.store.settings().tabs.and_then(|v| serde_json::from_value::<SavedNode>(v).ok()) else { return false };
         let mut panes = vec![];
@@ -783,8 +783,8 @@ impl Workspace {
             let t = self.tabs.panes[pi].tabs[self.tabs.panes[pi].active].id;
             self.activate_tab(t, window, cx);
         }
-        // the tree isn't kept between launches: the way to the page in front unfolds, as `open_start` does
-        if let Some(id) = self.current.clone() { self.reveal_in_tree(&id); }
+        // with no sidebar kept (restore.rs): the way to the page in front unfolds, as `open_start` does
+        if reveal && let Some(id) = self.current.clone() { self.reveal_in_tree(&id); }
         true
     }
 

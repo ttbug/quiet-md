@@ -790,6 +790,35 @@ impl Editor {
         (top.item_ix > 0 || top.offset_in_item > px(0.)).then(|| (top.item_ix, f32::from(top.offset_in_item)))
     }
 
+    /// Where the caret is, to be written down (src/restore.rs): the anchor's and the head's
+    /// selectable stop and offset in it. `None` in a 画板 or a 数据表 file, which have none.
+    pub fn caret_place(&self) -> Option<[u32; 4]> {
+        if self.board_file || self.table_file { return None }
+        let units = self.core.units();
+        let ix = |b| units.iter().position(|u| u.id == b).map(|i| i as u32);
+        let s = self.core.sel;
+        Some([ix(s.anchor.block)?, s.anchor.offset as u32, ix(s.head.block)?, s.head.offset as u32])
+    }
+
+    /// The caret back where `caret_place` found it, as the page opens; nothing when the page has
+    /// changed so that it no longer fits (fewer stops, or the two ends now in different tables).
+    /// The page isn't scrolled to it: the 阅读位置 says where the page is.
+    pub fn put_caret(&mut self, at: [u32; 4]) {
+        if self.board_file || self.table_file { return }
+        let units = self.core.units();
+        let pos = |u: u32, off: u32| -> Option<(Pos, Option<BlockId>)> {
+            let u = units.get(u as usize)?;
+            if self.core.is_hidden(u.id) { return None }
+            let off = match self.core.text_of(u.id) {
+                Some(t) if u.text => { let mut o = (off as usize).min(t.text.len()); while !t.text.is_char_boundary(o) { o -= 1 } o }
+                _ => 0,
+            };
+            Some((Pos::new(u.id, off), u.scope))
+        };
+        let (Some((anchor, a)), Some((head, h))) = (pos(at[0], at[1]), pos(at[2], at[3])) else { return };
+        self.core.sel = if a == h { Selection { anchor, head } } else { Selection::caret(head) };
+    }
+
     pub fn restart_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.caret_visible = true;
         // Screenshot comparisons need a steady caret.
@@ -2454,6 +2483,9 @@ impl Editor {
             // Vim: Esc goes back to Normal, never into a block selection.
             self.discard_marked();
             self.vim.enter_normal(&mut self.core);
+        } else if let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block).filter(|_| self.core.sel.is_collapsed()) {
+            // In a table cell, as 飞书: Esc selects the cell itself (the cell outlined, its 填充柄 at the corner).
+            self.core.select_cells(super::table::CellSel { table, anchor: (r, c), head: (r, c), kind: super::table::CellSelKind::Range });
         } else {
             let h = self.core.sel.head.block;
             self.core.select_block(h);
@@ -3115,7 +3147,6 @@ impl Editor {
         window.focus(&self.focus, cx);
         self.cm.text_sel = None;
         self.hide_peek(cx);
-        self.tables.quiet_caption = None;
         let was = (showing && self.core.sel.is_collapsed()).then_some(self.core.sel.head);
         self.touch.menu = false;
         self.touch_down(ev, window, cx);
@@ -3706,6 +3737,13 @@ impl Editor {
             BlockAct::HeaderRow => self.core.table_toggle_header_row(block),
             BlockAct::HeaderCol => self.core.table_toggle_header_col(block),
             BlockAct::DistributeCols => self.core.table_distribute(block),
+            BlockAct::Caption => {
+                self.core.clear_block_sel();
+                self.core.cell_sel = None;
+                self.tables.caption_open = Some((block, false));
+                self.focus_caption(block, super::caption::CaptionKind::Table, window, cx);
+                return;
+            }
         }
         window.focus(&self.focus, cx);
         self.changed(window, cx);
@@ -3846,6 +3884,8 @@ pub enum BlockAct {
     HeaderRow,
     HeaderCol,
     DistributeCols,
+    /// A table's 添加标题 / 编辑标题: its caption line opens with the caret in it.
+    Caption,
 }
 
 impl EntityInputHandler for Editor {

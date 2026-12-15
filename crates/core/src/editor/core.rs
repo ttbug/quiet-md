@@ -328,12 +328,34 @@ pub fn word_at(s: &str, offset: usize) -> Range<usize> {
         let end = s[r.end..].char_indices().find(|(_, c)| !cjk(*c)).map_or(s.len(), |(i, _)| r.end + i);
         let at = offset - start;
         let mut prev = 0;
-        for b in icu_segmenter::WordSegmenter::new_dictionary(Default::default()).segment_str(&s[start..end]) {
+        let Ok(seg) = icu_segmenter::WordSegmenter::try_new_dictionary_unstable(&CjDictionary, Default::default()) else { return r };
+        for b in seg.as_borrowed().segment_str(&s[start..end]) {
             if b > at { return start + prev..start + b }
             prev = b;
         }
     }
     r
+}
+
+/// ICU's compiled data with the Chinese–Japanese dictionary only: the Thai, Lao, Khmer and Burmese ones
+/// (`SegmenterDictionaryExtendedV2`, ~1 MB) are never asked for here (`cjk` runs alone reach ICU), and
+/// answering "not found" for them keeps them out of the binary, as `new_dictionary` would not.
+#[cfg(not(target_arch = "wasm32"))]
+struct CjDictionary;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod cj_dictionary {
+    use icu_provider::prelude::*;
+    use icu_segmenter::provider::*;
+    macro_rules! baked { ($($m:ty),*) => { $(impl DataProvider<$m> for super::CjDictionary {
+        fn load(&self, req: DataRequest) -> Result<DataResponse<$m>, DataError> { Baked.load(req) }
+    })* } }
+    baked!(SegmenterBreakWordV1, SegmenterBreakWordOverrideV1, SegmenterDictionaryAutoV2, SegmenterBreakGraphemeClusterV1);
+    impl DataProvider<SegmenterDictionaryExtendedV2> for super::CjDictionary {
+        fn load(&self, req: DataRequest) -> Result<DataResponse<SegmenterDictionaryExtendedV2>, DataError> {
+            Err(DataErrorKind::IdentifierNotFound.with_req(SegmenterDictionaryExtendedV2::INFO, req))
+        }
+    }
 }
 
 /// Han, kana: the scripts written without spaces between words.
@@ -4696,6 +4718,13 @@ mod tests {
         assert_eq!(w("选区跟着滚动", "滚"), "滚动");
         assert_eq!(w("日本語を勉強します", "勉"), "勉強");
         assert_eq!(w("文字。下一句", "。"), "。");
+        // Thai, Lao, Khmer, Burmese: UAX #29's words as before (ICU's dictionaries for them aren't carried)
+        for (s, at) in [("ทุกสองสัปดาห์", "สอง"), ("ພາສາລາວ", "ລາວ"), ("ភាសាខ្មែរ", "ខ្មែរ"), ("မြန်မာစာ", "စာ"), ("中文ทุกสอง", "ทุก")] {
+            let i = s.find(at).unwrap();
+            let r = word_at(s, i);
+            let uax = s.split_word_bound_indices().find(|(j, x)| i >= *j && i < j + x.len()).map(|(j, x)| j..j + x.len()).unwrap();
+            assert_eq!(r, uax, "{s}");
+        }
     }
 
     fn id(c: &Core, n: usize) -> BlockId {

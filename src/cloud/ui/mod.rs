@@ -92,6 +92,8 @@ pub enum Act {
     DeleteAccount,
     /// Sync on or off for a top-level folder (key).
     Toggle(String, bool),
+    /// 设置 › 同步's 云同步 switch (turned off signed in: asked first, `space::Ask::SyncOff`).
+    SyncSwitch(bool),
     /// A library from the cloud into a new folder here (library id, its name): pick where.
     /// Pick where, then bring the cloud folder here (a folder that also has files of its own).
     Download(String, String),
@@ -104,6 +106,8 @@ pub enum Act {
     /// Pause (true) or resume a first upload or download.
     Pause(String, bool),
     SyncNow(String),
+    /// A folder's 复制同步日志: what its sync did lately, for a bug report (no document contents).
+    CopyLog(String),
     /// First sync with files on both sides: put the two together.
     Merge(String),
     /// A file in a top-level folder (key, path in it) shown in the file manager.
@@ -253,6 +257,22 @@ fn fix(label: &str, act: Act, primary: bool) -> Fix { Fix { label: label.to_stri
 /// The file named in a path, for a sentence.
 fn file_name(p: &str) -> &str { p.rsplit(['/', '\\']).next().unwrap_or(p) }
 
+/// Why one file didn't come, in a few words.
+/// A folder that syncs with a file or a few left out (`Reason::Missing`): orange, not red — red is a folder
+/// that stopped (the user, 12-14: 「已同步 · 1 个文件没下载」).
+pub fn missing_line(n: usize) -> String {
+    format!("{} · {}", tr("已同步", "Synced"), crate::localized_count!(n, "{} 个文件没下载", "{} file not downloaded", "{} files not downloaded", n))
+}
+
+pub fn missing_why(w: &fdl_core::remote::engine::Why) -> &'static str {
+    use fdl_core::remote::engine::Why;
+    match w {
+        Why::Gone => tr("云端缺少它的内容", "its contents are missing from the cloud"),
+        Why::Unwritable(_) => tr("这台设备写不进这个文件", "this device can’t write it"),
+        Why::Failed(_) => tr("下载多次失败", "its download kept failing"),
+    }
+}
+
 /// Why a folder needs the person, in one plain sentence, and what to do about it (`quota`: the
 /// account's space, for the full-space sentence).
 pub fn reason(f: &FolderSync, r: &Reason, quota: Option<u64>) -> (String, Vec<Fix>) {
@@ -276,6 +296,13 @@ pub fn reason(f: &FolderSync, r: &Reason, quota: Option<u64>) -> (String, Vec<Fi
                 _ => crate::localized_count!(files.len(), "{} 个文件的名字在这台电脑上不能用，没有下载。在另一台电脑上给它们改个名字就好。", "{} file has a name this computer can’t use, so it wasn’t downloaded. Rename it on the other computer.", "{} files have names this computer can’t use, so they weren’t downloaded. Rename them on the other computer.", files.len()),
             },
             vec![again()],
+        ),
+        Reason::Missing { files } => (
+            match files.as_slice() {
+                [(p, why)] => crate::localized_format!("「{}」没能下载到这台设备（{}），其他文件照常同步，稍后会自动重试。", "“{}” couldn’t be downloaded to this device ({}). Everything else syncs, and it’s retried automatically.", file_name(p), missing_why(why)),
+                _ => crate::localized_count!(files.len(), "{} 个文件没能下载到这台设备，其他文件照常同步，稍后会自动重试。", "{} file couldn’t be downloaded to this device. Everything else syncs, and it’s retried automatically.", "{} files couldn’t be downloaded to this device. Everything else syncs, and they’re retried automatically.", files.len()),
+            },
+            vec![again(), fix(tr("复制同步日志", "Copy Sync Log"), Act::CopyLog(key.clone()), false)],
         ),
         Reason::Locked => (
             tr("本机文件都完好，只是这台设备还不能同步这个加密文件夹。在另一台已登录的设备上允许，或输入恢复码，就能恢复同步。", "Your local files are safe; this device just can’t sync this encrypted folder yet. Allow this device on another signed-in device, or enter your recovery code, to start syncing.").to_string(),
@@ -372,6 +399,7 @@ impl Workspace {
             Act::CancelAdd => Cloud::cancel_add(cx),
             Act::RemoveSignIn(p) => Cloud::remove_sign_in(&p, cx),
             Act::CancelSignIn => Cloud::cancel_sign_in(cx),
+            Act::SyncSwitch(on) => Cloud::set_sync(on, cx),
             Act::SignOut => Cloud::sign_out(cx),
             Act::SignOutEverywhere => Cloud::sign_out_everywhere(cx),
             Act::SignOutDevice(id) => Cloud::revoke_session(&id, cx),
@@ -529,6 +557,10 @@ impl Workspace {
             Act::UpgradeServer => Cloud::upgrade_server(cx),
             Act::DismissSetup => Cloud::dismiss_setup(cx),
             Act::SyncNow(key) => Cloud::sync_now(Some(&key), cx),
+            Act::CopyLog(key) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(Cloud::sync_log(&key, cx)));
+                self.show_toast_with(crate::design::Toast::new(crate::design::ToastTone::Success, tr("已复制同步日志", "Sync log copied")), cx);
+            }
             Act::Merge(key) => Cloud::merge_first(&key, cx),
             Act::Go(sub) => {
                 self.pref_menu = None;

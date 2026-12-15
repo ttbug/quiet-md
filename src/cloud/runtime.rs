@@ -165,6 +165,10 @@ pub struct Runtime {
     pub cloudflare: bool,
     /// End-to-end encryption: what was last seen of it, and a pairing under way.
     pub e2ee: super::e2ee::State,
+    /// 设置 › 同步's 云同步 switch off while signed in ([`local::switched_off`]): no folder syncs, nothing is asked.
+    pub off: bool,
+    /// The switch turned on while signed out: the ways to sign in show until one goes through or is cancelled.
+    pub wanting: bool,
 }
 
 impl Runtime {
@@ -173,6 +177,7 @@ impl Runtime {
         let home = Home::new();
         let (mut rt, rx) = Runtime::with(home.clone(), http_for(&home.base, None));
         rt.known = local::known_servers(&home.data);
+        rt.off = local::switched_off(&home.data);
         boot(home, rt.events.clone());
         (rt, rx)
     }
@@ -182,7 +187,7 @@ impl Runtime {
         let (tx, rx) = channel();
         let rt = Runtime {
             http, home, events: tx, token: None, device: None, workers: HashMap::new(), states: HashMap::new(),
-            usage: None, libraries: vec![], sessions: vec![], deleted: vec![], export: None, space: None, signing_in: None, sign_ins: vec![], adding: None, sign_in_error: None, joining: vec![], linking: Default::default(), last_account: None, account_retry: None, last_focus_pull: None, e2ee: Default::default(),
+            usage: None, libraries: vec![], sessions: vec![], deleted: vec![], export: None, space: None, signing_in: None, sign_ins: vec![], adding: None, sign_in_error: None, joining: vec![], linking: Default::default(), last_account: None, account_retry: None, last_focus_pull: None, e2ee: Default::default(), off: false, wanting: false,
             server: None, setup: None, known: vec![], cloudflare: false,
         };
         (rt, rx)
@@ -221,6 +226,7 @@ impl Runtime {
 
     /// Starts the threads of every linked folder that has none, stops those no longer linked.
     pub fn reconcile(&mut self) {
+        if self.off { self.workers.clear(); return }
         let links = self.home.load().folders;
         self.workers.retain(|k, _| links.iter().any(|l| &l.key == k));
         let Some(ctx) = self.ctx() else { self.workers.clear(); return };
@@ -268,6 +274,7 @@ impl Runtime {
     /// The account's usage and libraries, at most once a minute unless `force`d.
     pub fn refresh_account(&mut self, force: bool) {
         if !force && self.last_account.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return }
+        if self.off { return }
         let Some(token) = self.token.clone() else { return };
         self.last_account = Some(Instant::now());
         let (home, http, tx) = (self.home.clone(), self.http.clone(), self.events.clone());
@@ -595,6 +602,11 @@ fn sync_loop(ctx: Ctx, link: Link, rx: Receiver<Cmd>, busy: Arc<AtomicBool>, pau
         }
         // Stopped (the folder renamed or merged, the app quitting): not paused by the person, the link stays on.
         if let Ok((Done::Paused { .. }, _)) = &r { if stop.load(Ordering::SeqCst) { return } paused.store(true, Ordering::SeqCst); let _ = ctx.home.update(|c| if let Some(l) = c.link_mut(&key) { l.paused = true }); }
+        // what moved, and what didn't come (for 复制同步日志)
+        if let Ok((_, o)) = &r && (!o.downloaded.is_empty() || !o.uploaded.is_empty() || !o.missing.is_empty() || !o.conflicts.is_empty()) {
+            log(&format!("cloud: {} synced: {} down, {} up, {} merged, {} conflicts, {} not downloaded", link.path.display(), o.downloaded.len(), o.uploaded.len(), o.merged.len(), o.conflicts.len(), o.missing.len()));
+            for (p, w) in &o.missing { log(&format!("cloud: {} not downloaded: {p} ({w:?})", link.path.display())) }
+        }
         match &r {
             Ok(_) => { failures = 0; blocked = false }
             Err(e) => {

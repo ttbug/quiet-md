@@ -386,6 +386,14 @@ pub struct Settings {
     pub trash_days: Option<u32>,    /// The main window's tabs and split panes, as the app writes them (`src/tabs.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tabs: Option<serde_json::Value>,
+    /// The main window's sidebar as it was left: the folders open in it, the top-level folders and
+    /// sections folded (`src/restore.rs`). `None`: never written, a first launch opens as it always has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_tree: Option<serde_json::Value>,
+    /// Where the caret was left in each page, the most recent first (`src/restore.rs`): the document
+    /// id, then the anchor's and the head's selectable stop and offset in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carets: Vec<(String, [u32; 4])>,
 }
 
 impl Settings {
