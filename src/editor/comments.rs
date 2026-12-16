@@ -34,6 +34,8 @@ const HEAD: f32 = 40.;
 const SHADE: f32 = 32.;
 /// Between two cards pushed apart.
 const CARD_GAP: f32 = 20.;
+/// Below the last card, with the page scrolled to its end.
+const CARD_END: f32 = 40.;
 /// A card not measured yet.
 const CARD_H: f32 = 96.;
 /// A pane narrower than this (a split pane, a narrow window) has no column: its marks in the margin,
@@ -115,6 +117,15 @@ pub struct CommentUi {
     /// (another picked, one grown) eases there over `SLIDE` (飞书's transform 0.3s); kept relative
     /// to the anchor, the page scrolling moves it at once.
     slide: RefCell<HashMap<String, (f32, f32, web_time::Instant)>>,
+    /// The cards showing: where each anchor was and how far the page was scrolled then, for one whose
+    /// words are scrolled off the page (not laid out any more) while its card still shows.
+    kept: HashMap<String, (f32, f32)>,
+    /// The page's end, above the empty space below it, as last drawn (window coordinates).
+    pub(super) end: Rc<Cell<Option<Pixels>>>,
+    /// How far the page was scrolled as last drawn: what `kept` and `end` go by, as every other place read here does.
+    pub(super) drawn: Rc<Cell<f32>>,
+    /// The empty space the cards need below the page's end, so the last one scrolls in whole.
+    pub(super) room: f32,
 }
 
 /// How long a card takes to slide to its new place (飞书: `transform 0.3s cubic-bezier(0, 0, 0.52, 1)`).
@@ -204,7 +215,7 @@ impl CommentUi {
             // 设置 › 编辑 › 评论栏 需要时打开: a page opens with the pane folded, the top bar's 评论 opens it
             hidden: on_demand(), active: None, hover: None, draft: None, page_open: false, page_field, page_box: 1, history: false, reacting: None, new_field, reply_field, editing: None, edit_field, menu: None, menu_at: None, ctx_thread: None, removed: None, orphaned: 0,
             heights: Rc::default(), sel_seen: None, spans: Rc::default(), live: Rc::default(), generation: None, sheet: false,
-            at: None, picked: vec![], at_box: Rc::default(), tools_box: Rc::default(), anchors_seen: RefCell::default(), pin_off: None, text_sel: None, shown_off: Rc::default(), slide: RefCell::default(), peek: Default::default(),
+            at: None, picked: vec![], at_box: Rc::default(), tools_box: Rc::default(), anchors_seen: RefCell::default(), pin_off: None, text_sel: None, shown_off: Rc::default(), slide: RefCell::default(), kept: HashMap::new(), end: Rc::default(), drawn: Rc::default(), room: 0., peek: Default::default(),
         }, subs)
     }
 }
@@ -579,6 +590,12 @@ impl Editor {
         })
     }
 
+    /// A thread's words are on a row above or below the window (not folded away or gone).
+    fn anchor_off(&self, t: &Thread) -> bool {
+        let Some(ix) = self.cm.spans.iter().find(|s| s.id == t.id).and_then(|s| self.item_of(s.block)) else { return false };
+        self.list.bounds_for_item(ix).is_none_or(|b| !b.intersects(&self.list.viewport_bounds()))
+    }
+
     fn draft_y(&self, d: &Draft) -> Option<f32> {
         let p = if pos_le(&self.core, d.sel.anchor, d.sel.head) { d.sel.anchor } else { d.sel.head };
         match d.block_sel { Some(b) => self.block_rect(b.anchor.min(b.head)).map(|r| self.rel(r.origin).y.as_f32()), None => self.point_of(p).map(|(q, _)| self.rel(q).y.as_f32()) }
@@ -607,6 +624,7 @@ impl Editor {
             if f.is_focused(window) { d.focused = true } else if d.focused && f.text.trim().is_empty() { self.cm.draft = None; }
         }
         let pane = self.pane_size();
+        if !self.comment_column() { self.cm.kept.clear(); self.cm.room = 0.; }
         // Code commented as a whole: a bar in the margin beside it.
         let bars = self.block_bars();
         let history = self.history_popover(window, cx);
@@ -630,7 +648,11 @@ impl Editor {
         }
         // Cards in the order of their anchors.
         const DRAFT: &str = "\u{0}draft";
-        let mut cards: Vec<(String, f32)> = self.pane_threads().iter().filter_map(|t| Some((t.id.clone(), self.anchor_y(t)?))).collect();
+        let scrolled = self.cm.drawn.get();
+        // words scrolled out from under their card: where they were, moved as the page has since
+        let kept = std::mem::take(&mut self.cm.kept);
+        let mut cards: Vec<(String, f32)> = self.pane_threads().iter()
+            .filter_map(|t| Some((t.id.clone(), self.anchor_y(t).or_else(|| kept.get(&t.id).filter(|_| self.anchor_off(t)).map(|(y, at)| y + scrolled - at))?))).collect();
         let typing = self.cm.new_field.read(cx).is_focused(window);
         if let Some(y) = self.cm.draft.clone().filter(|d| !d.page).and_then(|d| self.draft_y(&d)) { cards.push((DRAFT.to_string(), y)) }
         cards.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -649,6 +671,14 @@ impl Editor {
         for i in start + 1..ys.len() { ys[i] = ys[i].max(ys[i - 1] + h(&cards[i - 1].0) + CARD_GAP); }
         for i in (0..start).rev() { ys[i] = ys[i].min(ys[i + 1] - h(&cards[i].0) - CARD_GAP); }
         let view_h = pane.height.as_f32();
+        self.cm.kept = cards.iter().zip(&ys).filter(|((id, _), y)| id != DRAFT && **y < view_h && **y + h(id) > 0.).map(|((id, a), _)| (id.clone(), (*a, scrolled))).collect();
+        // The page scrolls on until the last card is whole above its bottom (飞书): its end gets the room
+        // the cards reach past it. Sub-pixel noise doesn't count, every change measures the row again.
+        if let Some(end) = self.cm.end.get() {
+            let low = cards.iter().zip(&ys).map(|((id, _), y)| y + h(id)).fold(f32::MIN, f32::max);
+            let room = room_below(low, self.rel(point(px(0.), end)).y.as_f32());
+            if (room - self.cm.room).abs() > 1. { self.cm.room = room; window.request_animation_frame(); }
+        }
         // Cards scroll under the head (飞书). The clip reaches SHADE past the column's sides: the picked
         // card's lift is never cut along the column's edge, 12 from the card (the column has the page's
         // ground, nothing to keep apart); above, the head covers what scrolls under it.
@@ -1583,6 +1613,9 @@ impl IconBtn {
     }
 }
 
+/// What the cards need below the page's end at `end`, the lowest reaching down to `low`.
+fn room_below(low: f32, end: f32) -> f32 { if low <= end { 0. } else { (low - end + CARD_END).ceil() } }
+
 /// `a` comes before `b` (or is `b`) in the page's order.
 fn pos_le(core: &super::core::Core, a: Pos, b: Pos) -> bool {
     if a.block == b.block { return a.offset <= b.offset }
@@ -1607,4 +1640,18 @@ fn sel_rects(l: &TextLayout, r: Range<usize>) -> Vec<Bounds<Pixels>> {
     if b.y > a.y + lh { v.push(Bounds::from_corners(point(bx.left(), a.y + lh), point(bx.right(), b.y))) }
     v.push(Bounds::from_corners(point(bx.left(), b.y), point(b.x, b.y + lh)));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn the_page_makes_room_for_its_last_card() {
+        // ends above the page's end: no room wanted
+        assert_eq!(room_below(300., 300.), 0.);
+        // past it: to its foot and a little more, whichever way the page is scrolled
+        assert_eq!(room_below(500.5, 300.), 241.);
+        assert_eq!(room_below(-99.5, -300.), 241.);
+    }
 }

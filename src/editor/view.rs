@@ -790,6 +790,35 @@ impl Editor {
         (top.item_ix > 0 || top.offset_in_item > px(0.)).then(|| (top.item_ix, f32::from(top.offset_in_item)))
     }
 
+    /// Where the caret is, to be written down (src/restore.rs): the anchor's and the head's
+    /// selectable stop and offset in it. `None` in a 画板 or a 数据表 file, which have none.
+    pub fn caret_place(&self) -> Option<[u32; 4]> {
+        if self.board_file || self.table_file { return None }
+        let units = self.core.units();
+        let ix = |b| units.iter().position(|u| u.id == b).map(|i| i as u32);
+        let s = self.core.sel;
+        Some([ix(s.anchor.block)?, s.anchor.offset as u32, ix(s.head.block)?, s.head.offset as u32])
+    }
+
+    /// The caret back where `caret_place` found it, as the page opens; nothing when the page has
+    /// changed so that it no longer fits (fewer stops, or the two ends now in different tables).
+    /// The page isn't scrolled to it: the 阅读位置 says where the page is.
+    pub fn put_caret(&mut self, at: [u32; 4]) {
+        if self.board_file || self.table_file { return }
+        let units = self.core.units();
+        let pos = |u: u32, off: u32| -> Option<(Pos, Option<BlockId>)> {
+            let u = units.get(u as usize)?;
+            if self.core.is_hidden(u.id) { return None }
+            let off = match self.core.text_of(u.id) {
+                Some(t) if u.text => { let mut o = (off as usize).min(t.text.len()); while !t.text.is_char_boundary(o) { o -= 1 } o }
+                _ => 0,
+            };
+            Some((Pos::new(u.id, off), u.scope))
+        };
+        let (Some((anchor, a)), Some((head, h))) = (pos(at[0], at[1]), pos(at[2], at[3])) else { return };
+        self.core.sel = if a == h { Selection { anchor, head } } else { Selection::caret(head) };
+    }
+
     pub fn restart_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.caret_visible = true;
         // Screenshot comparisons need a steady caret.
@@ -2138,6 +2167,58 @@ impl Editor {
         self.changed(window, cx);
     }
 
+    fn on_page_up(&mut self, _: &k::PageUp, window: &mut Window, cx: &mut Context<Self>) { self.page_key(false, false, window, cx) }
+    fn on_page_down(&mut self, _: &k::PageDown, window: &mut Window, cx: &mut Context<Self>) { self.page_key(true, false, window, cx) }
+    fn on_select_page_up(&mut self, _: &k::SelectPageUp, window: &mut Window, cx: &mut Context<Self>) { self.page_key(false, true, window, cx) }
+    fn on_select_page_down(&mut self, _: &k::SelectPageDown, window: &mut Window, cx: &mut Context<Self>) { self.page_key(true, true, window, cx) }
+
+    /// PageUp / PageDown (#758): the page moves a screen less two lines, and the caret goes to where
+    /// it was on the screen (Shift: the selection's end with it), as a browser's text does; with
+    /// the page already at its top or end, to the document's start or end.
+    fn page_key(&mut self, down: bool, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(window, cx) { return }
+        self.list_menu_key(ListKey::CloseAndPass, window, cx);
+        self.core.clear_block_sel();
+        let vp = self.list.viewport_bounds();
+        let h = self.core.sel.head;
+        let caret = self.cache.borrow().get(&h.block).map(|l| {
+            let p = if self.caret_row_end == Some((h.block, h.offset)) { l.position_at_row_end(h.offset) } else { l.position_for(h.offset) };
+            point(p.x, p.y + px(4.))
+        }).filter(|p| vp.contains(p));
+        let x = self.goal_x.or(caret.map(|p| p.x)).unwrap_or(vp.left());
+        // (a caret out of sight: the line nearest the edge the page comes in from)
+        let at = point(x, caret.map_or(if down { vp.top() + px(8.) } else { vp.bottom() - px(8.) }, |p| p.y));
+        let before = self.list.scroll_px_offset_for_scrollbar().y;
+        let step = (vp.size.height - px(48.)).max(px(48.));
+        self.list.scroll_by(if down { step } else { -step });
+        cx.notify();
+        // The page is laid out at its new place the frame after next.
+        cx.on_next_frame(window, move |_, window, cx| cx.on_next_frame(window, move |e, window, cx| e.page_land(down, extend, at, before, window, cx)));
+    }
+
+    fn page_land(&mut self, down: bool, extend: bool, at: Point<Pixels>, before: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let moved = (self.list.scroll_px_offset_for_scrollbar().y - before).abs() >= px(1.);
+        let p = if moved { self.pos_at(at) } else { None };
+        match p {
+            Some((p, row_end)) => {
+                self.set_caret(p, extend);
+                self.caret_row_end = row_end.then_some((p.block, p.offset));
+                self.goal_x = Some(at.x);
+            }
+            None if down => {
+                let Some(id) = self.core.units().last().map(|u| u.id) else { return };
+                let len = self.core.len_of(id);
+                self.set_caret(Pos::new(id, len), extend);
+                self.goal_x = None;
+            }
+            None => {
+                self.set_caret(Pos::new(TITLE, 0), extend);
+                self.goal_x = None;
+            }
+        }
+        self.changed(window, cx);
+    }
+
     fn on_doc_start(&mut self, _: &k::DocStart, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard(window, cx) {
             return;
@@ -2991,6 +3072,10 @@ impl Editor {
             .on_action(guard(cx, Self::on_select_line_start))
             .on_action(guard(cx, Self::on_select_line_end))
             .on_action(guard(cx, Self::on_doc_start))
+            .on_action(guard(cx, Self::on_page_up))
+            .on_action(guard(cx, Self::on_page_down))
+            .on_action(guard(cx, Self::on_select_page_up))
+            .on_action(guard(cx, Self::on_select_page_down))
             .on_action(guard(cx, Self::on_doc_end))
             .on_action(guard(cx, Self::on_select_to_doc_start))
             .on_action(guard(cx, Self::on_select_to_doc_end))

@@ -167,7 +167,7 @@ fn apply(e: Event, cx: &mut App) {
                 Err(e) => { let s = local::folder_state(&SyncState::Off, &Err(e)); rt.states.insert(key, s); }
             }
         }
-        Event::Flush(ack) => { flush_windows(cx); let _ = ack.send(()); }
+        Event::Flush(ack) => { flush_windows(true, cx); let _ = ack.send(()); }
         Event::Server(info) => { rt.server = Some(info); rt.remember_seen() }
         // The country found once the token page was left (or the deploy begun) changes nothing.
         Event::Setup(Some(Setup::Token { china, .. })) => if let Some(Setup::Token { china: c, .. }) = &mut rt.setup { *c = china },
@@ -202,10 +202,11 @@ pub(super) fn toast(cx: &mut App, tone: crate::design::ToastTone, m: String) {
     }
 }
 
-/// Every window saves what it holds (sync is about to look at the files).
-pub fn flush_windows(cx: &mut App) {
+/// Every window saves what it holds; `in_use`: sync is about to look at the files, as it does every
+/// little while, and a 数据库 cell being typed in stays open.
+pub fn flush_windows(in_use: bool, cx: &mut App) {
     for h in cx.windows().into_iter().filter_map(|w| w.downcast::<crate::app::Workspace>()) {
-        let _ = h.update(cx, |w, _, cx| if !w.store.file_task_busy() && !w.tree_writes_pending() { w.flush(cx); });
+        let _ = h.update(cx, |w, _, cx| if !w.store.file_task_busy() && !w.tree_writes_pending() { if in_use { w.flush_in_use(cx); } else { w.flush(cx); } });
     }
 }
 
@@ -1014,7 +1015,7 @@ pub fn resolve(record: &Path, keep: Keep, cx: &mut App) -> anyhow::Result<()> {
     let root = top_path(&key, cx).ok_or_else(|| anyhow::anyhow!("folder {key} isn't open"))?;
     let pick = match keep { Keep::Mine => Pick::Mine, Keep::Theirs => Pick::Theirs, Keep::Both => Pick::Both };
     // The windows' edits first: the pick applies to what is on disk.
-    flush_windows(cx);
+    flush_windows(false, cx);
     // the file gone (deleted or moved away), Theirs and Both bring theirs back
     conflict::settle(&root, record, pick)?;
     recount(&key, cx);

@@ -34,6 +34,10 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ${{ matrix.os || 'ubuntu-22.04' }}
     timeout-minutes: 30
+    # The iOS entry needs a macOS runner, which GitHub sometimes can't give ("not acquired by Runner … capacity",
+    # three pushes in a row on 12-15): that is no failure of the code, so it doesn't turn main red. Its result still
+    # shows here when it runs, and the nightly macOS job checks the same target in full.
+    continue-on-error: ${{ matrix.os == 'macos-15' }}
     strategy:
       fail-fast: false
       matrix:

@@ -1718,20 +1718,6 @@ impl Editor {
             ))
             .when(on(Tool::Color), |d| d.child(self.color_split("tb-color", matches!(dropdown, Some(Menu::Color)), cx)))
             .when(items.iter().any(|i| matches!(i.0, Tool::Bold | Tool::Strike | Tool::Italic | Tool::Underline | Tool::Link | Tool::Code | Tool::Equation | Tool::Color)), |d| d.child(sep()))
-            .when(on(Tool::Comment), |d| d.child(
-                // 评论 (comments.md 5): a card for a new comment beside the page
-                Toggle::new("tb-comment")
-                    .editor_icon("comment")
-                    .tip_above(crate::settings::text("评论"), Some(crate::shortcuts::hint("editor::AddComment", "⌘ + Option + M")))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|e, _, window, cx| {
-                            cx.stop_propagation();
-                            e.menu = None;
-                            e.start_comment(window, cx);
-                        }),
-                    ),
-            ))
             .child(
                 Button::ghost("tb-more")
                     .sized(ButtonSize::Sm)
@@ -1747,6 +1733,20 @@ impl Editor {
                         }),
                     ),
             )
+            .when(on(Tool::Comment), |d| d.child(
+                // 评论 (comments.md 5): a card for a new comment beside the page
+                Toggle::new("tb-comment")
+                    .editor_icon("comment")
+                    .tip_above(crate::settings::text("评论"), Some(crate::shortcuts::hint("editor::AddComment", "⌘ + Option + M")))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|e, _, window, cx| {
+                            cx.stop_propagation();
+                            e.menu = None;
+                            e.start_comment(window, cx);
+                        }),
+                    ),
+            ))
             .when(agent, |d| d.child(sep())
                 .child(crate::agent_panel::ask_button("tb-ask", crate::agent_panel::host_name()).on_mouse_down(MouseButton::Left, cx.listener(|e, _, _, cx| { cx.stop_propagation(); e.ask_agent(cx); }))));
 

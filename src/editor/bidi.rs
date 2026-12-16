@@ -175,6 +175,35 @@ mod tests {
         assert_eq!(ranges_for(&l, text, all, 2..6), [(px(0.), px(10.)), (px(20.), px(40.))]);
     }
 
+    /// The text system of Linux, Android and the web gives a right-to-left line's glyphs from left to right as the
+    /// others do, so a wrapped paragraph's rows each start at their left end (#721: on Android every row but the last
+    /// stood its own width too far left). The font here has no Arabic: its empty boxes are laid out the same.
+    #[test]
+    fn wrapped_rtl_rows_start_at_their_left_end() {
+        use gpui::{FontRun, PlatformTextSystem};
+        use std::{borrow::Cow, sync::Arc};
+        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Inter"));
+        platform.add_fonts(vec![Cow::Borrowed(include_bytes!("../../web/fonts/Inter-Regular.ttf"))]).unwrap();
+        let font_id = platform.font_id(&gpui::font("Inter")).unwrap();
+        let arabic = "ربنا لا تزغ قلوبنا بعد أن هديتنا وهب لنا من لدنك رحمة إنك أنت الوهاب";
+        for text in [arabic.to_string(), format!("{arabic} Quiet 2026 {arabic}"), format!("Latin first {arabic}")] {
+            let l = platform.layout_line(&text, px(16.), &[FontRun { font_id, len: text.len() }]);
+            let xs: Vec<f32> = l.runs.iter().flat_map(|r| &r.glyphs).map(|g| f32::from(g.position.x)).collect();
+            assert!(xs.len() > 20 && xs.windows(2).all(|w| w[0] <= w[1]), "{text}: {xs:?}");
+            let ts = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform.clone())));
+            let run = gpui::TextRun { len: text.len(), font: gpui::font("Inter"), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+            let line = ts.shape_text(text.clone().into(), px(16.), &[run], Some(px(200.)), None).unwrap().remove(0);
+            let runs = &line.unwrapped_layout.runs;
+            let glyphs: Vec<(usize, usize, f32)> = runs.iter().enumerate().flat_map(|(r, run)| run.glyphs.iter().enumerate().map(move |(g, x)| (r, g, f32::from(x.position.x)))).collect();
+            let starts: Vec<usize> = std::iter::once(0).chain(line.wrap_boundaries().iter().map(|b| glyphs.iter().position(|g| (g.0, g.1) == (b.run_ix, b.glyph_ix)).unwrap())).collect();
+            assert!(starts.len() > 2, "{text}: wraps");
+            for (i, &at) in starts.iter().enumerate() {
+                let row = &glyphs[at..starts.get(i + 1).copied().unwrap_or(glyphs.len())];
+                assert!(row.iter().all(|g| g.2 >= row[0].2 && g.2 < row[0].2 + 201.), "{text}: row {i} runs off its left end: {row:?}");
+            }
+        }
+    }
+
     /// A right-to-left title keeps its word order as one line (the sidebar, tabs, the path
     /// above a page: #597, where Windows drew the second word first). One run, and a run
     /// per word (each set a hair larger, as a run after another is); Arabic, Hebrew, and

@@ -1389,7 +1389,7 @@ pub(crate) fn phone_sheet(id: &'static str, title: SharedString, tall: bool, bod
 }
 
 /// A short list of rows in a phone's sheet, scrolling when it runs long.
-fn sheet_rows(id: &'static str, rows: Vec<AnyElement>) -> AnyElement {
+pub(crate) fn sheet_rows(id: &'static str, rows: Vec<AnyElement>) -> AnyElement {
     // Rows keep their height: a short sheet scrolls rather than squeezing them.
     div().id(id).min_h_0().overflow_y_scroll().px(px(8.)).pb(px(8.)).flex().flex_col().children(rows.into_iter().map(|r| div().flex_none().child(r))).into_any_element()
 }

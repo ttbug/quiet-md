@@ -2717,4 +2717,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("下载多次失败", "tải xuống liên tục thất bại"),
     ("复制同步日志", "Sao chép nhật ký đồng bộ"),
     ("已复制同步日志", "Đã sao chép nhật ký đồng bộ"),
+    ("「{}」的排序", "Sắp xếp “{}”"),
+    ("手动排序时，文件夹不能单独排序", "Khi sắp xếp thủ công, thư mục không thể sắp xếp riêng"),
 ];

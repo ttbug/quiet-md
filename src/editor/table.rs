@@ -549,8 +549,8 @@ fn fill_knob(table: BlockId, filled: Option<Filled>, cx: &mut Context<Editor>) -
                     .child(item("table-fill-copy", "copy", "复制单元格", Fill::Copy))
                     .child(item("table-fill-series", "list-ordered", "填充序列", Fill::Series)))).with_priority(6)))
     });
-    // over the cells after this one, which paint later
-    deferred(div().absolute().inset_0().child(knob).children(opts)).with_priority(3).into_any_element()
+    // over the cells after this one, which paint later; under the page's toolbars and menus (priority 1 up, #753)
+    deferred(div().absolute().inset_0().child(knob).children(opts)).with_priority(0).into_any_element()
 }
 
 /// Places a child of a row-bar segment `top` px below its top edge, or, for

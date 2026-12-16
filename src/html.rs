@@ -5,7 +5,9 @@ use crate::model::*;
 use crate::theme;
 use crate::themes::{self, Kind, LineStyle, Style};
 use gpui::Hsla;
+use fdl_core::vfs::PathExt as _;
 use std::fmt::Write;
+use std::path::PathBuf;
 
 pub struct Options<'a> {
     /// Titles of the document's child pages (what 子页面列表 shows).
@@ -516,14 +518,24 @@ fn data_uri(src: &str) -> Option<String> {
             .then(|| src.to_string());
     }
     let remote = src.starts_with("http://") || src.starts_with("https://");
-    let path = if remote { crate::editor::image::cached_remote(src) } else { crate::store::export_path(src) };
-    let Some(bytes) = path.and_then(|p| crate::store::read_bounded(&p, 20 * 1024 * 1024).ok()) else {
-        return remote.then(|| src.replace('"', "%22"));
+    let read = |p: PathBuf| crate::store::read_bounded(&p, 20 * 1024 * 1024).ok();
+    // In the library, as written; else where the page finds it (#751: another top folder, a picture a
+    // .md links outside its vault, a path written on another computer), a picture's bytes alone.
+    let (bytes, inside) = if remote {
+        (crate::editor::image::cached_remote(src).and_then(read), true)
+    } else {
+        match crate::store::export_path(src).and_then(read) {
+            Some(b) => (Some(b), true),
+            None => (crate::store::image_path(src).filter(|p| p.fs_is_file()).and_then(read), false),
+        }
     };
+    let Some(bytes) = bytes else { return remote.then(|| src.replace('"', "%22")) };
+    let svg = |b: &[u8]| { let h = String::from_utf8_lossy(&b[..b.len().min(512)]); let h = h.trim_start_matches('\u{feff}').trim_start(); h.starts_with("<svg") || h.starts_with("<?xml") && h.contains("<svg") };
     let mime = match image::guess_format(&bytes) {
         Ok(f) => f.to_mime_type(),
-        Err(_) if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") => "image/svg+xml",
-        Err(_) => "image/png",
+        Err(_) if svg(&bytes) => "image/svg+xml",
+        Err(_) if inside => "image/png",
+        Err(_) => return None,
     };
     Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
@@ -680,6 +692,22 @@ mod tests {
         text.push("click", Marks { link: Some("javascript:alert(1)".into()), ..Default::default() });
         assert_eq!(inline(&text, crate::themes::active()), "click");
         assert_eq!(esc("'`\"<>"), "&#39;&#96;&quot;&lt;&gt;");
+    }
+
+    /// #751: a picture the page shows from outside the library (an absolute path) is in the PDF; a
+    /// file there that isn't a picture is not.
+    #[test]
+    fn exports_pictures_from_outside_the_library() {
+        let dir = fdl_core::vfs::TestDir::new("html-outside-pic");
+        std::fs::create_dir_all(&*dir).unwrap();
+        let mut png = vec![];
+        image::DynamicImage::new_rgba8(2, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        std::fs::write(dir.join("p.png"), &png).unwrap();
+        std::fs::write(dir.join("secret.txt"), b"not a picture").unwrap();
+        let uri = data_uri(&dir.join("p.png").to_string_lossy()).unwrap();
+        assert!(uri.starts_with("data:image/png;base64,"), "{uri}");
+        assert!(data_uri(&dir.join("secret.txt").to_string_lossy()).is_none());
+        assert!(data_uri(&dir.join("gone.png").to_string_lossy()).is_none());
     }
 
     /// No script runs in an export (the page says so), and a cell's 垂直对齐 is one of

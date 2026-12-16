@@ -2666,4 +2666,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("下载多次失败", "son téléchargement échoue sans cesse"),
     ("复制同步日志", "Copier le journal de synchronisation"),
     ("已复制同步日志", "Journal de synchronisation copié"),
+    ("「{}」的排序", "Trier « {} »"),
+    ("手动排序时，文件夹不能单独排序", "En tri manuel, un dossier ne peut pas avoir son propre tri"),
 ];
