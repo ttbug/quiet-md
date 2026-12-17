@@ -6,7 +6,8 @@
 //! 回滚 stands first, a group of two rows. The look of the list follows a changelog's quiet form (shadcn's, Linear's): a version and its date as a
 //! small heading, a muted outline badge on the current one, the points as a list. The newest
 //! stands open (its notes are long: the two rollback rows stay in sight below it), the rest fold
-//! to one line each and open on a click.
+//! to one line each and open on a click. Only the newest `PAGE_SIZE` versions show at first;
+//! 「更早的版本」 loads the next page of `PAGE_SIZE` below them.
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,9 +21,12 @@ use crate::theme;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Versions shown initially and added per click on 「更早的版本」.
+const PAGE_SIZE: usize = 5;
+
 /// One release: its version, date (yyyy-mm-dd, may be empty), the library layout it writes
 /// (`store::FORMAT` at its tag; 0 when not given) and notes in the reader's language.
-pub struct Release { pub version: &'static str, pub date: &'static str, pub format: u32, pub intro: Vec<&'static str>, pub items: Vec<Item> }
+pub struct Release { pub version: &'static str, pub date: &'static str, pub format: u32, pub intro: Vec<&'static str>, pub items: Vec<Item>, pub outro: Vec<&'static str> }
 
 /// A point, the points under it, and the one line the update card shows for it (`card`, written
 /// under the point as `<!-- card: … -->`: hidden on the page and on GitHub).
@@ -40,16 +44,18 @@ fn parse(text: &'static str, zh: bool) -> Option<Release> {
     let rest: Vec<&str> = lines.collect();
     let half = |head: &str| rest.iter().position(|l| l.trim_end() == head).map(|i| rest[i + 1..].iter().take_while(|l| !l.starts_with("## ")).copied().collect::<Vec<_>>());
     let section = if zh { half("## 中文").or_else(|| half("## English")) } else { half("## English").or_else(|| half("## 中文")) }?;
-    let (mut intro, mut items) = (vec![], Vec::<Item>::new());
+    let (mut intro, mut items, mut outro) = (vec![], Vec::<Item>::new(), vec![]);
     for line in section {
         if let Some(c) = card_line(line) { if let Some(i) = items.last_mut() { i.card = Some(c) } }
         else if let Some(t) = line.strip_prefix("- ") { items.push(Item { text: t.trim(), sub: vec![], card: None }) }
         else if let Some(t) = line.trim_start().strip_prefix("- ").filter(|_| line.starts_with(' ')) {
             match items.last_mut() { Some(i) => i.sub.push(t.trim()), None => items.push(Item { text: t.trim(), sub: vec![], card: None }) }
         }
-        else if !line.trim().is_empty() && items.is_empty() { intro.push(line.trim()) }
+        else if !line.trim().is_empty() {
+            if items.is_empty() { intro.push(line.trim()) } else { outro.push(line.trim()) }
+        }
     }
-    Some(Release { version, date: field("date"), format: field("format").parse().unwrap_or(0), intro, items })
+    Some(Release { version, date: field("date"), format: field("format").parse().unwrap_or(0), intro, items, outro })
 }
 
 /// `<!-- card: … -->`: a point's line on the update card.
@@ -58,19 +64,22 @@ fn card_line(line: &'static str) -> Option<&'static str> {
 }
 
 /// Every release up to this one, newest first: read once per language (the page drew every frame
-/// it scrolled, and read all the notes again each time).
+/// it scrolled, and read all the notes again each time). On the web `releases/` arrives in the late
+/// asset bundle, so an empty read is not cached.
 pub fn all() -> &'static [Release] {
     static READ: [std::sync::OnceLock<Vec<Release>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     let zh = matches!(crate::settings::lang(), crate::settings::Lang::Zh | crate::settings::Lang::ZhTw);
-    READ[zh as usize].get_or_init(|| {
-        let mut out: Vec<Release> = crate::assets::all()
-            .filter(|(p, _)| p.starts_with("releases/") && p.ends_with(".md"))
-            .filter_map(|(_, b)| std::str::from_utf8(b).ok().and_then(|t| parse(t, zh)))
-            .filter(|r| !crate::update::newer(r.version, VERSION))
-            .collect();
-        out.sort_by(|a, b| if crate::update::newer(a.version, b.version) { std::cmp::Ordering::Less } else if crate::update::newer(b.version, a.version) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
-        out
-    })
+    let slot = &READ[zh as usize];
+    if let Some(cached) = slot.get() { return cached }
+    let mut out: Vec<Release> = crate::assets::all()
+        .filter(|(p, _)| p.starts_with("releases/") && p.ends_with(".md"))
+        .filter_map(|(_, b)| std::str::from_utf8(b).ok().and_then(|t| parse(t, zh)))
+        .filter(|r| !crate::update::newer(r.version, VERSION))
+        .collect();
+    if out.is_empty() { return &[] }
+    out.sort_by(|a, b| if crate::update::newer(a.version, b.version) { std::cmp::Ordering::Less } else if crate::update::newer(b.version, a.version) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
+    let _ = slot.set(out);
+    slot.get().map(Vec::as_slice).unwrap_or(&[])
 }
 
 /// This version's notes, if they are there.
@@ -89,13 +98,29 @@ pub fn blocked(format: u32, library: u32) -> Option<&'static str> {
 thread_local! {
     /// Releases opened by a click past the newest, and the newest if folded.
     static TOGGLED: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
+    /// How many releases are shown on the page (starts at `PAGE_SIZE`, grows by `PAGE_SIZE`).
+    static SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(PAGE_SIZE) };
     /// Where each release's block was last laid out, by version: its top in the page's content and
     /// its height, with what the height depends on (open, language, text size, width).
     static PLACED: std::cell::RefCell<HashMap<&'static str, Placed>> = std::cell::RefCell::new(HashMap::new());
 }
 
+/// Resets pagination to the newest `PAGE_SIZE` versions when opening 设置 › 更新日志.
+pub(crate) fn reset_page() { SHOWN.with(|s| s.set(PAGE_SIZE)); }
+
+/// How many of `total` releases are visible for `shown`, and whether older ones remain.
+fn page_slice(total: usize, shown: usize) -> (usize, bool) {
+    let n = shown.min(total);
+    (n, n < total)
+}
+
+/// Next page count after clicking 「更早的版本」.
+fn next_shown(shown: usize, total: usize) -> usize {
+    shown.saturating_add(PAGE_SIZE).min(total)
+}
+
 #[derive(Clone, Copy, PartialEq)]
-struct Shape { open: bool, zh: bool, size: f32, width: f32 }
+struct Shape { open: bool, lang: crate::settings::Lang, size: f32, width: f32 }
 
 #[derive(Clone, Copy)]
 struct Placed { shape: Shape, top: f32, height: f32 }
@@ -107,7 +132,7 @@ const OVERDRAW: f32 = 800.;
 /// A stand-in (the block not built, its last height kept) checks it still may be: at another width
 /// its height is stale, and moved into the view (what's above it changed) it would show as a gap.
 /// Either way it's forgotten and the page drawn again, building the block.
-fn place(version: &'static str, open: bool, zh: bool, size: f32, stand_in: bool, handle: &ScrollHandle) -> impl IntoElement {
+fn place(version: &'static str, open: bool, lang: crate::settings::Lang, size: f32, stand_in: bool, handle: &ScrollHandle) -> impl IntoElement {
     let handle = handle.clone();
     canvas(move |b, window, _| {
         let (area, offset) = (handle.bounds(), f32::from(handle.offset().y));
@@ -124,7 +149,7 @@ fn place(version: &'static str, open: bool, zh: bool, size: f32, stand_in: bool,
             PLACED.with(|p| if let Some(p) = p.borrow_mut().get_mut(version) { p.top = top });
             return;
         }
-        PLACED.with(|p| p.borrow_mut().insert(version, Placed { shape: Shape { open, zh, size, width }, top, height }));
+        PLACED.with(|p| p.borrow_mut().insert(version, Placed { shape: Shape { open, lang, size, width }, top, height }));
     }, |_, _, _, _| {}).absolute().inset_0()
 }
 
@@ -169,19 +194,20 @@ impl Workspace {
             }).collect()
         };
         let mut card = Card::new("changelog").w_full().overflow_hidden();
-        let n = releases.len();
+        let total = releases.len();
+        let (n, has_more) = page_slice(total, SHOWN.with(|s| s.get()));
         // Only the releases in and near the view are built; the rest stand as their last measured
         // height (the page redraws every frame it scrolls, and laying out every version's notes made
         // it stutter). One not measured yet, or whose shape changed, is built and measured.
-        let zh = matches!(crate::settings::lang(), crate::settings::Lang::Zh | crate::settings::Lang::ZhTw);
+        let lang = crate::settings::lang();
         let scroll = &self.settings_scroll;
         let (from, to) = { let top = -f32::from(scroll.offset().y); (top - OVERDRAW, top + f32::from(scroll.bounds().size.height) + OVERDRAW) };
-        for (i, r) in releases.iter().enumerate() {
+        for (i, r) in releases[..n].iter().enumerate() {
             let v = r.version.to_string();
             let open = (i == 0) != TOGGLED.with(|t| t.borrow().contains(&v));
-            let away = PLACED.with(|p| p.borrow().get(r.version).copied()).filter(|p| p.shape.open == open && p.shape.zh == zh && p.shape.size == size && (p.top + p.height < from || p.top > to));
+            let away = PLACED.with(|p| p.borrow().get(r.version).copied()).filter(|p| p.shape.open == open && p.shape.lang == lang && p.shape.size == size && (p.top + p.height < from || p.top > to));
             if let Some(p) = away {
-                card = card.child(div().w_full().h(px(p.height)).relative().child(place(r.version, open, zh, size, true, scroll)));
+                card = card.child(div().w_full().h(px(p.height)).relative().child(place(r.version, open, lang, size, true, scroll)));
                 if i + 1 < n { card = card.child(Separator::new()); }
                 continue;
             }
@@ -197,15 +223,25 @@ impl Workspace {
                     .children(r.items.iter().map(|it| div().flex().flex_col().gap(px(4.))
                         .child(div().flex().gap(px(8.)).child(div().flex_none().text_color(color::muted_foreground()).child("•")).child(div().flex_1().min_w_0().child(rich(it.text))))
                         .children(it.sub.iter().map(|s| div().pl(px(16.)).flex().gap(px(8.)).child(div().flex_none().text_color(color::muted_foreground()).child("–")).child(div().flex_1().min_w_0().text_color(color::muted_foreground()).child(rich(s)))))))
+                    .children(r.outro.iter().map(|p| div().text_color(color::muted_foreground()).child(rich(p))))
             });
-            card = card.child(div().w_full().px(px(16.)).py(px(12.)).flex().flex_col().relative().child(head).children(body).child(place(r.version, open, zh, size, false, scroll)));
+            card = card.child(div().w_full().px(px(16.)).py(px(12.)).flex().flex_col().relative().child(head).children(body).child(place(r.version, open, lang, size, false, scroll)));
             if i + 1 < n { card = card.child(Separator::new()); }
         }
         let g = crate::design::geo();
         div().w_full().flex().flex_col().gap(px(g.section_gap))
             .when(!back.is_empty(), |d| d.child(crate::settings::group("group-rollback", Some(tr("回滚到旧版本", "Roll back")), back)
                 .when_some(busy.error.clone(), |d, e| d.child(div().px(px(4.)).text_size(px(theme::ui_font_small())).text_color(color::destructive()).child(e)))))
-            .child(div().w_full().flex().flex_col().gap(px(g.label_gap)).child(crate::settings::caption(tr("所有版本", "All versions"))).child(card))
+            .child(div().w_full().flex().flex_col().gap(px(g.label_gap))
+                .child(crate::settings::caption(tr("所有版本", "All versions")))
+                .child(card)
+                .when(has_more, |d| d.child(div().w_full().pt(px(4.)).flex().justify_center()
+                    .child(Button::outline("changelog-older").sized(ButtonSize::Sm).label(tr("更早的版本", "Older versions"))
+                        .relative().children(crate::devtools::anchor_probe("changelog-older"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            SHOWN.with(|s| s.set(next_shown(s.get(), total)));
+                            cx.notify();
+                        }))))))
             .into_any_element()
     }
 
@@ -232,7 +268,25 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{blocked, parse, Release};
+    use super::{blocked, next_shown, page_slice, parse, Release, PAGE_SIZE};
+
+    #[test]
+    fn pagination_starts_at_five_and_loads_five_more() {
+        assert_eq!(PAGE_SIZE, 5);
+        assert_eq!(page_slice(0, PAGE_SIZE), (0, false));
+        assert_eq!(page_slice(3, PAGE_SIZE), (3, false));
+        assert_eq!(page_slice(5, PAGE_SIZE), (5, false));
+        assert_eq!(page_slice(6, PAGE_SIZE), (5, true));
+        // step through 12 versions: 5 -> 10 -> 12
+        let mut shown = PAGE_SIZE;
+        assert_eq!(page_slice(12, shown), (5, true));
+        shown = next_shown(shown, 12);
+        assert_eq!(page_slice(12, shown), (10, true));
+        shown = next_shown(shown, 12);
+        assert_eq!(page_slice(12, shown), (12, false));
+        // clicking again stays clamped at total
+        assert_eq!(next_shown(shown, 12), 12);
+    }
 
     #[test]
     fn every_release_note_reads_in_both_languages() {
@@ -253,16 +307,17 @@ mod tests {
 
     #[test]
     fn notes_parse_points_and_sub_points() {
-        let t: &'static str = "---\nversion: 9.9.9\ndate: 2026-12-10\n---\n\n## 中文\n\n引言\n\n- **甲**：一\n  <!-- card: 甲的一句 -->\n  - 子\n- 乙\n\n## English\n\nIntro\n\n- **A**: one\n";
+        let t: &'static str = "---\nversion: 9.9.9\ndate: 2026-12-10\n---\n\n## 中文\n\n引言\n\n- **甲**：一\n  <!-- card: 甲的一句 -->\n  - 子\n- 乙\n\n感谢贡献者。\n\n## English\n\nIntro\n\n- **A**: one\n\nThanks.\n";
         let r = parse(t, true).unwrap();
-        assert_eq!((r.version, r.date, r.intro.len(), r.items.len(), r.items[0].sub.len()), ("9.9.9", "2026-12-10", 1, 2, 1));
+        assert_eq!((r.version, r.date, r.intro.len(), r.items.len(), r.items[0].sub.len(), r.outro.len()), ("9.9.9", "2026-12-10", 1, 2, 1, 1));
+        assert_eq!(r.outro[0], "感谢贡献者。");
         assert_eq!((r.items[0].card, r.items[1].card), (Some("甲的一句"), None));
         let r = parse(t, false).unwrap();
-        assert_eq!((r.intro[0], r.items.len()), ("Intro", 1));
+        assert_eq!((r.intro[0], r.items.len(), r.outro[0]), ("Intro", 1, "Thanks."));
         // a Windows checkout with CRLF endings reads the same
         let crlf: &'static str = Box::leak(t.replace('\n', "\r\n").into_boxed_str());
         let w = parse(crlf, true).unwrap();
-        assert_eq!((w.version, w.date, w.intro, w.items.len(), w.items[0].text, w.items[0].sub.clone()), ("9.9.9", "2026-12-10", vec!["引言"], 2, "**甲**：一", vec!["子"]));
+        assert_eq!((w.version, w.date, w.intro, w.items.len(), w.items[0].text, w.items[0].sub.clone(), w.outro), ("9.9.9", "2026-12-10", vec!["引言"], 2, "**甲**：一", vec!["子"], vec!["感谢贡献者。"]));
     }
 
     #[test]

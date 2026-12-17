@@ -127,7 +127,7 @@ pub fn open_document(document: Option<String>, opener: Option<Opener>, cx: &mut 
     // Whole points: see `main_window_options`.
     bounds.origin = bounds.origin.map(|v| v.round());
     persist(cx);
-    let result = cx.open_window(crate::devtools::parked(WindowOptions {
+    let open = cx.open_window(crate::devtools::parked(WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_background: crate::theme::window_background(),
         app_id: Some(crate::APP_ID.into()),
@@ -143,11 +143,11 @@ pub fn open_document(document: Option<String>, opener: Option<Opener>, cx: &mut 
         low_power_frame_interval: None,
         focus: !crate::devtools::scripted(),
         ..Default::default()
-    }, cx), |window, cx| { crate::devtools::opened(window, cx); cx.new(|cx| crate::app::Workspace::new_document_window(document, opener, window, cx)) });
-    match result {
-        Ok(handle) => { cx.global_mut::<QuickWindows>().0.push(handle); if !crate::devtools::scripted() { cx.activate(true); } },
+    }, cx), move |window, cx| { crate::devtools::opened(window, cx); cx.new(|cx| crate::app::Workspace::new_document_window(document, opener, window, cx)) });
+    cx.spawn(async move |cx| match open.await {
+        Ok(handle) => cx.update(|cx| { cx.global_mut::<QuickWindows>().0.push(handle); if !crate::devtools::scripted() { cx.activate(true); } }),
         Err(e) => eprintln!("无法打开快速笔记：{e}"),
-    }
+    }).detach();
 }
 
 #[cfg(target_os = "macos")]

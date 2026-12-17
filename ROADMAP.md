@@ -2,9 +2,11 @@
 
 ## 当前阶段
 
-已解决 main（`41f15388`）合并冲突，workspace 测试通过，尚未创建合并提交；本次未运行桌面界面回放。Agent 面板支持双后端、文档写作闭环、引用预算及笔记库 CLI 上下文；Memos 支持手动单向增量导入、同步范围及子目录目标。真实 Memos 实例联调待确认。
+已解决 main（`92e90e6a`）合并冲突，保留 AI 对话与 Memos 功能，并适配 GPUI 0.3.0 的异步开窗回归入口；workspace 测试、普通／devtools 全目标 Clippy、中英文指南往返及 AI／Memos 界面回放通过，尚未创建合并提交。Agent 面板支持双后端、文档写作闭环、引用预算及笔记库 CLI 上下文；Memos 支持手动单向增量导入、同步范围及子目录目标。真实 Memos 实例联调待确认。
 
 ## 已完成
+
+- 2026-12-17 解决 main（`92e90e6a`）的三份文档冲突：`CONTRIBUTING.md` 保留本地 AI 对话说明并采用上游 GPUI 0.3.0／`vendor/gpui` 维护说明；图标许可文档合并 AI 图标与上游全部折叠图标，实际为 86 个 Nucleo 界面图标、30 个自绘界面图标及 177 个编辑器图标。`src/agent.rs`、`src/memos.rs` 和 `src/devtools.rs` 等待异步开窗及回归完成，保留原有断言；AI 回放改为按锚点点击审批、按名称切换后端，校准代码复制／滚动位置，并补齐专注模式必须先打开文档的前置条件。workspace 测试 2567 项通过、37 项忽略，两种配置的全目标 Clippy、中英文指南往返、Memos 多窗口及完整 AI 回放通过；未调用真实模型或 Memos，未创建合并提交。
 
 - 2026-12-13 解决 main（`41f15388`）的两份图标许可文档冲突，保留双方新增图标；界面图标为 86 个 Nucleo 和 29 个自绘，编辑器图标为 30 个 Nucleo、58 个 Lucide 和 89 个自绘。SVG 清单逐项核对、workspace 测试及冲突文件空白检查通过；未运行桌面回放或真实服务联调，未创建合并提交。
 
@@ -90,6 +92,8 @@
 - 指南重拍脚本的桌面捕获返回 `CGWindowListCreateImage returned null`，且系统返回的壁纸路径已失效；需要可用的系统屏幕捕获环境。面板本身已使用应用内部截图回放验证。
 
 ## 最近验证
+
+- 2026-12-16 至 17 main 合并：Rust 1.100.1，`MACOSX_DEPLOYMENT_TARGET=13.0`，quick profile，`gpui_platform/runtime_shaders,devtools`。workspace 全目标编译和测试通过（2567 项成功、0 项失败、37 项忽略），最终 Agent 定向复验 28 项成功、2 项忽略；最终普通／devtools 两种配置的 workspace 全目标 Clippy（`-D warnings`）通过，中英文指南 `library_round_trips -- --ignored` 通过。`memos_windows.py` 及 `agent_panel.py` 在临时库中通过，覆盖多窗口保护、目标设置、双后端、审批／停止、文档引用与写回、超限降级和真实 CLI 的模拟检索；无本仓库测试应用进程残留。验证日志位于 `/private/tmp/quiet-merge-verify-92e90e6-3_ku22fe/`，完整 AI 回放产物位于 `/private/var/folders/8g/txzbcbr15ds16kk4dwlthj9h0000gn/T/quiet-agent-panel-pvt1tqpw/`。回放中曾一次以退出码 0 提前退出、未生成最终截图，同版本全新临时库复跑通过，原因待确认；未调用真实 Agent 或 Memos。全量暂存 diff 的 39 处空白提示来自 14 个上游夹具／vendor 补丁文件，索引内容哈希均与 `MERGE_HEAD` 一致，保留原样。
 
 - 2026-12-13 本地 Apple Silicon DMG：`dist-release.nCjAnF/quiet-md-0.2.11-macos-arm64-unsigned.dmg`，23,928,297 字节，SHA-256 `af7e70e31cb5fbbfeae180c689a5d8824bba2b040b6c2d42a5d0aa045f289419`。使用 dist profile、`gpui_platform/runtime_shaders`，ad-hoc 签名、未公证；镜像、签名和 arm64 检查通过，临时笔记库的 10 项应用自检通过。未内置 Web 面板，首次使用需联网获取；未验证真实服务登录。
 

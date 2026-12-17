@@ -266,6 +266,52 @@ fn a_clash_made_online_goes_to_the_later_write() {
     assert!(b.files()["周报.xml"].contains("two (Mac 3)"));
 }
 
+/// SY-006 (12-17): without a history here (本机版本历史 off, a folder no app has open, the web), a clash
+/// can't go to the later write: the paragraph that lost would be gone. A record, B's edit kept.
+#[test]
+fn a_clash_with_no_history_here_is_a_record() {
+    let cloud = Arc::new(FakeCloud::new());
+    let (a, b) = (Pc::new(&cloud, "Mac"), Pc::new(&cloud, "PC"));
+    a.write("周报.xml", &xml(&["one", "two"]));
+    let lib = a.on(None).library;
+    a.sync().unwrap();
+    b.on(Some(&lib));
+    b.sync().unwrap();
+    assert!(!crate::objects::recording(&b.root));
+    b.write("周报.xml", &xml(&["one", "two (PC, offline)"]));
+    b.age("周报.xml", 60);
+    a.write("周报.xml", &xml(&["one", "two (Mac)"]));
+    a.sync().unwrap();
+    let (_, out) = b.sync().unwrap();
+    assert_eq!(out.conflicts.len(), 1, "{out:?}");
+    assert_eq!(b.home.conflicts("k"), 1);
+    assert!(b.files()["周报.xml"].contains("two (PC, offline)"));
+}
+
+/// Two apps on one computer (the CLI and the app, a preview beside the installed one) with no
+/// 版本历史 here: the version that loses can't go to the history, so it isn't let go — a record,
+/// as between two computers (SY-006's corner, 12-17).
+#[test]
+fn two_apps_on_one_computer_with_no_history_keep_a_record() {
+    let cloud = Arc::new(FakeCloud::new());
+    let (a, b) = (Pc::with_id(&cloud, "sida-m5-pro", "app"), Pc::with_id(&cloud, "sida-m5-pro", "cli"));
+    a.write("周报.xml", &xml(&["one", "two"]));
+    let lib = a.on(None).library;
+    a.sync().unwrap();
+    b.on(Some(&lib));
+    b.sync().unwrap();
+    assert!(!crate::objects::recording(&b.root));
+    b.write("周报.xml", &xml(&["one", "two (cli)"]));
+    b.age("周报.xml", 60);
+    a.write("周报.xml", &xml(&["one", "two (app)"]));
+    a.sync().unwrap();
+    let (_, out) = b.sync().unwrap();
+    let f = b.files()["周报.xml"].clone();
+    let rec: Vec<String> = crate::remote::cloud::conflict::all(&b.home.data, "k").into_iter().map(|(_, c)| String::from_utf8_lossy(&c.theirs).into_owned()).collect();
+    // Neither paragraph is gone from this computer: one in the file, the other in a record.
+    assert!(f.contains("two (cli)") && rec.iter().any(|t| t.contains("two (app)")) || f.contains("two (app)") && rec.iter().any(|t| t.contains("two (cli)")), "{out:?}\n{f}\n{rec:?}");
+}
+
 /// Two apps on one computer (the installed one and a preview: the same name, ids of their own) are
 /// one person's edits one after the other: never a record, even apart for long and changing much.
 #[test]
@@ -277,6 +323,8 @@ fn two_apps_on_one_computer_never_ask() {
     a.sync().unwrap();
     b.on(Some(&lib));
     b.sync().unwrap();
+    // As in the app, which keeps 版本历史 (without it a clash is a record: a_clash_with_no_history_here_is_a_record).
+    crate::objects::enable(&b.root, Some(crate::objects::Setup { limit: 50, pages: Default::default() }));
     b.write("周报.xml", &xml(&["one", "two (b)", "three (b)", "four (b)"]));
     b.age("周报.xml", 600);
     a.write("周报.xml", &xml(&["one", "two (a)", "three (a)", "four (a)"]));

@@ -636,3 +636,68 @@ fn a_browser_let_in_opens_the_encrypted_folders() {
     web.forget_all().unwrap();
     assert!(web.home.device_keys().is_none(), "signing out takes this browser's keys");
 }
+
+/// SY-006 (12-17): a browser offline edits a paragraph, another device changes the same one meanwhile;
+/// back online the browser's edit must not be lost: a merge here and a record of the other's.
+#[test]
+fn an_offline_edit_of_a_paragraph_changed_elsewhere_keeps_a_record() {
+    let mut s = setup();
+    s.cloud.set_offline(true);
+    s.edit(1, Some(&doc(&["one", "two offline in the browser", "three"])));
+    let r = s.web.sync(&s.lib.id, true, None, &|_| {});
+    assert!(r.retry_in.is_some(), "offline: tried again later, {r:?}");
+    s.cloud.set_offline(false);
+    s.desk_write(&doc(&["one", "two from the Mac", "three"]));
+    s.web.sync(&s.lib.id, false, None, &|_| {});
+    let web = s.web_note();
+    let records = conflict::load(&s.web.home.data, &s.lib.id, "note.xml");
+    assert!(web.contains("two offline in the browser") || records.iter().any(|r| String::from_utf8_lossy(&r.1.theirs).contains("two offline in the browser")), "the browser's edit is lost: {web}");
+    assert_eq!(records.len(), 1, "a record of the other's: {web}");
+}
+
+/// The same between two browsers of one account (SY-006 ran two browser contexts).
+#[test]
+fn an_offline_edit_between_two_browsers_keeps_a_record() {
+    let mut s = setup();
+    let token = s.cloud.sign_in("a@example.com");
+    let (d2, r2) = (temp("web2-data"), temp("web2-root"));
+    let mut b = Worker::new(&d2, &r2, BASE, Arc::new(Cookie { cloud: s.cloud.clone(), token }), "Safari on macOS").unwrap();
+    b.boot().unwrap();
+    b.open(&s.lib).unwrap();
+    assert!(matches!(b.sync(&s.lib.id, false, None, &|_| {}).state, SyncState::Synced { .. }));
+    let bp = b.opened[0].path.join("note.xml");
+    let g = b.ver(&bp);
+    // B offline edits; A edits the same paragraph online and it goes up.
+    s.cloud.set_offline(true);
+    b.apply(vec![Edit { path: bp.clone(), ver: g, bytes: Some(doc(&["one", "two from B offline", "three"]).into_bytes()), dir: false }]).unwrap();
+    b.sync(&s.lib.id, true, None, &|_| {});
+    s.cloud.set_offline(false);
+    s.edit(1, Some(&doc(&["one", "two from A", "three"])));
+    assert!(matches!(s.web.sync(&s.lib.id, true, None, &|_| {}).state, SyncState::Synced { .. }));
+    // B back online.
+    b.sync(&s.lib.id, false, None, &|_| {});
+    let bn = vfs::read_to_string(&bp).unwrap();
+    let rb = conflict::load(&b.home.data, &s.lib.id, "note.xml");
+    s.web.sync(&s.lib.id, false, None, &|_| {});
+    let an = s.web_note();
+    let ra = conflict::load(&s.web.home.data, &s.lib.id, "note.xml");
+    let kept = |n: &str, rs: &[(PathBuf, conflict::Conflict)]| n.contains("two from B offline") || rs.iter().any(|r| String::from_utf8_lossy(&r.1.theirs).contains("two from B offline"));
+    assert!(kept(&bn, &rb) || kept(&an, &ra), "B's offline edit is lost everywhere");
+    // B kept its own and has A's in a record; A is told its change was overwritten (`reverse`).
+    assert!(bn.contains("two from B offline") && an.contains("two from B offline"));
+    assert_eq!((ra.len(), rb.len()), (1, 1));
+}
+
+/// After the browser's edit went up, the next change from elsewhere to that paragraph is simply taken.
+#[test]
+fn after_an_edit_went_up_a_change_to_it_elsewhere_is_taken() {
+    let mut s = setup();
+    s.edit(1, Some(&doc(&["one", "two from A", "three"])));
+    assert!(matches!(s.web.sync(&s.lib.id, true, None, &|_| {}).state, SyncState::Synced { .. }));
+    s.desk_sync();
+    assert!(s.desk_note().contains("two from A"));
+    s.desk_write(&doc(&["one", "two from the Mac", "three"]));
+    s.web.sync(&s.lib.id, false, None, &|_| {});
+    let records = conflict::load(&s.web.home.data, &s.lib.id, "note.xml");
+    assert_eq!((s.web_note(), records.len()), (doc(&["one", "two from the Mac", "three"]), 0));
+}

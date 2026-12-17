@@ -810,16 +810,16 @@ pub fn start(window: &mut Window, cx: &mut App) {
                 continue;
             }
             if cmd == "check-save-safety" {
-                cx.update(|cx| crate::app::check_save_safety(rest.trim(), cx));
+                crate::app::check_save_safety(rest.trim(), cx).await;
                 continue;
             }
             #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
             if cmd == "check-memos-windows" {
-                cx.update(crate::memos::check_windows);
+                crate::memos::check_windows(cx).await;
                 continue;
             }
             if cmd == "check-agent-references" {
-                cx.update(|cx| crate::agent::check_references(rest.trim(), cx));
+                crate::agent::check_references(rest.trim(), cx).await;
                 continue;
             }
             if cmd == "check-agent-writeback" {

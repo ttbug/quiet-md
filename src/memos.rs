@@ -144,13 +144,18 @@ impl Render for Panel {
 }
 
 #[cfg(feature = "devtools")]
-pub(crate) fn check_windows(cx: &mut App) {
+pub(crate) async fn check_windows(cx: &mut AsyncApp) {
     let mut windows = vec![];
     for _ in 0..2 {
         windows.push(cx.open_window(WindowOptions { focus: false, ..Default::default() }, |window, cx| {
             cx.new(|cx| crate::app::Workspace::new_document_window(None, None, window, cx))
-        }).unwrap());
+        }).await.unwrap());
     }
+    cx.update(|cx| check_open_windows(windows, cx));
+}
+
+#[cfg(feature = "devtools")]
+fn check_open_windows(windows: Vec<WindowHandle<crate::app::Workspace>>, cx: &mut App) {
     for (i, handle) in windows.iter().enumerate() {
         handle.update(cx, |ws, _, _| ws.current = Some(format!("memos-window-{i}"))).unwrap();
     }

@@ -12,7 +12,7 @@
 //! `QUIET_CLOUD_FAKE=<state>` fills the status with a made-up one and makes
 //! the actions play along without a network, for building and checking the
 //! interface: `signed-out`, `signing-in`, `synced`, `syncing`, `attention`,
-//! `offline`, `full`. `QUIET_CLOUD_API` points the runtime at another
+//! `offline`, `expired`, `full`. `QUIET_CLOUD_API` points the runtime at another
 //! service (staging: `https://staging.api.quiet.md`).
 
 
@@ -607,6 +607,8 @@ fn fake_status(state: &str) -> CloudStatus {
             s
         }
         "offline" => CloudStatus { account, usage, folders: vec![folder("k1", "Quiet.md", SyncState::Offline, true)], elsewhere: vec![], ..Default::default() },
+        // the sign-in ran out: the folders keep working, a phone's drawer says 登录 where the account was
+        "expired" => CloudStatus { account: AccountState::Expired { email: "han.meimei@example.com".into() }, usage, folders: vec![folder("k1", "Quiet.md", SyncState::Attention(Reason::SignIn), true)], elsewhere: vec![], ..Default::default() },
         "full" => {
             // 管理空间 open: a folder whose deleted pages left their pictures behind, and one removed from the cloud
             use fdl_core::remote::cloud::api::{Ages, Amount, Duplicates, Kept, Kinds, LibrarySpace, Sized, Space, SpaceFile, Types};

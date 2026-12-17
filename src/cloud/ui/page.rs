@@ -77,6 +77,8 @@ pub fn page(s: &CloudStatus, view: View, on: &OnAct, local: Option<Local>, input
     // 云同步 on top of the home (12-14); off, the page is the switch alone. Not on the web: it is the cloud.
     let column = div().w_full().flex().flex_col().gap(px(g.section_gap)).children((!web() && view.sub.is_none()).then(|| sync_switch(s, on)));
     if s.sync_off && !web() { return column }
+    // under the switch while on (on the web, always): sync is in beta (the user, 12-14), said quietly
+    let column = column.children(view.sub.is_none().then(beta_note));
     let body = column.when(super::own::shows_chooser(s), |d| d.child(super::own::chooser(s, on)));
     // A server of one's own: being set up, connected, or the connection gone.
     if super::own::choosing(s) { return body.child(super::own::setup(s, on, inputs)) }
@@ -108,6 +110,13 @@ pub fn page(s: &CloudStatus, view: View, on: &OnAct, local: Option<Local>, input
         },
         AccountState::Expired { email } => body.child(account("", email, None, s, on)).child(folders(s, view, on, local)).child(footer(on)),
     }
+}
+
+/// Sync is in beta (12-14): one muted line under 云同步, the way a group's footnote is set; no banner.
+fn beta_note() -> Div {
+    let g = geo();
+    div().w_full().mt(px(4. - g.section_gap)).px(px(4.)).text_size(px(g.text_xs)).line_height(px(g.text_xs * 1.5)).text_color(color::muted_foreground())
+        .child(crate::ui::ui_para(SharedString::from(tr("同步目前是 Beta 版，还在快速迭代，可能偶尔不稳定。重要内容建议另外备份；遇到问题可以在 GitHub 反馈，我们会尽快修。", "Sync is in beta and still changing quickly, so it may be unstable at times. Keep a separate backup of anything important, and report problems on GitHub — we fix them fast."))))
 }
 
 /// 云同步 and its switch (12-14), at the head of 设置 › 同步: off, notes are this device's files and nothing else
@@ -473,7 +482,11 @@ pub fn elsewhere_row(l: &Library, on: &OnAct) -> Div {
     div().w_full().child(Item::new(if locked { tr("加密的文件夹", "Encrypted folder").to_string() } else { l.name.clone() }).description(Some(desc))
         .child(Button::outline(SharedString::from(format!("sync-download-{}", l.id))).sized(ButtonSize::Sm).icon("cloud-download").disabled(locked).label(if web() { tr("在这个浏览器中打开", "Open in this browser") } else if phone_like() { tr("同步到这台设备", "Sync to this device") } else { tr("同步到这台电脑", "Sync to this computer") })
             .on_click(send(on, Act::SyncHere(l.id.clone(), l.name.clone()))))
-        .child(super::space::more(format!("sync-elsewhere-more-{}", l.id), vec![(tr("从云端删除…", "Remove from Cloud…").into(), Act::Ask(super::space::Ask::Remove { lib: l.id.clone(), name: if locked { tr("加密的文件夹", "Encrypted folder").to_string() } else { l.name.clone() } }))], true, on)))
+        .child(super::space::more(format!("sync-elsewhere-more-{}", l.id), {
+            // #725: the button puts it in 文稿; here it goes where you choose (a computer's save panel).
+            let elsewhere = (!web() && !phone_like() && !locked).then(|| (tr("同步到其他位置…", "Sync to Another Location…").to_string(), Act::Download(l.id.clone(), l.name.clone())));
+            elsewhere.into_iter().chain([(tr("从云端删除…", "Remove from Cloud…").into(), Act::Ask(super::space::Ask::Remove { lib: l.id.clone(), name: if locked { tr("加密的文件夹", "Encrypted folder").to_string() } else { l.name.clone() } }))]).collect()
+        }, true, on)))
 }
 
 /// Where the account is signed in: each device with 退出 (this one's signs out here), then 退出所有设备.

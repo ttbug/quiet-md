@@ -1,6 +1,7 @@
 //! A Markdown file opened on its own (打开文件…, the Finder's Open With, the Dock):
-//! edited where it is in a tab of the window in front, never listed in the sidebar,
-//! which holds top-level folders only (folders opened the same way are `local_folders.rs`).
+//! edited where it is, never listed in the sidebar, which holds top-level folders only
+//! (folders opened the same way are `local_folders.rs`). From outside with Quiet running it gets
+//! a window of its own (`Landing`), from inside Quiet a tab.
 //! The library keeps an id for it, for 最近浏览 and so it opens as the same page.
 
 use fdl_core::vfs::PathExt as _;
@@ -40,22 +41,22 @@ fn pick(cx: &mut App) -> impl std::future::Future<Output = Option<Vec<PathBuf>>>
 }
 
 impl Workspace {
-    /// 打开文件…: pick Markdown files and open them in place.
+    /// 打开文件…: pick Markdown files and open them in place, each in a tab.
     pub fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.row_menu = None;
         let paths = pick(cx);
         cx.spawn_in(window, async move |this, cx| {
             let Some(paths) = paths.await else { return };
-            let _ = this.update_in(cx, |w, window, cx| w.open_paths(&paths, window, cx));
+            let _ = this.update_in(cx, |w, window, cx| w.open_paths(&paths, Landing::Tab, window, cx));
         })
         .detach();
     }
 
-    /// Open Markdown files and folders where they are: each file in a tab of its own here, brought
-    /// forward (the tab already showing it, in this window or another, comes forward instead); a file
+    /// Open Markdown files and folders where they are: each file where `to` says, brought forward
+    /// (the tab already showing it, in this window or another, comes forward instead); a file
     /// outside the top-level folders is edited in place, never listed in the sidebar; anything else
     /// is imported as before.
-    pub fn open_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_paths(&mut self, paths: &[PathBuf], to: Landing, window: &mut Window, cx: &mut Context<Self>) {
         let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| p.fs_is_dir());
         let (md, other): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| is_markdown_path(p));
         if !other.is_empty() { self.import_paths(&other, None, true, window, cx); }
@@ -72,7 +73,7 @@ impl Workspace {
         if !opened.is_empty() {
             // This window is being updated: the others are looked through once it is done.
             let here = window.window_handle();
-            cx.defer(move |cx| for id in opened { show_opened(id, here, cx) });
+            cx.defer(move |cx| for id in opened { show_opened(id, here, to, cx) });
         }
         cx.notify();
     }
@@ -86,7 +87,7 @@ impl Workspace {
                 self.sort();
                 // This window is being updated: the others are looked through once it is done.
                 let here = window.window_handle();
-                cx.defer(move |cx| show_opened(id, here, cx));
+                cx.defer(move |cx| show_opened(id, here, Landing::Tab, cx));
             }
             Err(e) => self.show_toast_with(crate::design::Toast::new(ToastKind::Error, tr("打开文件失败", "Opening the file failed")).description(crate::settings::diagnostic(&e.to_string())), cx),
         }
@@ -277,6 +278,11 @@ impl Incoming {
     /// quick note's), now and whenever more arrive, once it has listed its folders.
     pub fn deliver(self, cx: &mut App) {
         DELIVERING.with(|d| *d.borrow_mut() = Some(self.clone()));
+        // No window was up and ready when these files came (the app launching, or its last window
+        // closed): the one that starts takes them itself. Files the system hands over in the launch's
+        // first seconds count as the launch's.
+        let born = web_time::Instant::now();
+        let cold = std::rc::Rc::new(std::cell::Cell::new(false));
         cx.spawn(async move |cx| loop {
             #[cfg(any(windows, target_os = "linux"))]
             {
@@ -290,14 +296,18 @@ impl Incoming {
                     let target = front_window(cx);
                     // No window at all (each closed, the app still running): the main window, which
                     // takes them once it has listed its folders.
-                    let Some(target) = target else { crate::open_main_window(crate::devtools::scripted(), None, cx); return };
+                    let Some(target) = target else { cold.set(true); crate::open_main_window(crate::devtools::scripted(), None, cx); return };
                     let _ = target.update(cx, |w, window, cx| {
                         // Files and links wait for the folders to be listed: what they name may be in one,
                         // and the tabs the window had come back first (`open_start`), the files' beside them.
-                        if w.starting() { return }
+                        if w.starting() { cold.set(true); return }
                         bring_forward(window, cx);
                         let paths = std::mem::take(&mut self.0.borrow_mut().0);
-                        if !paths.is_empty() { w.open_paths(&paths, window, cx); }
+                        // Quiet already running: each file a window of its own (browser-like, the user's
+                        // call, 2026-12-15); the window just started for them (the app launched, or its
+                        // last window closed): there, in place of its page.
+                        let here = cold.replace(false) || born.elapsed() < std::time::Duration::from_secs(3);
+                        if !paths.is_empty() { w.open_paths(&paths, if here { Landing::Here } else { Landing::Window }, window, cx); }
                         for link in std::mem::take(&mut self.0.borrow_mut().1) { w.open_link(&link, window, cx); }
                     });
                 });
@@ -332,9 +342,21 @@ fn bring_forward(window: &mut Window, cx: &mut App) {
     window.activate_window();
 }
 
+/// Where a file opened goes when no tab shows it yet.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Landing {
+    /// A new tab of the window (打开文件…, an attachment opened from a document).
+    Tab,
+    /// A window of its own: opened from outside with Quiet running (the Finder, the Dock, another
+    /// program, a second copy started with it), as a browser opens a link from outside.
+    Window,
+    /// In place of the window's page: the window just started for it.
+    Here,
+}
+
 /// A file just opened (`open_paths`), as an id: the tab already showing it comes forward, in
-/// whichever window; else it opens in a new tab in `here`, brought forward, that window in front.
-fn show_opened(id: String, here: AnyWindowHandle, cx: &mut App) {
+/// whichever window, that window in front; else it opens where `to` says, from `here`.
+fn show_opened(id: String, here: AnyWindowHandle, to: Landing, cx: &mut App) {
     let windows: Vec<WindowHandle<Workspace>> = std::iter::once(here).chain(cx.windows()).filter_map(|w| w.downcast::<Workspace>()).collect();
     for h in windows {
         let shown = h.update(cx, |w, window, cx| {
@@ -346,12 +368,21 @@ fn show_opened(id: String, here: AnyWindowHandle, cx: &mut App) {
         });
         if shown.unwrap_or(false) { return }
     }
-    if let Some(h) = here.downcast::<Workspace>() {
-        let _ = h.update(cx, |w, window, cx| {
-            w.open_in_new_tab(&id, true, window, cx);
-            bring_forward(window, cx);
-        });
-    }
+    let Some(h) = here.downcast::<Workspace>() else { return };
+    let _ = h.update(cx, |w, window, cx| match to {
+        Landing::Tab => { w.open_in_new_tab(&id, true, window, cx); bring_forward(window, cx); }
+        Landing::Here => { if w.try_open(&id, window, cx) { w.focus_page(window, cx); } bring_forward(window, cx); }
+        Landing::Window => cx.defer(move |cx| { let opener = main_opener(here, cx); crate::quick_note::open_document(Some(id), opener, cx) }),
+    });
+}
+
+/// What a window opened for a file from outside takes its size and sidebar from: `here` if it is a
+/// main window, else the main window in front (a file's own window lends none), so each such window
+/// opens alike.
+fn main_opener(here: AnyWindowHandle, cx: &mut App) -> Option<crate::quick_note::Opener> {
+    let stack = cx.window_stack().unwrap_or_else(|| cx.windows());
+    std::iter::once(here).chain(stack).filter_map(|w| w.downcast::<Workspace>())
+        .find_map(|h| h.update(cx, |w, window, _| w.opener(window)).ok().flatten())
 }
 
 thread_local! { static DELIVERING: std::cell::RefCell<Option<Incoming>> = const { std::cell::RefCell::new(None) }; }

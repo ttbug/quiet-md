@@ -174,9 +174,11 @@ impl Panel {
         if uri == URI {
             let html = PAGE.replace("{{ORIGIN}}", &self.origin).replace("{{TOKEN}}", &self.token);
             let o = [self.origin.as_str()];
+            // ttlMs 0: the page names this process's port and token, so a host must not keep it (Claude's client
+            // caches a resources/read by its URI, up to a day, and served a later session the port of one gone: Failed to fetch)
             return Ok(json!({ "contents": [{ "uri": URI, "mimeType": MIME, "text": html, "_meta": {
                 "ui": { "prefersBorder": false, "csp": { "connectDomains": o, "resourceDomains": o } },
-                "openai/ui": { "preferredDisplayMode": "fullscreen", "availableDisplayModes": ["inline", "fullscreen"] } } }] }));
+                "openai/ui": { "preferredDisplayMode": "fullscreen", "availableDisplayModes": ["inline", "fullscreen"] } } }], "ttlMs": 0 }));
         }
         let path = uri.strip_prefix(DOC).map(fdl_core::markdown::percent_decode).ok_or_else(|| format!("no resource {uri}"))?;
         let v = self.quiet(&["read", &path, "--as", "md", "--max-chars", "200000"])?;

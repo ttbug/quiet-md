@@ -259,14 +259,14 @@ type approval
 key enter
 wait 400
 shot approval
-click 900 484
+anchor agent-approve
 wait 400
 shot approved
 click 900 649
 type approval
 key enter
 wait 300
-click 811 484
+anchor agent-deny
 wait 300
 shot declined
 click 900 649
@@ -329,16 +329,17 @@ shot code-table
 wheel 1000 400 0 200
 wait 100
 shot wide-table
+wheel 1000 315 0 200
+wait 100
+shot scrolled-code
 clip text {work / 'empty-clipboard.txt'}
-click 1126 297
+click 1126 273
 wait 100
 click 900 649
 key cmd-v
 key enter
 wait 300
 shot copied-code
-wheel 1000 340 0 200
-wait 100
 shot final
 """)
 def changed_region(before, after, box):
@@ -348,7 +349,7 @@ def changed_region(before, after, box):
     crop = tuple(round(v * scale) for v in box)
     return ImageChops.difference(a.crop(crop), b.crop(crop)).getbbox() is not None
 assert changed_region("code-table", "wide-table", (800, 360, 1170, 445)), "Wide table did not scroll"
-assert changed_region("copied-code", "final", (814, 325, 1164, 355)), "Code block did not scroll"
+assert changed_region("wide-table", "scrolled-code", (814, 305, 1164, 330)), "Code block did not scroll"
 for name in ["collapsed", "folded"]:
     image = Image.open(work / "conversation" / f"{name}.png").convert("RGB")
     x, y = round(1199 * image.width / 1200), round(200 * image.height / 800)
@@ -387,6 +388,8 @@ shot final
 dark_img = Image.open(work / "dark-mode" / "final.png").convert("RGB")
 assert max(dark_img.getpixel((round(900 * dark_img.width / 1200), round(400 * dark_img.height / 800)))) < 80, "Dark mode card background is not dark"
 run("focus-mode", """
+check-agent-references setup
+wait 100
 click 1158 757
 wait 150
 key cmd-.
@@ -395,11 +398,12 @@ shot hidden
 key cmd-.
 wait 250
 shot final
+check-agent-references home
 """)
 focus_hidden = Image.open(work / "focus-mode" / "hidden.png").convert("RGB")
 focus_restored = Image.open(work / "focus-mode" / "final.png").convert("RGB")
-assert min(focus_hidden.getpixel((round(1158 * focus_hidden.width / 1200), round(757 * focus_hidden.height / 800)))) >= 250, "Agent avatar remained visible in focus mode"
-assert focus_hidden.getpixel((round(1158 * focus_hidden.width / 1200), round(757 * focus_hidden.height / 800))) != focus_restored.getpixel((round(1158 * focus_restored.width / 1200), round(757 * focus_restored.height / 800))), "Agent avatar did not restore after exiting focus mode"
+assert min(focus_hidden.getpixel((round(1143 * focus_hidden.width / 1200), round(757 * focus_hidden.height / 800)))) >= 250, "Agent avatar remained visible in focus mode"
+assert focus_hidden.getpixel((round(1143 * focus_hidden.width / 1200), round(757 * focus_hidden.height / 800))) != focus_restored.getpixel((round(1143 * focus_restored.width / 1200), round(757 * focus_restored.height / 800))), "Agent avatar did not restore after exiting focus mode"
 run("reopen", "click 1158 757\nwait 100\nclick 900 649\ntype reopened\nkey enter\nwait 400\nshot final")
 run("home-header", "key cmd-alt-home\nwait 200\nclick 1158 757\nwait 100\nclick 1152 172\nwait 100\nshot final")
 run("model-error", "click 1158 757\nwait 100\nclick 1038 683\nwait 1500\nshot model-error\nkey escape\nwait 100\nclick 900 649\ntype after-model-error\nkey enter\nwait 400\nshot final", fixture_mode="error")
@@ -560,7 +564,7 @@ wait 1000
 click 845 172
 wait 150
 shot backend-menu
-click 850 242
+row Claude Code
 wait 150
 click 900 649
 type claude-hello
@@ -591,13 +595,13 @@ type claude-approval
 key enter
 wait 500
 shot claude-approval
-click 890 514
+anchor agent-approve
 wait 400
 click 900 649
 type claude-approval
 key enter
 wait 400
-click 808 514
+anchor agent-deny
 wait 400
 click 900 649
 type claude-slow
@@ -608,7 +612,7 @@ wait 300
 shot claude-stopped
 click 845 172
 wait 150
-click 850 210
+row Codex
 wait 150
 shot back-to-codex
 click 900 649
@@ -617,7 +621,7 @@ key enter
 wait 500
 click 845 172
 wait 150
-click 850 242
+row Claude Code
 wait 150
 shot final
 """, lib=claude_switch_lib)
@@ -712,7 +716,7 @@ key enter
 wait 800
 click 845 172
 wait 100
-click 850 242
+row Claude Code
 wait 100
 click 900 649
 type library-search

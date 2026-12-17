@@ -700,7 +700,12 @@ fn supported() -> bool {
     if override_url().is_some() { return true }
     if crate::devtools::scripted() { return false }
     #[cfg(target_os = "macos")]
-    { app_bundle().is_some_and(|app| team(&app).is_some() && developer_id(&app)) }
+    {
+        // The updater probes this on a background thread at startup; the changelog asks while
+        // drawing each rollback row. Don't run codesign again on every scroll frame.
+        static RELEASE_SIGNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *RELEASE_SIGNED.get_or_init(|| app_bundle().is_some_and(|app| team(&app).is_some() && developer_id(&app)))
+    }
     #[cfg(target_os = "windows")]
     { std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("unins000.exe").is_file())).unwrap_or(false) }
     #[cfg(target_os = "linux")]

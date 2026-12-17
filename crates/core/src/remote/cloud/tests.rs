@@ -565,7 +565,7 @@ fn status_and_records_round_trip() {
     assert!(!j.contains("server") && !j.contains("setup"), "{j}");
 
     let data = temp("appdata");
-    let c = conflict::Conflict { path: "周报.xml".into(), theirs: vec![0, 1, 255], theirs_device: "PC".into(), theirs_device_id: String::new(), regions: vec![], time: 5, reverse: false, outside: false };
+    let c = conflict::Conflict { path: "周报.xml".into(), theirs: vec![0, 1, 255], theirs_device: "PC".into(), theirs_device_id: String::new(), regions: vec![], time: 5, reverse: false, outside: false, unkept: false };
     let f = conflict::save(&data, "k2", &c).unwrap();
     assert_eq!(conflict::count(&data, "k2"), 1);
     assert_eq!(conflict::load(&data, "k2", "周报.xml"), [(f.clone(), c)]);
@@ -744,7 +744,7 @@ fn sessions_list_and_sign_out() {
 #[test]
 fn marker_records_go_by_themselves() {
     let data = temp("marker-records");
-    let c = |path: &str, time| conflict::Conflict { path: path.into(), theirs: b"{}".to_vec(), theirs_device: "Chrome".into(), theirs_device_id: String::new(), regions: vec![], time, reverse: false, outside: false };
+    let c = |path: &str, time| conflict::Conflict { path: path.into(), theirs: b"{}".to_vec(), theirs_device: "Chrome".into(), theirs_device_id: String::new(), regions: vec![], time, reverse: false, outside: false, unkept: false };
     conflict::save(&data, "k", &c(".quiet/format.json", 1)).unwrap();
     conflict::save(&data, "k", &c(".quiet/format.json", 2)).unwrap();
     conflict::save(&data, "k", &c("周报.xml", 3)).unwrap();
@@ -760,7 +760,7 @@ fn records_against_oneself_go_by_themselves() {
     let data = temp("own-records");
     let home = local::Home::at(&data, "https://api.test");
     home.update(|c| c.device_id = "me-1".into()).unwrap();
-    let c = |path: &str, id: &str, time| conflict::Conflict { path: path.into(), theirs: b"{}".to_vec(), theirs_device: "Chrome on macOS".into(), theirs_device_id: id.into(), regions: vec![], time, reverse: false, outside: false };
+    let c = |path: &str, id: &str, time| conflict::Conflict { path: path.into(), theirs: b"{}".to_vec(), theirs_device: "Chrome on macOS".into(), theirs_device_id: id.into(), regions: vec![], time, reverse: false, outside: false, unkept: false };
     conflict::save(&data, "k", &c(".quiet/meta/me-1/0e.json", "", 1)).unwrap();
     conflict::save(&data, "k", &c("段落.xml", "me-1", 2)).unwrap();
     conflict::save(&data, "k", &c(".quiet/meta/other/0e.json", "other", 3)).unwrap();
@@ -778,7 +778,7 @@ fn records_against_oneself_go_by_themselves() {
 fn a_page_knows_itself_by_its_device_file() {
     let data = temp("own-records-page");
     std::fs::write(data.join("device.json"), br#"{"id":"web-1","name":"Chrome on macOS","platform":"web"}"#).unwrap();
-    let c = |path: &str, id: &str, time| conflict::Conflict { path: path.into(), theirs: b"{}".to_vec(), theirs_device: "Chrome on macOS".into(), theirs_device_id: id.into(), regions: vec![], time, reverse: false, outside: false };
+    let c = |path: &str, id: &str, time| conflict::Conflict { path: path.into(), theirs: b"{}".to_vec(), theirs_device: "Chrome on macOS".into(), theirs_device_id: id.into(), regions: vec![], time, reverse: false, outside: false, unkept: false };
     conflict::save(&data, "k", &c(".quiet/meta/web-1/0e.json", "", 1)).unwrap();
     conflict::save(&data, "k", &c("段落.xml", "web-1", 2)).unwrap();
     conflict::save(&data, "k", &c("段落.xml", "other", 3)).unwrap();
@@ -866,7 +866,7 @@ fn pending_records_follow_moved_files_and_settle_gone_ones() {
     vfs::create_dir_all(root.join("新")).unwrap();
     std::fs::write(root.join("新/周报.md"), "mine\n").unwrap();
     std::fs::write(root.join("留着.md"), "mine\n").unwrap();
-    let c = |path: &str, time| conflict::Conflict { path: path.into(), theirs: b"theirs\n".to_vec(), theirs_device: "iPhone".into(), theirs_device_id: String::new(), regions: vec![], time, reverse: false, outside: false };
+    let c = |path: &str, time| conflict::Conflict { path: path.into(), theirs: b"theirs\n".to_vec(), theirs_device: "iPhone".into(), theirs_device_id: String::new(), regions: vec![], time, reverse: false, outside: false, unkept: false };
     conflict::save(&data, "k", &c("旧/周报.md", 1)).unwrap();
     conflict::save(&data, "k", &c("删掉的.md", 2)).unwrap();
     conflict::save(&data, "k", &c("删掉的2.md", 3)).unwrap();
@@ -1259,4 +1259,13 @@ fn a_recovery_password_lets_a_new_device_in() {
     a.set_password(&api, None).unwrap();
     assert!(!a.has_password());
     assert!(recover_with_password(&api, "correct horse battery staple", DeviceKeys::generate("dev-Y"), "Y").is_err(), "off");
+}
+
+/// By name another app on this computer, never in a browser: `Chrome on macOS` is every Mac's Chrome.
+#[test]
+fn browsers_of_one_name_are_not_one_computer() {
+    assert!(conflict::same_computer("sida-m5-pro", "sida-m5-pro", false));
+    assert!(!conflict::same_computer("Chrome on macOS", "Chrome on macOS", true));
+    assert!(!conflict::same_computer("", "", false));
+    assert!(!conflict::same_computer("PC", "Mac", false));
 }

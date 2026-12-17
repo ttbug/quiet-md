@@ -1032,7 +1032,11 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
                         if m != other { push.insert(p.clone(), Some(m)); }
                         out.merged.push(p);
                     }
+                    // Only where the side that loses is kept (this folder's 版本历史 records): without it (the
+                    // web, 本机版本历史 off, a folder no app has open) an edit made offline would be gone for
+                    // good, so the clash is the person's to settle (SY-006, 12-17).
                     Merged::Conflict { merged: m, theirs: t, regions, places } if let Some(f) = o.other
+                        && folder.root().is_some_and(|r| crate::objects::recording(r) && crate::objects::recorded(&p))
                         && let Some(side) = later(*maker.get_or_init(|| f(head.as_deref())), times.get(&p).copied().unwrap_or(started), offline, || both_many(&p, b.as_deref(), &mine, &other)) => {
                         let _ = (regions, places);
                         // The later write's where both changed the same blocks; the other kept in the history.

@@ -522,7 +522,7 @@ quiet export BOARD --to FILE.svg|FILE.excalidraw
 quiet export --git DEST [--in FOLDER]
 
 下载为 → Markdown: 仅文本, or with --all 所有内容 (pictures, files and each
-画板's SVG and .excalidraw in FILE.assets/ beside it). A 画板 exports as SVG or
+画板's SVG and .excalidraw in assets/ beside it). A 画板 exports as SVG or
 Excalidraw. An existing file needs --force. PDF and printing need the app; a
 数据库 exports with `quiet table DOC --as csv`.
 

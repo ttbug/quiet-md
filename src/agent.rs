@@ -631,8 +631,8 @@ impl Render for Panel {
             .when_some(s.approvals.first(), |d, (_, text)| d.child(div().p(px(16.)).flex_none().flex().flex_col().gap(px(8.))
                 .child(div().id("agent-approval-details").max_h(px(180.)).overflow_y_scroll().child(ui::ui_para(text.clone())))
                 .child(div().flex().gap(px(8.))
-                    .child(Button::outline("agent-deny").sized(ButtonSize::Sm).label(tr("拒绝", "Decline")).on_click(cx.listener(|w, _, _, cx| w.decide(false, cx))))
-                    .child(Button::primary("agent-approve").sized(ButtonSize::Sm).label(tr("允许本次", "Allow once")).on_click(cx.listener(|w, _, _, cx| w.decide(true, cx)))))))
+                    .child(Button::outline("agent-deny").sized(ButtonSize::Sm).label(tr("拒绝", "Decline")).relative().children(crate::devtools::anchor_probe("agent-deny")).on_click(cx.listener(|w, _, _, cx| w.decide(false, cx))))
+                    .child(Button::primary("agent-approve").sized(ButtonSize::Sm).label(tr("允许本次", "Allow once")).relative().children(crate::devtools::anchor_probe("agent-approve")).on_click(cx.listener(|w, _, _, cx| w.decide(true, cx)))))))
             .when_some(s.error.as_ref(), |d, e| d.child(div().px(px(16.)).text_color(color::destructive()).child(ui::ui_para(e.clone()))))
             .child(div().px(px(12.)).pb(px(12.)).pt(px(8.)).flex_none().flex().flex_col().gap(px(8.))
                 .when(s.busy, |d| d.child(div().px(px(4.)).text_color(color::muted_foreground()).child(ui::ui_para(s.status.clone()))))
@@ -682,7 +682,13 @@ impl Render for Panel {
 }
 
 #[cfg(feature = "devtools")]
-pub(crate) fn check_references(phase: &str, cx: &mut App) {
+pub(crate) async fn check_references(phase: &str, cx: &mut AsyncApp) {
+    if let Some(task) = cx.update(|cx| check_reference_state(phase, cx)) { task.await; }
+    eprintln!("agent-reference: {phase} passed");
+}
+
+#[cfg(feature = "devtools")]
+fn check_reference_state(phase: &str, cx: &mut App) -> Option<Task<()>> {
     use crate::app::{View, Workspace};
     use crate::model::{Block, Document, RichText};
     #[derive(Clone)]
@@ -698,7 +704,7 @@ pub(crate) fn check_references(phase: &str, cx: &mut App) {
         let editor = handle.update(cx, |w, window, cx| { w.open(&a, window, cx); w.editor.clone().unwrap() }).unwrap();
         editor.update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc("Reference A", "UNSAVEDA")), cx));
         cx.set_global(Qa { a, b, window: handle, peer: None });
-        return;
+        return None;
     }
     let qa = cx.global::<Qa>().clone();
     let (panel, current_editor) = handle.update(cx, |w, _, _| (w.agent.clone(), w.editor.clone().unwrap())).unwrap();
@@ -750,18 +756,24 @@ pub(crate) fn check_references(phase: &str, cx: &mut App) {
                 w.store.save(&qa.a, &doc).unwrap();
                 w.open(&qa.b, window, cx);
             }).unwrap();
-            let peer = cx.open_window(WindowOptions { focus: false, ..Default::default() }, |window, cx| {
-                cx.new(|cx| Workspace::new_document_window(Some(qa.a.clone()), None, window, cx))
-            }).unwrap();
-            peer.update(cx, |w, _, cx| {
-                let editor = w.editor.as_ref().unwrap().clone();
-                editor.update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc("Reference A", "PEERA")), cx));
-                let e = editor.read(cx);
-                w.preview = Some(crate::history::Preview { core: e.core.clone(), reading: e.read_only, name: "peer-qa".into() });
-                editor.update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc("Historical A", "PEEROLD")), cx));
-                cx.notify();
-            }).unwrap();
-            cx.global_mut::<Qa>().peer = Some(peer);
+            let a = qa.a.clone();
+            let open = cx.open_window(WindowOptions { focus: false, ..Default::default() }, move |window, cx| {
+                cx.new(|cx| Workspace::new_document_window(Some(a), None, window, cx))
+            });
+            return Some(cx.spawn(async move |cx| {
+                let peer = open.await.unwrap();
+                cx.update(|cx| {
+                    peer.update(cx, |w, _, cx| {
+                        let editor = w.editor.as_ref().unwrap().clone();
+                        editor.update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc("Reference A", "PEERA")), cx));
+                        let e = editor.read(cx);
+                        w.preview = Some(crate::history::Preview { core: e.core.clone(), reading: e.read_only, name: "peer-qa".into() });
+                        editor.update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc("Historical A", "PEEROLD")), cx));
+                        cx.notify();
+                    }).unwrap();
+                    cx.global_mut::<Qa>().peer = Some(peer);
+                });
+            }));
         }
         "close-peer" => {
             let peer = cx.global_mut::<Qa>().peer.take().unwrap();
@@ -831,7 +843,7 @@ pub(crate) fn check_references(phase: &str, cx: &mut App) {
         }
         _ => panic!("Unknown reference QA phase: {phase}"),
     }
-    eprintln!("agent-reference: {phase} passed");
+    None
 }
 
 #[cfg(test)]
