@@ -425,3 +425,35 @@ fn of(key: &'static str) -> std::rc::Rc<ScrollBar> { BARS.with(|m| m.borrow_mut(
 pub fn handle(key: &'static str) -> ScrollHandle {
     HANDLES.with(|m| m.borrow_mut().entry(key).or_insert_with(ScrollHandle::new).clone())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, FADE, Fade};
+    use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, canvas, div};
+    use std::{cell::RefCell, rc::Rc};
+
+    /// A view that steps a fade as a scroll area does, the pointer resting over it, each time it paints.
+    struct Over(Rc<Fade>, Rc<RefCell<Vec<f32>>>);
+    impl Render for Over {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (fade, seen) = (self.0.clone(), self.1.clone());
+            div().size_full().child(canvas(|_, _, _| {}, move |_, _, window, cx| seen.borrow_mut().push(fade.step(true, 0., window, cx))).size_full())
+        }
+    }
+
+    /// 7d300222: a shown scrollbar stays shown under a resting pointer — at its target of 1 it holds,
+    /// frame after frame, instead of stepping down and back (the flicker).
+    #[gpui::test]
+    fn fade_holds_at_full(cx: &mut gpui::TestAppContext) {
+        let (fade, seen) = (Rc::new(Fade::default()), Rc::new(RefCell::new(vec![])));
+        let (_, vcx) = { let (f, s) = (fade.clone(), seen.clone()); cx.add_window_view(move |_, _| Over(f, s)) };
+        let mut frame = || { vcx.update(|window, _| window.refresh()); vcx.run_until_parked(); };
+        frame();
+        std::thread::sleep(FADE + Duration::from_millis(30));
+        frame();
+        seen.borrow_mut().clear();
+        for _ in 0..6 { std::thread::sleep(Duration::from_millis(8)); frame(); }
+        let shown = seen.borrow().clone();
+        assert!(!shown.is_empty() && shown.iter().all(|a| *a == 1.), "held at full under the pointer: {shown:?}");
+    }
+}

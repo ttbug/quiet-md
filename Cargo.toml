@@ -1,6 +1,6 @@
 [package]
 name = "quiet_md"
-version = "0.2.12"
+version = "0.2.13"
 edition = "2024"
 description = "A fast, local-first rich text notes app for macOS and Windows, drawn with GPUI and compatible with Feishu DocxXML"
 license = "MIT"
@@ -73,6 +73,10 @@ icu_locale_core = "2.4.0"
 # platform; its frames are shown with GPUI's `Window::paint_pixels`.
 vello_cpu = { version = "=0.3.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
 
+[dev-dependencies]
+# GPUI's headless test window, for the components' behaviour contracts (`design::contract`).
+gpui = { version = "=0.3.0", features = ["test-support"] }
+
 # The web build (wasm32, a live demo for the site) runs single-threaded on stable.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # Equations (src/editor/math.rs) and Mermaid (src/mermaid.rs, fdl_core::diagram): the web
@@ -81,8 +85,6 @@ katex-rs = { version = "0.3", default-features = false }
 fdl_core = { path = "crates/core", features = ["mermaid"] }
 # Cloud sync watches synced folders.
 notify = { version = "=8.2.1", default-features = false, features = ["macos_fsevent"] }
-# The recovery password's strength (cloud-e2ee.md §6.4); the web client sets none.
-zxcvbn = { version = "3", default-features = false }
 
 [target.'cfg(not(any(target_family = "wasm", target_os = "android")))'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }

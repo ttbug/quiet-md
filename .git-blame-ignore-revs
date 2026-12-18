@@ -1,0 +1,27 @@
+# Commits that only move code (the layering work, docs/ARCHITECTURE.md): git blame skips them.
+# Once per clone: git config blame.ignoreRevsFile .git-blame-ignore-revs  (GitHub's blame view reads this file by itself).
+# Add each later move-only commit here, with its subject.
+
+# refactor: settings.rs splits into the interface language (l10n), the preferences (prefs) and the settings vi
+4d7d05b1f42596f7a3a9ada37b8658cd304f420a
+
+# refactor(l10n): the translations go by feature, not by language — src/l10n/strings/<feature>.rs (shell, fo
+ab776a12815b978081ae8dda1a6f0333880c7ba9
+
+# refactor: the window's shared words leave app.rs — the commands (workspace and confirm actions), View, Sav
+724c5c0aadf5eb1e36623bf541e69a861700a407
+
+# refactor(app): the window's side of 19 features moves to src/app/<feature>.rs — the sidebar (with its drag
+f02726860142d34dba723f9602dd037db5311c18
+
+# refactor(core): layering, batch 1 — the foundations and the entities stop pointing up
+fb6d1c13bd3c6c4e79b32fcf80c574272d9f25c7
+
+# refactor(app): the window's side of 19 more features moves to src/app/<feature>.rs (batch 3)
+ee63219050f55d3c0a424ceed622afc0fb99aaae
+
+# refactor(app): the window's side of 12 more features moves to src/app/<feature>.rs (batch 4)
+bf28dd3e8df36ab209c4f9aa790bbe82aae42fea
+
+# refactor(app): the window's side of settings, the phone's pages and sync's pages moves to src/app/ (batch 5)
+7f3c4c56e22a523a249c50fee65a18d5158ce9fb

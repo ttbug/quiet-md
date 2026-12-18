@@ -48,6 +48,8 @@ Click the round avatar button in the lower-right corner to open the floating cha
 
 On a macOS development machine without the Metal command-line compiler, GPUI also supports runtime shader compilation: `cargo build --release --locked --features gpui_platform/runtime_shaders,devtools`. This leaves the default release configuration unchanged. Run `python3 tools/harness/agent_panel.py` for a GUI regression with fake Codex and Claude Code CLIs in a temporary library. Optional real two-turn checks are `cargo test --release --features gpui_platform/runtime_shaders agent::codex::tests::live_codex_round_trip -- --ignored` and `cargo test --release --features gpui_platform/runtime_shaders agent::claude::tests::live_claude_round_trip -- --ignored`; they use your existing CLI login and send two short model requests.
 
+Commits that only move code are listed in `.git-blame-ignore-revs`; `git config blame.ignoreRevsFile .git-blame-ignore-revs` makes `git blame` look past them to the change that wrote a line.
+
 The repository is a Cargo workspace: `crates/core` is the document engine (`fdl_core`), which does not depend on GPUI, and the root crate is the app. GPUI is vendored from its repository (zed-industries/gpui) in `vendor/gpui`: a release (0.3.0) plus a series of local patches, kept in sync by `tools/vendor-sync` and put in place of the published crates by the root Cargo.toml's `[patch.crates-io]`; [vendor/PATCHES.md](vendor/PATCHES.md) lists the patches and the workflow. `target/debug` can grow past 10 GB; if you only build release, `cargo clean --profile dev` clears it.
 
 ## Testing

@@ -16,7 +16,7 @@ pub(crate) use tools::check as check_library_tools;
 
 use crate::design::{self, color, scroll, shadow, Badge, Button, ButtonSize, MenuItem, Popover, Textarea};
 use crate::input::{TextField, TextFieldEvent};
-use crate::settings::tr;
+use crate::l10n::tr;
 use crate::ui;
 use crate::ui::{TipExt, TitleBarExt};
 use backend::{Backend, Client, Control, Event, Model};
@@ -689,7 +689,8 @@ pub(crate) async fn check_references(phase: &str, cx: &mut AsyncApp) {
 
 #[cfg(feature = "devtools")]
 fn check_reference_state(phase: &str, cx: &mut App) -> Option<Task<()>> {
-    use crate::app::{View, Workspace};
+    use crate::shell::View;
+    use crate::app::Workspace;
     use crate::model::{Block, Document, RichText};
     #[derive(Clone)]
     struct Qa { a: String, b: String, window: WindowHandle<Workspace>, peer: Option<WindowHandle<Workspace>> }

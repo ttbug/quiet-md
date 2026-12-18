@@ -3,7 +3,7 @@ use gpui::*;
 use anyhow::Context as _;
 use crate::design::{Button, Card, Field, Item, color, geo};
 use crate::input::TextField;
-use crate::settings::tr;
+use crate::l10n::tr;
 use fdl_core::memos::{self, Client, Config, Scope};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -168,7 +168,7 @@ fn check_open_windows(windows: Vec<WindowHandle<crate::app::Workspace>>, cx: &mu
         });
     }).unwrap();
     let panel = cx.new(Panel::new);
-    let target = fdl_core::store::local_data_dir().join("selection-test");
+    let target = fdl_core::app_dirs::local_data_dir().join("selection-test");
     panel.update(cx, |p, cx| {
         p.folders = vec![("Inbox / Memos".into(), target.clone(), target.clone())];
         p.select_target(&target, cx);
@@ -177,7 +177,7 @@ fn check_open_windows(windows: Vec<WindowHandle<crate::app::Workspace>>, cx: &mu
     });
     let restored = cx.new(Panel::new);
     assert_eq!(restored.read(cx).config.target, target);
-    let config = fdl_core::store::local_data_dir().join("memos/config.json");
+    let config = fdl_core::app_dirs::local_data_dir().join("memos/config.json");
     std::fs::rename(&config, config.with_extension("saved")).unwrap();
     std::fs::create_dir(&config).unwrap();
     restored.update(cx, |p, cx| {

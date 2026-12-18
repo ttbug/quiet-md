@@ -391,7 +391,7 @@ fn doc_bytes(doc: &Document) -> usize {
         // A board is shared between snapshots until it changes; counted once
         // per snapshot all the same (a rough budget).
         if let BlockKind::Board(bd) = &b.kind {
-            n += bd.elements.len() * std::mem::size_of::<crate::board::types::Element>();
+            n += bd.elements.len() * std::mem::size_of::<crate::board_model::types::Element>();
         }
     });
     n
@@ -404,8 +404,6 @@ impl Snapshot {
     }
 }
 
-/// The object replacement character standing for an equation.
-pub const EQUATION: &str = "\u{fffc}";
 
 /// A plain paragraph's first-line indent: two full-width spaces kept as body
 /// text, so Markdown, reading mode and export all show the same thing.
@@ -452,7 +450,7 @@ fn keep_outside_history(now: &Document, restored: &mut Document) {
 /// A deleted thread kept for 撤销 (`Core::comment_snapshot`).
 #[derive(Clone, Debug)]
 pub struct RemovedComment {
-    pub thread: crate::comments::Thread,
+    pub thread: crate::model::Thread,
     at: usize,
     anchors: Vec<(BlockId, Option<Range<usize>>, String)>,
     /// Each undo then redo step's anchors, for a history still `depth` deep.
@@ -1565,7 +1563,7 @@ impl Core {
     /// changes), as one undo step. False when nothing changed.
     /// `join`: the open board saving as it's edited — every change after
     /// the session's first joins its undo step.
-    pub fn set_board(&mut self, id: BlockId, bd: crate::whiteboard::Board, join: bool) -> bool {
+    pub fn set_board(&mut self, id: BlockId, bd: crate::board_model::Board, join: bool) -> bool {
         if !matches!(self.kind_of(id), Some(BlockKind::Board(b)) if **b != bd) {
             return false;
         }
@@ -1584,7 +1582,7 @@ impl Core {
     }
 
     /// 数据表: which table and view block `id` shows, and its height. False when nothing changed.
-    pub fn set_table_ref(&mut self, id: BlockId, t: crate::table::TableRef) -> bool {
+    pub fn set_table_ref(&mut self, id: BlockId, t: crate::table_model::TableRef) -> bool {
         if !matches!(self.kind_of(id), Some(BlockKind::DataTable(old)) if *old != t) { return false; }
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
@@ -1797,9 +1795,17 @@ impl Core {
         }
         let p = self.sel.head;
         if p.offset > 0 {
+            let start = prev_grapheme(&self.text_of(p.block).unwrap().text, p.offset);
+            // An inline equation right before the caret (#765): the first Backspace selects it so
+            // it isn't wiped out in one keystroke; the second Backspace deletes the selection.
+            if self.equation_source(Pos::new(p.block, start)).is_some() {
+                self.sel = Selection { anchor: p, head: Pos::new(p.block, start) };
+                self.pending_marks = None;
+                self.break_coalescing();
+                return;
+            }
             self.checkpoint(EditKind::Delete);
             let t = self.text_mut(p.block).unwrap();
-            let start = prev_grapheme(&t.text, p.offset);
             t.replace(start..p.offset, &RichText::default());
             self.sel = Selection::caret(Pos::new(p.block, start));
             return;
@@ -3112,7 +3118,7 @@ impl Core {
             let b = self.block(*id)?;
             Some(match r { Some(r) => b.text.slice(r.clone()).plain_text(), None => crate::comments::block_label(b) })
         }).collect();
-        let thread = crate::comments::Thread::new(quote.join("\n"), false, author, text);
+        let thread = crate::model::Thread::new(quote.join("\n"), false, author, text);
         let id = thread.id.clone();
         let anchors: Vec<(BlockId, Option<Range<usize>>, String)> = targets.iter().filter_map(|(b, r)| {
             let block = self.block(*b)?;
@@ -3129,18 +3135,18 @@ impl Core {
 
     /// A 全文评论: a thread about the whole page, with no anchor.
     pub fn add_page_comment(&mut self, author: &str, text: RichText) -> String {
-        let t = crate::comments::Thread::new(String::new(), true, author, text);
+        let t = crate::model::Thread::new(String::new(), true, author, text);
         let id = t.id.clone();
         self.doc.comments.push(t);
         self.comments_changed();
         id
     }
 
-    fn thread_mut(&mut self, id: &str) -> Option<&mut crate::comments::Thread> { self.doc.comments.iter_mut().find(|t| t.id == id) }
+    fn thread_mut(&mut self, id: &str) -> Option<&mut crate::model::Thread> { self.doc.comments.iter_mut().find(|t| t.id == id) }
 
     /// Adds a reply; its id, or None when the thread is gone.
     pub fn reply_comment(&mut self, id: &str, author: &str, text: RichText) -> Option<String> {
-        let r = crate::comments::Reply::new(author, text);
+        let r = crate::model::Reply::new(author, text);
         let rid = r.id.clone();
         self.thread_mut(id)?.replies.push(r);
         self.comments_changed();
@@ -3184,7 +3190,7 @@ impl Core {
     /// 解决 (Some) or 重新打开 (None).
     pub fn solve_comment(&mut self, id: &str, by: Option<&str>) -> bool {
         let Some(t) = self.thread_mut(id) else { return false };
-        let solved = by.map(|by| crate::comments::Solved { by: by.to_string(), at: crate::time::now_ms() });
+        let solved = by.map(|by| crate::model::Solved { by: by.to_string(), at: crate::time::now_ms() });
         if t.solved.is_some() == solved.is_some() { return true }
         t.solved = solved;
         self.comments_changed();
@@ -3828,9 +3834,42 @@ impl Core {
         self.typing.md_shortcuts && self.markdown_block_trigger(false)
     }
 
-    /// Called on Enter before splitting ("```lang" + Enter makes a code block).
+    /// Called on Enter before splitting ("```lang" + Enter makes a code block,
+    /// "$$" + Enter makes a display equation).
     pub fn markdown_enter_shortcut(&mut self) -> bool {
-        self.typing.md_shortcuts && (self.markdown_divider() || self.markdown_block_trigger(true))
+        self.typing.md_shortcuts
+            && (self.markdown_divider() || self.markdown_display_equation().is_some() || self.markdown_block_trigger(true))
+    }
+
+    /// A paragraph of only `$$` + Enter becomes a centred display equation
+    /// (one undo step, so ⌘Z restores `$$`); returns the equation's position.
+    pub fn markdown_display_equation(&mut self) -> Option<Pos> {
+        let p = self.sel.head;
+        if !self.typing.md_shortcuts
+            || !self.sel.is_collapsed()
+            || !self.markdown_enabled(p.block)
+            || self.is_in_table(p.block)
+            || self.parent_kind_is(p.block, |k| matches!(k, BlockKind::Callout { .. }))
+        {
+            return None;
+        }
+        let text = &self.text_of(p.block)?.text;
+        if text != "$$" || p.offset != text.len() {
+            return None;
+        }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        self.turn_one(p.block, BlockKind::Text);
+        let mut ins = RichText::default();
+        ins.push(EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(String::new()))), ..Marks::default() });
+        if let Some(b) = self.block_mut(p.block) {
+            b.text = ins;
+            b.align = Align::Center;
+        }
+        self.normalize();
+        let eq = Pos::new(p.block, 0);
+        self.sel = Selection::caret(Pos::new(p.block, EQUATION.len()));
+        Some(eq)
     }
 
     fn markdown_block_trigger(&mut self, enter: bool) -> bool {
@@ -6230,6 +6269,71 @@ mod tests {
     }
 
     #[test]
+    fn markdown_display_equation_trigger() {
+        // `$$` + Enter on an empty paragraph becomes a centred display equation.
+        let mut c = doc("<title>T</title><p></p>");
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        typed(&mut c, "$$");
+        let p = c.markdown_display_equation().expect("triggers on $$");
+        assert_eq!(p, Pos::new(b, 0));
+        assert_eq!(c.sel, Selection::caret(Pos::new(b, EQUATION.len())));
+        assert_eq!(c.equation_source(p).as_deref(), Some(""));
+        assert_eq!(c.block(b).unwrap().align, Align::Center);
+        assert_eq!(c.block(b).unwrap().kind, BlockKind::Text);
+        // Undo restores the literal `$$` paragraph and its alignment.
+        assert!(c.undo());
+        assert_eq!(xml(&c), "<title>T</title>\n<p>$$</p>\n");
+        assert_eq!(c.block(b).unwrap().align, Align::Left);
+        // Also triggered via `markdown_enter_shortcut`, then edited and round-tripped.
+        assert!(c.markdown_enter_shortcut());
+        c.set_equation_source(Pos::new(b, 0), "E = mc^2");
+        let out_xml = xml(&c);
+        assert_eq!(out_xml, "<title>T</title>\n<p align=\"center\"><latex>E = mc^2</latex></p>\n");
+        let reparsed_xml = crate::docxml::parse(&out_xml).unwrap();
+        assert_eq!(crate::docxml::serialize(&reparsed_xml), out_xml);
+        let md = crate::markdown::write_file(&c.doc, "", None);
+        assert_eq!(md, "$$\nE = mc^2\n$$\n");
+        let from_md = crate::markdown::parse_file(&md, "T", None);
+        assert_eq!(crate::markdown::write_file(&from_md, "", None), md);
+        assert_eq!(crate::docxml::serialize(&from_md), out_xml);
+    }
+
+    #[test]
+    fn markdown_display_equation_guards() {
+        // Code block: `$$` + Enter must not trigger.
+        let mut c = doc("<title>T</title><pre lang=\"rust\">$$</pre>");
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 2));
+        assert_eq!(c.markdown_display_equation(), None);
+        assert!(!c.markdown_enter_shortcut());
+        assert_eq!(c.text_of(b).unwrap().text, "$$");
+        // Table cell: must not trigger.
+        let mut c = doc("<title>T</title><table><tr><td><p>$$</p></td></tr></table>");
+        let cell = c.units().into_iter().find(|u| u.id != TITLE).unwrap().id;
+        c.sel = Selection::caret(Pos::new(cell, 2));
+        assert_eq!(c.markdown_display_equation(), None);
+        assert!(!c.markdown_enter_shortcut());
+        // Callout: must not trigger.
+        let mut c = doc("<title>T</title><callout><p>$$</p></callout>");
+        let inside = c.units().into_iter().find(|u| u.id != TITLE).unwrap().id;
+        c.sel = Selection::caret(Pos::new(inside, 2));
+        assert_eq!(c.markdown_display_equation(), None);
+        assert!(!c.markdown_enter_shortcut());
+        // Non-empty paragraph (extra text before or after `$$`): must not trigger.
+        for (src, off) in [("<title>T</title><p>$$x</p>", 2), ("<title>T</title><p>x$$</p>", 3)] {
+            let mut c = doc(src);
+            c.sel = Selection::caret(Pos::new(id(&c, 1), off));
+            assert_eq!(c.markdown_display_equation(), None, "{src}");
+        }
+        // Disabled when md_shortcuts is off.
+        let mut c = doc("<title>T</title><p>$$</p>");
+        c.typing.md_shortcuts = false;
+        c.sel = Selection::caret(Pos::new(id(&c, 1), 2));
+        assert_eq!(c.markdown_display_equation(), None);
+    }
+
+    #[test]
     fn markdown_full_width_markers() {
         // Typed in front of existing text: the text stays, ⌘Z brings back the marker as typed.
         let mut c = doc("<title>T</title><p>a<b>bc</b></p>");
@@ -6470,6 +6574,35 @@ mod tests {
         assert_eq!(xml(&c), after);
         c.undo();
         assert_eq!(xml(&c), before);
+    }
+
+    #[test]
+    fn backspace_after_inline_equation_selects_before_deleting() {
+        let mut c = doc("<title>T</title><p>a<latex>E=mc^2</latex>b</p>");
+        let b = id(&c, 1);
+        let before = xml(&c);
+        let undo_len = c.undo.len();
+        // Caret right after the equation (`a` + U+FFFC = 1 + 3 = 4).
+        c.sel = Selection::caret(Pos::new(b, 1 + EQUATION.len()));
+        c.backspace();
+        // First Backspace selects the equation without changing the document or pushing an undo step.
+        assert_eq!(xml(&c), before);
+        assert_eq!(c.undo.len(), undo_len);
+        assert_eq!(c.sel, Selection { anchor: Pos::new(b, 1 + EQUATION.len()), head: Pos::new(b, 1) });
+        // Second Backspace deletes the selected equation; one undo brings it back.
+        c.backspace();
+        assert_eq!(xml(&c), "<title>T</title>\n<p>ab</p>\n");
+        assert_eq!(c.sel, Selection::caret(Pos::new(b, 1)));
+        assert!(c.undo());
+        assert_eq!(xml(&c), before);
+        // Other inline objects (e.g. a doc mention) still delete in one Backspace as before.
+        let mut c2 = doc("<title>T</title><p>a</p>");
+        let b2 = id(&c2, 1);
+        c2.sel = Selection::caret(Pos::new(b2, 1));
+        c2.insert_doc_link(&InlineDocLink { id: "d1".into(), title: "Note".into() });
+        assert_eq!(c2.sel.head.offset, 1 + EQUATION.len());
+        c2.backspace();
+        assert_eq!(xml(&c2), "<title>T</title>\n<p>a</p>\n");
     }
 
     #[test]

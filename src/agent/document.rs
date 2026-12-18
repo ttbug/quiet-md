@@ -1,7 +1,8 @@
 //! A reply belongs to the document and selection captured when its prompt was sent.
-use crate::app::{View, Workspace};
+use crate::shell::View;
+use crate::app::Workspace;
 use crate::editor::{core::{Selection, TITLE}, view::Editor};
-use crate::settings::tr;
+use crate::l10n::tr;
 use gpui::*;
 
 #[derive(Clone)]

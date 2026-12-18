@@ -1,5 +1,5 @@
 //! Bounded reference updates for one backend conversation. Only hashes persist between turns.
-use crate::settings::tr;
+use crate::l10n::tr;
 use super::tools::LibraryContext;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;

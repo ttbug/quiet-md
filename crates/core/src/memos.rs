@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use crate::remote::{Http, Request, blob_sha};
-use crate::store::{Store, write_atomic};
+use crate::store::Store;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,11 +14,11 @@ pub enum Scope { #[default] Mine, Visible }
 pub struct Config { pub base: String, pub target: PathBuf, #[serde(default)] pub scope: Scope }
 
 pub fn load_config() -> Result<Config> {
-    read_or_default(&crate::store::local_data_dir().join("memos/config.json"))
+    read_or_default(&crate::app_dirs::local_data_dir().join("memos/config.json"))
 }
 
 pub fn save_config(c: &Config) -> Result<()> {
-    save_json(&crate::store::local_data_dir().join("memos/config.json"), c)
+    save_json(&crate::app_dirs::local_data_dir().join("memos/config.json"), c)
 }
 
 pub fn base_url(s: &str) -> Result<String> {
@@ -149,7 +149,7 @@ fn read_or_default<T: serde::de::DeserializeOwned + Default>(p: &Path) -> Result
 
 fn save_json(p: &Path, v: &impl Serialize) -> Result<()> {
     std::fs::create_dir_all(p.parent().context("没有状态目录")?)?;
-    write_atomic(p, &serde_json::to_vec_pretty(v)?)
+    crate::disk::write_atomic(p, &serde_json::to_vec_pretty(v)?)
 }
 
 /// `blocked` contains documents with open, unsaved editor buffers.
@@ -164,7 +164,7 @@ pub fn sync(client: &Client<'_>, library: &Path, target: &Path, scope: Scope, bl
         Scope::Visible => format!("{}\n{user}\n{}\nvisible", client.base, target.display()),
     };
     let key = blob_sha(raw_key.as_bytes());
-    let dir = crate::store::local_data_dir().join("memos").join(key);
+    let dir = crate::app_dirs::local_data_dir().join("memos").join(key);
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
     lock.try_lock().context("这个 Memos 目标正在同步，请稍后重试")?;
@@ -234,10 +234,10 @@ fn apply(client: &Client<'_>, store: &mut Store, memo: &Memo, state: &mut State,
         let bytes = client.get(remote.clone(), remote.starts_with(&format!("{}/", client.base)))?;
         let ext = Path::new(&a.filename).extension().and_then(|s| s.to_str()).filter(|s| s.len() <= 16 && s.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("bin");
         let name = format!("memos-{}.{ext}", blob_sha(&bytes));
-        let assets = Store::assets_in(store.top_dir());
+        let assets = crate::library_paths::assets_in(store.top_dir());
         std::fs::create_dir_all(&assets)?;
         let file = assets.join(name);
-        if !file.exists() { write_atomic(&file, &bytes)? }
+        if !file.exists() { crate::disk::write_atomic(&file, &bytes)? }
         let local = file.to_string_lossy().to_string();
         let href = local.replace('%', "%25").replace(' ', "%20").replace('(', "%28").replace(')', "%29").replace('#', "%23");
         let relative = format!("/file/{}/{}", a.name, encode(&a.filename));
@@ -252,10 +252,10 @@ fn apply(client: &Client<'_>, store: &mut Store, memo: &Memo, state: &mut State,
         let remote = if src.starts_with("/file/") { format!("{}{src}", client.base) } else if src.starts_with("https://") { src.clone() } else { continue };
         let bytes = client.get(remote.clone(), remote.starts_with(&format!("{}/", client.base)))?;
         let ext = Path::new(src.split('?').next().unwrap_or(&src)).extension().and_then(|s| s.to_str()).filter(|s| s.len() <= 16 && s.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("bin");
-        let assets = Store::assets_in(store.top_dir());
+        let assets = crate::library_paths::assets_in(store.top_dir());
         std::fs::create_dir_all(&assets)?;
         let file = assets.join(format!("memos-{}.{ext}", blob_sha(&bytes)));
-        if !file.exists() { write_atomic(&file, &bytes)? }
+        if !file.exists() { crate::disk::write_atomic(&file, &bytes)? }
         downloads.insert(src, file.to_string_lossy().to_string());
     }
     doc.map_sources(|s| downloads.get(s).cloned());

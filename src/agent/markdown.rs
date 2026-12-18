@@ -1,6 +1,6 @@
 //! Read-only Markdown for assistant messages; no editor or document-library state.
 use crate::model::{Block, BlockKind, RichText};
-use crate::settings::tr;
+use crate::l10n::tr;
 use crate::theme::{self, Theme};
 use crate::ui;
 use gpui::{prelude::FluentBuilder, *};

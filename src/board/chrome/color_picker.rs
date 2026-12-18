@@ -34,7 +34,7 @@ use crate::board::action::BoardAction;
 use crate::design::{self, Field, FieldSize, Swatch};
 use crate::board::utils::is_transparent;
 use crate::input::{TextField, TextFieldEvent};
-use crate::settings::tr;
+use crate::l10n::tr;
 
 thread_local! {
     /// The color triggers' window bounds at the last layout.
@@ -225,13 +225,13 @@ fn slot(p: Pop, picks: [&str; 5]) -> Option<&'static str> {
 }
 
 /// The picks pinned in `slot`, if any.
-fn pinned(slot: &str) -> Option<Vec<String>> { crate::settings::prefs().board_top_picks.get(slot).filter(|v| v.len() == 5).cloned() }
+fn pinned(slot: &str) -> Option<Vec<String>> { crate::prefs::prefs().board_top_picks.get(slot).filter(|v| v.len() == 5).cloned() }
 
 /// Pin `picks` in `slot` (`None`: back to the defaults).
 fn pin(slot: &'static str, picks: Option<Vec<String>>, cx: &mut Context<BoardView>) {
-    let mut p = crate::settings::prefs();
+    let mut p = crate::prefs::prefs();
     match picks { Some(v) => { p.board_top_picks.insert(slot.into(), v); } None => { p.board_top_picks.remove(slot); } }
-    if let Err(e) = crate::settings::save(&p) { cx.emit(crate::board::BoardEvent::Toast(design::ToastTone::Error, format!("{}: {e}", tr("设置保存失败", "Saving settings failed")))); }
+    if let Err(e) = crate::prefs::save(&p) { cx.emit(crate::board::BoardEvent::Toast(design::ToastTone::Error, format!("{}: {e}", tr("设置保存失败", "Saving settings failed")))); }
     cx.notify();
 }
 

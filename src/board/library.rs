@@ -40,7 +40,7 @@ use fdl_core::board::library::*;
 use super::types::Element;
 use crate::design::{self, Button, ButtonSize, Checkbox, MenuItem, Toggle};
 use crate::input::{TextField, TextFieldEvent};
-use crate::settings::tr;
+use crate::l10n::tr;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use rustc_hash::FxHashMap;
@@ -411,7 +411,7 @@ pub(crate) fn dropped(me: &mut BoardView, d: &LibraryDrag, window: &mut Window, 
 pub(crate) fn tabs(active: Tab, cx: &mut Context<BoardView>) -> Div {
     let tab = |id: &'static str, icon: &'static str, label: &'static str, t: Tab, cx: &mut Context<BoardView>| {
         use super::chrome::tip::ExTip;
-        Toggle::new(id).icon(icon).pressed(active == t).ex_tip(label, None).on_click(cx.listener(move |me, _, _, cx| {
+        Toggle::tool(id).icon(icon).pressed(active == t).ex_tip(label, None).on_click(cx.listener(move |me, _, _, cx| {
             if t == Tab::Search && me.search.is_none() { close(me, cx); super::find::toggle(me, cx); }
             if t == Tab::Library && me.library.is_none() { open(me, cx); }
         }))
@@ -587,7 +587,7 @@ pub(crate) fn trigger(me: &BoardView, cx: &mut Context<BoardView>) -> Option<Any
     if me.app.view_mode_enabled || me.app.zen_mode_enabled { return None; }
     let open = me.library.is_some() || me.search.is_some();
     let b = super::chrome::bar("board-library-bar").children(crate::devtools::anchor_probe("board-library-trigger"))
-        .child(Toggle::new("board-library-trigger").icon("excalidraw/sidebar-right").pressed(open).ex_tip(tr("素材库", "Library"), None)
+        .child(Toggle::tool("board-library-trigger").icon("excalidraw/sidebar-right").pressed(open).ex_tip(tr("素材库", "Library"), None)
             .on_click(cx.listener(|me, _, _, cx| toggle(me, cx))));
     Some(div().absolute().top(px(super::chrome::style::TOP_PADDING)).right(px(super::chrome::style::PADDING)).child(b).into_any_element())
 }

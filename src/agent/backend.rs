@@ -1,6 +1,6 @@
 //! Shared local agent transport types and backend dispatch.
 
-use crate::settings::tr;
+use crate::l10n::tr;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Child;

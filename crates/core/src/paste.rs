@@ -1,6 +1,10 @@
 //! Clipboard import: HTML (other apps, web pages) and Markdown to DocxXML
 //! blocks. Reading the pasteboard itself is `clipboard.rs`.
 
+
+/// An empty paragraph in a Markdown file: a line a reader would skip shows
+/// as a blank line everywhere (Obsidian, Typora, GitHub) written this way.
+pub const BLANK: &str = "&nbsp;";
 use crate::model::*;
 use html5ever::tendril::TendrilSink;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
@@ -520,7 +524,7 @@ fn node(n: &Handle, ctx: &Ctx, out: &mut Vec<Block>, para: &mut RichText) {
             // A formula (KaTeX, MathJax, MathML): its TeX, not the glyphs drawn for it.
             if let Some((src, display)) = tex(n, &t) {
                 let mut eq = RichText::default();
-                eq.push(crate::editor::core::EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(src))), ..ctx.marks.clone() });
+                eq.push(crate::model::EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(src))), ..ctx.marks.clone() });
                 if display {
                     flush(para, ctx, out);
                     let mut b = Block::new(BlockKind::Text, eq);
@@ -1823,7 +1827,7 @@ fn display_math(lines: &[&str]) -> Option<(Block, usize)> {
         return None;
     }
     let mut text = RichText::default();
-    text.push(crate::editor::core::EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(src.to_string()))), ..Marks::default() });
+    text.push(crate::model::EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(src.to_string()))), ..Marks::default() });
     let mut b = Block::new(BlockKind::Text, text);
     b.align = Align::Center;
     Some((b, end))
@@ -1833,7 +1837,7 @@ fn display_math(lines: &[&str]) -> Option<(Block, usize)> {
 fn lazy_line(l: &str) -> bool {
     let b = l.trim();
     !b.is_empty() && list_item(l).is_none() && empty_item(l).is_none() && fence(l).is_none() && !divider(b)
-        && !b.starts_with(['#', '＃', '|', '｜', '$']) && quote_line(b).is_none() && b != crate::markdown::BLANK && todo_prefix(b).is_none()
+        && !b.starts_with(['#', '＃', '|', '｜', '$']) && quote_line(b).is_none() && b != BLANK && todo_prefix(b).is_none()
 }
 
 fn todo_prefix(s: &str) -> Option<(bool, &str)> {
@@ -1873,8 +1877,8 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
         }
         let ind = indent_of(line);
         let body = line.trim();
-        // An empty paragraph, as Markdown files are written (`markdown::BLANK`).
-        if body == crate::markdown::BLANK {
+        // An empty paragraph, as Markdown files are written (`BLANK`).
+        if body == BLANK {
             out.push(Block::text(""));
             last_list = false;
             i += 1;
@@ -2654,7 +2658,7 @@ pub fn md_inline(s: &str) -> RichText {
         // Equations: `$$x$$` and `$x$` with whitespace/line boundaries.
         if c == '$' && let Some((n, end)) = math_at(prev, rest) {
             flush(&mut plain, &mut out);
-            out.push(crate::editor::core::EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(markdown_equation_source(&rest[n..n + end])))), ..Marks::default() });
+            out.push(crate::model::EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(markdown_equation_source(&rest[n..n + end])))), ..Marks::default() });
             i += n * 2 + end;
             continue;
         }
@@ -2668,7 +2672,7 @@ pub fn md_inline(s: &str) -> RichText {
         // `[^id]`: a footnote reference; `[^id]:` opening the block is its definition, text.
         if c == '[' && prev != Some('!') && let Some((id, n)) = footnote_ref(rest) && !(i == 0 && rest[n..].starts_with(':')) && !rest[n..].starts_with('(') {
             flush(&mut plain, &mut out);
-            out.push(crate::editor::core::EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Footnote(id.to_string()))), ..Marks::default() });
+            out.push(crate::model::EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Footnote(id.to_string()))), ..Marks::default() });
             i += n;
             continue;
         }
@@ -3339,7 +3343,7 @@ mod tests {
         ] {
             let blocks = super::markdown_to_blocks(src, Default::default());
             assert_eq!(blocks.len(), 1, "{src}: {blocks:?}");
-            assert_eq!(blocks[0].text.text, crate::editor::core::EQUATION);
+            assert_eq!(blocks[0].text.text, crate::model::EQUATION);
             let inline = blocks[0].text.spans().next().unwrap().1.inline.clone().unwrap();
             assert_eq!(inline.equation().unwrap(), equation);
         }
