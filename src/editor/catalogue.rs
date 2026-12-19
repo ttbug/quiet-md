@@ -213,22 +213,45 @@ pub fn entries(doc: &Document) -> Vec<CatEntry> {
     let mut levels: Vec<u8> = raw.iter().map(|r| r.2).collect();
     levels.sort();
     levels.dedup();
-    // The 文档图标 leads the title entry.
-    let lead = |s: Option<String>, (text, rich): (String, Option<RichText>)| match s {
-        Some(s) => (format!("{s} {text}"), rich.map(|r| { let mut t = RichText::plain(format!("{s} ")); t.append(&r); t })),
-        None => (text, rich),
-    };
-    let (text, rich) = match label(&doc.title) {
-        (t, None) => (crate::l10n::display_title(&t), None),
-        l => l,
-    };
-    let (text, rich) = lead(doc.icon.clone(), (text, rich));
+    let (text, rich) = title_label(doc);
     let mut out = vec![CatEntry { id: TITLE, text: text.into(), rich, w: (0., 0.), level: 1, h1: false, item: 0 }];
     out.extend(raw.into_iter().map(|(id, text, l, item)| {
         let (text, rich) = lead(orders.get(&id).map(|o| o.to_string()), label(text));
         CatEntry { id, text: text.into(), rich, w: (0., 0.), level: levels.iter().position(|x| *x == l).unwrap_or(0) + 1, h1: l == 1, item }
     }));
     out
+}
+
+/// A number or the 文档图标 before a label.
+fn lead(s: Option<String>, (text, rich): (String, Option<RichText>)) -> (String, Option<RichText>) {
+    match s {
+        Some(s) => (format!("{s} {text}"), rich.map(|r| { let mut t = RichText::plain(format!("{s} ")); t.append(&r); t })),
+        None => (text, rich),
+    }
+}
+
+/// The title entry's label: the 文档图标 leads it.
+fn title_label(doc: &Document) -> (String, Option<RichText>) {
+    let (text, rich) = match label(&doc.title) {
+        (t, None) => (crate::l10n::display_title(&t), None),
+        l => l,
+    };
+    lead(doc.icon.clone(), (text, rich))
+}
+
+/// `entries` after only the text of `ids` changed since they were listed (`Core::text_edits_since`):
+/// the same headings, these relabelled.
+fn relabel(entries: &mut [CatEntry], doc: &Document, blocks: &[Block], ids: &[BlockId], heading: impl Fn(BlockId) -> Option<RichText>) {
+    let mut orders = None;
+    for id in ids {
+        let Some(e) = entries.iter_mut().find(|e| e.id == *id) else { continue };
+        let (text, rich) = if *id == TITLE { title_label(doc) } else {
+            let Some(t) = heading(*id) else { continue };
+            let orders = orders.get_or_insert_with(|| super::core::heading_orders(blocks));
+            lead(orders.get(id).map(|o| o.to_string()), label(&t))
+        };
+        if e.text.as_ref() != text || e.rich != rich { (e.text, e.rich, e.w) = (text.into(), rich, (0., 0.)) }
+    }
 }
 
 /// A heading held in the outline (#582): moved past a few points it is dragged, and
@@ -377,8 +400,15 @@ impl Editor {
     /// Recomputes the outline and the page margins for this frame.
     pub(super) fn update_catalogue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.cat_generation != Some(self.core.generation) {
+            match self.cat_generation.and_then(|g| self.core.text_edits_since(g)).map(<[BlockId]>::to_vec) {
+                // Typed in: the same headings, those typed in relabelled (`relabel`).
+                Some(ids) => if !ids.is_empty() && !self.cat_entries.is_empty() {
+                    let core = &self.core;
+                    relabel(Rc::make_mut(&mut self.cat_entries).as_mut_slice(), &core.doc, &core.doc.blocks, &ids, |id| core.block(id).map(|b| b.text.clone()));
+                },
+                None => self.cat_entries = Rc::new(entries(&self.core.doc)),
+            }
             self.cat_generation = Some(self.core.generation);
-            self.cat_entries = Rc::new(entries(&self.core.doc));
         }
         // Formula rows: their drawn width, for the outline's width and the ellipsis.
         if self.cat_entries.iter().any(|e| e.rich.is_some()) {
@@ -407,18 +437,30 @@ impl Editor {
 
     /// The outline's width with every row whole (semibold, as the current row
     /// is drawn), between `CAT_MIN` and `UNFOLD`, rounded up to `CAT_STEP`.
-    fn measure_catalogue(&self, window: &mut Window) -> f32 {
+    fn measure_catalogue(&mut self, window: &mut Window) -> f32 {
         let mut style = window.text_style();
-        style.font_family = theme::ui_family().into();
+        let family = theme::ui_family();
+        style.font_family = family.into();
         style.font_weight = FontWeight::SEMIBOLD;
+        // Labels measured before (the same text, size and font) keep their width; the map is
+        // rebuilt from this outline's labels, so it holds no more than they are.
+        let mut was = std::mem::take(&mut self.cat_text_w.1);
+        if self.cat_text_w.0 != family { was.clear() }
+        let mut now = rustc_hash::FxHashMap::default();
         let widest = self.cat_entries.iter().map(|e| {
             let size = if e.id == TITLE { 14. } else { 13. };
             let w = if e.rich.is_some() { e.w.1 } else {
-                let runs = crate::editor_ui::ui_runs(&e.text, &TextStyle { font_size: px(size).into(), ..style.clone() }, &[], style.color);
-                f32::from(window.text_system().shape_line(e.text.clone(), px(size), &runs, None).width)
+                let key = (e.text.clone(), f32::to_bits(size));
+                let w = was.get(&key).or_else(|| now.get(&key)).copied().unwrap_or_else(|| {
+                    let runs = crate::editor_ui::ui_runs(&e.text, &TextStyle { font_size: px(size).into(), ..style.clone() }, &[], style.color);
+                    f32::from(window.text_system().shape_line(e.text.clone(), px(size), &runs, None).width)
+                });
+                now.insert(key, w);
+                w
             };
             INDENT * (e.level - 1) as f32 + w
         }).fold(0., f32::max);
+        self.cat_text_w = (family, now);
         // the 4 inset, the 16 fold arrow, the list's 11 trailing, and 2 to spare the ellipsis
         cat_width(widest + 33.)
     }

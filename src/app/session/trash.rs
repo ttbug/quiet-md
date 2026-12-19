@@ -26,7 +26,7 @@ impl Workspace {
             }
         }
         self.entries.set(self.store.list());
-        self.sort();
+        self.sort(cx);
         self.sync_sub_pages(cx);
         self.trash = self.store.list_trash();
         self.show_store_warnings(cx);

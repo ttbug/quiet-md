@@ -372,7 +372,47 @@ struct Snapshot {
     sel: Selection,
     /// Rough heap size of `doc`, for the undo budget.
     bytes: usize,
+    /// The `generation` the document was `doc` at, when known: `copy` starts from it.
+    generation: Option<u64>,
 }
+
+/// A step of the history to change in place: no longer the document as it was at its generation.
+fn unshared(s: &mut std::sync::Arc<Snapshot>) -> &mut Snapshot {
+    let s = std::sync::Arc::make_mut(s);
+    s.generation = None;
+    s
+}
+
+/// `Core::copy`: what a copy of the document starts from, and the text typed in since.
+pub struct DocCopy { base: CopyBase, texts: Vec<(Option<Path>, BlockId, RichText)> }
+
+enum CopyBase { Own(Document), Shared(std::sync::Arc<Snapshot>) }
+
+impl DocCopy {
+    /// The document as it was when `Core::copy` was called. None if what it started from is not
+    /// as `copy` found it (never so: then the document is saved from itself).
+    pub fn make(self) -> Option<Document> {
+        let mut doc = match self.base { CopyBase::Own(d) => d, CopyBase::Shared(s) => s.doc.clone() };
+        for (p, id, text) in self.texts {
+            match p {
+                None => doc.title = text,
+                Some(p) => { let b = block_at_mut(&mut doc.blocks, &p).filter(|b| b.id == id)?; b.text = text; }
+            }
+        }
+        Some(doc)
+    }
+}
+
+/// `Core::start_copy`: the document as of `generation`, its top-level blocks copied up to `next`.
+pub struct SlowCopy { generation: u64, next: usize, doc: Document }
+
+impl SlowCopy {
+    /// What was copied so far, to be freed where the caller says.
+    pub fn into_doc(self) -> Document { self.doc }
+}
+
+/// What `Core::copy_some` came to.
+pub enum Copying { Done(DocCopy), More(SlowCopy), Changed(Document) }
 
 /// The undo history keeps at most this many steps …
 const UNDO_STEPS: usize = 500;
@@ -400,7 +440,7 @@ fn doc_bytes(doc: &Document) -> usize {
 impl Snapshot {
     fn new(doc: Document, sel: Selection) -> Self {
         let bytes = doc_bytes(&doc);
-        Snapshot { doc, sel, bytes }
+        Snapshot { doc, sel, bytes, generation: None }
     }
 }
 
@@ -545,6 +585,19 @@ pub struct Core {
     typed_in_equation: Option<Pos>,
     /// An open edit group (`begin_group`): its edits are one undo step.
     group: EditGroup,
+    /// The blocks whose text alone changed since some generation (`text_edits_since`).
+    text_edits: TextEdits,
+}
+
+/// Typing's trail: from generation `.0` to `.1`, nothing changed but the text of these blocks
+/// (the title as `TITLE`) — none added, removed, moved, refolded or turned into another kind. Any
+/// other change moves the generation past `.1` without extending it, which ends the trail; a
+/// copy of the `Core` starts without one (its generations are its own from then on).
+#[derive(Default)]
+struct TextEdits(Option<(u64, u64, Vec<BlockId>)>);
+
+impl Clone for TextEdits {
+    fn clone(&self) -> Self { TextEdits(None) }
 }
 
 /// 设置 › 编辑: how typing behaves, set by the view from the preferences.
@@ -614,6 +667,7 @@ impl Core {
             typing: Typing::default(),
             typed_in_equation: None,
             group: EditGroup(None),
+            text_edits: TextEdits::default(),
         }
     }
 
@@ -664,6 +718,7 @@ impl Core {
     }
 
     pub fn text_mut(&mut self, id: BlockId) -> Option<&mut RichText> {
+        self.generation += 1;
         if id == TITLE {
             return Some(&mut self.doc.title);
         }
@@ -940,7 +995,8 @@ impl Core {
                 && (kind == EditKind::Equation || now.duration_since(t) < Duration::from_millis(700))
         );
         if !coalesce && self.group.0 != Some(true) {
-            self.push_undo(Snapshot::new(self.doc.clone(), self.sel));
+            // (the document as it was before this call's bump)
+            self.push_undo(Snapshot { generation: Some(self.generation - 1), ..Snapshot::new(self.doc.clone(), self.sel) });
         }
         if self.group.0.is_some() { self.group.0 = Some(true); }
         self.last_edit = Some((kind, now, block));
@@ -979,7 +1035,7 @@ impl Core {
         }
         let has = |doc: &Document| { let mut n = false; doc.for_each_block(|b| n |= matches!(&b.kind, BlockKind::Image { src, .. } if src == from)); n };
         for s in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            if has(&s.doc) { walk(&mut std::sync::Arc::make_mut(s).doc.blocks, from, to); }
+            if has(&s.doc) { walk(&mut unshared(s).doc.blocks, from, to); }
         }
         let hit = walk(&mut self.doc.blocks, from, to);
         if hit { self.generation += 1; }
@@ -993,7 +1049,7 @@ impl Core {
     pub fn relink_files(&mut self, to: &dyn Fn(&str) -> Option<String>) -> bool {
         let has = |doc: &Document| doc.links().iter().any(|l| to(l).is_some());
         for s in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            if has(&s.doc) { std::sync::Arc::make_mut(s).doc.map_links(&mut |l| to(l)); }
+            if has(&s.doc) { unshared(s).doc.map_links(&mut |l| to(l)); }
         }
         let hit = self.doc.map_links(&mut |l| to(l));
         if hit { self.generation += 1; }
@@ -1061,7 +1117,7 @@ impl Core {
         };
         rename(&mut self.doc, &mut self.sel);
         for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            let snapshot = std::sync::Arc::make_mut(snapshot);
+            let snapshot = unshared(snapshot);
             rename(&mut snapshot.doc, &mut snapshot.sel);
             snapshot.bytes = doc_bytes(&snapshot.doc);
         }
@@ -1350,6 +1406,8 @@ impl Core {
 
     /// Insert text at the selection. `\n` in a text block is a soft break.
     pub fn insert_text(&mut self, s: &str) {
+        let from = self.generation;
+        let caret = self.sel.is_collapsed() && self.block_sel.is_none() && self.text_of(self.sel.head.block).is_some();
         self.checkpoint(EditKind::Typing);
         let mut p = self.delete_selection_inner();
         if self.text_of(p.block).is_none() {
@@ -1368,10 +1426,91 @@ impl Core {
             t.insert_plain(p.offset, s, marks);
         }
         self.sel = Selection::caret(Pos::new(p.block, p.offset + s.len()));
+        if caret { self.note_text(from, p.block) }
+    }
+
+    /// The blocks whose text alone changed between generation `since` and now (empty when it is
+    /// now), or None when anything else may have changed too, or `since` is too long ago. A
+    /// view keeping something worked out from the whole document at `since` need only look at
+    /// these blocks again: typing in a long document doesn't walk it on every key.
+    pub fn text_edits_since(&self, since: u64) -> Option<&[BlockId]> {
+        if since == self.generation { return Some(&[]) }
+        match &self.text_edits.0 {
+            Some((from, to, ids)) if *to == self.generation && *from <= since && since < *to => Some(ids),
+            _ => None,
+        }
+    }
+
+    /// A copy of the document, to be made on another thread (`DocCopy::make`): `own`, a copy of
+    /// it as it was at a generation (an earlier save's), or else the newest step of the undo history
+    /// (shared, made when it was recorded), with the text typed in since (`text_edits_since`). When
+    /// the document changed otherwise since both (a block split, a paste, with no typing since):
+    /// copied here, whole, if `whole`, else None. `own` is taken only when used (a document is
+    /// freed in as long as it took to copy: where, the caller says).
+    pub fn copy(&self, own: &mut Option<(u64, Document)>, whole: bool) -> Option<DocCopy> {
+        if let Some((g, _)) = own && let Some(texts) = self.texts_since(*g) && let Some((_, d)) = own.take() { return Some(DocCopy { base: CopyBase::Own(d), texts }) }
+        if let Some(s) = self.undo.back() && let Some(g) = s.generation && let Some(texts) = self.texts_since(g) {
+            return Some(DocCopy { base: CopyBase::Shared(s.clone()), texts })
+        }
+        whole.then(|| DocCopy { base: CopyBase::Own(self.doc.clone()), texts: vec![] })
+    }
+
+    /// A copy of the document to make a slice at a time (`copy_some`): one of a million characters
+    /// took 30 ms at once on a window's thread.
+    pub fn start_copy(&self) -> SlowCopy {
+        let d = &self.doc;
+        SlowCopy { generation: self.generation, next: 0, doc: Document {
+            title: d.title.clone(), icon: d.icon.clone(), cover: d.cover.clone(), props: d.props.clone(), comments: d.comments.clone(), blocks: Vec::with_capacity(d.blocks.len()),
+        } }
+    }
+
+    /// `c` taken on by top-level blocks for about `budget`, then: more to copy, the copy (with the
+    /// text typed in meanwhile), or the document changed otherwise meanwhile (what was copied, to
+    /// be freed where the caller says).
+    pub fn copy_some(&self, mut c: SlowCopy, budget: std::time::Duration) -> Copying {
+        if self.text_edits_since(c.generation).is_none() || self.doc.blocks.len() < c.next { return Copying::Changed(c.doc) }
+        let start = Instant::now();
+        while let Some(b) = self.doc.blocks.get(c.next) {
+            c.doc.blocks.push(b.clone());
+            c.next += 1;
+            if start.elapsed() >= budget { break }
+        }
+        if c.next < self.doc.blocks.len() { return Copying::More(c) }
+        let mut own = Some((c.generation, c.doc));
+        match self.copy(&mut own, false) {
+            Some(copy) if own.is_none() => Copying::Done(copy),
+            _ => Copying::Changed(own.map(|o| o.1).unwrap_or_default()),
+        }
+    }
+
+    /// The text of each block typed in since generation `since`, where it is: None when the
+    /// document changed otherwise too.
+    fn texts_since(&self, since: u64) -> Option<Vec<(Option<Path>, BlockId, RichText)>> {
+        self.text_edits_since(since)?.iter().map(|&id| {
+            if id == TITLE { return Some((None, id, self.doc.title.clone())) }
+            let p = self.path(id)?;
+            let t = block_at(&self.doc.blocks, &p)?.text.clone();
+            Some((Some(p), id, t))
+        }).collect()
+    }
+
+    /// Typing changed only the text of `id` since generation `from`: the trail goes on if it
+    /// reached `from`, else starts there.
+    fn note_text(&mut self, from: u64, id: BlockId) {
+        const MOST: usize = 64;
+        let to = self.generation;
+        self.text_edits.0 = match self.text_edits.0.take() {
+            Some((start, end, mut ids)) if end == from && (ids.contains(&id) || ids.len() < MOST) => {
+                if !ids.contains(&id) { ids.push(id) }
+                Some((start, to, ids))
+            }
+            _ => Some((from, to, vec![id])),
+        };
     }
 
     /// Replace `range` in the caret block (IME / input handler path).
     pub fn replace_in_block(&mut self, id: BlockId, range: Range<usize>, s: &str) {
+        let from = self.generation;
         self.checkpoint(EditKind::Typing);
         let marks = self.text_of(id).map(|t| t.marks_at(range.start)).unwrap_or_default();
         let marks = self.pending_marks.take().unwrap_or(marks);
@@ -1380,6 +1519,7 @@ impl Core {
             let mut ins = RichText::default();
             ins.push(s, marks);
             t.replace(range.start..range.end.min(t.len()), &ins);
+            self.note_text(from, id);
         }
         self.sel = Selection::caret(Pos::new(id, range.start + s.len()));
     }
@@ -1804,10 +1944,12 @@ impl Core {
                 self.break_coalescing();
                 return;
             }
+            let from = self.generation;
             self.checkpoint(EditKind::Delete);
             let t = self.text_mut(p.block).unwrap();
             t.replace(start..p.offset, &RichText::default());
             self.sel = Selection::caret(Pos::new(p.block, start));
+            if self.block_sel.is_none() { self.note_text(from, p.block) }
             return;
         }
         if p.block == TITLE {
@@ -1980,10 +2122,12 @@ impl Core {
             return;
         };
         if p.offset < len {
+            let from = self.generation;
             self.checkpoint(EditKind::Delete);
             let t = self.text_mut(p.block).unwrap();
             let end = next_grapheme(&t.text, p.offset);
             t.replace(p.offset..end, &RichText::default());
+            if self.block_sel.is_none() { self.note_text(from, p.block) }
             return;
         }
         let us = self.units();
@@ -3126,7 +3270,7 @@ impl Core {
         }).collect();
         mark_comment(&mut self.doc, &id, &anchors);
         for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            mark_comment(&mut std::sync::Arc::make_mut(snapshot).doc, &id, &anchors);
+            mark_comment(&mut unshared(snapshot).doc, &id, &anchors);
         }
         self.doc.comments.push(thread);
         self.comments_changed();
@@ -3204,7 +3348,7 @@ impl Core {
         crate::comments::strip(&mut self.doc, |x| x == id);
         if let Some(m) = &mut self.pending_marks { m.comments.retain(|x| x != id); }
         for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            let snapshot = std::sync::Arc::make_mut(snapshot);
+            let snapshot = unshared(snapshot);
             crate::comments::strip(&mut snapshot.doc, |x| x == id);
         }
         self.comments_changed();
@@ -3232,7 +3376,7 @@ impl Core {
             let same = depth == (self.undo.len(), self.redo.len());
             for (i, snapshot) in self.undo.iter_mut().chain(self.redo.iter_mut()).enumerate() {
                 let a = if same { &history[i] } else { &anchors };
-                mark_comment(&mut std::sync::Arc::make_mut(snapshot).doc, &id, a);
+                mark_comment(&mut unshared(snapshot).doc, &id, a);
             }
             let at = at.min(self.doc.comments.len());
             self.doc.comments.insert(at, thread);
@@ -4771,6 +4915,37 @@ mod tests {
     }
 
     #[test]
+    fn typing_leaves_a_trail_of_the_blocks_it_changed() {
+        let mut c = doc("<title>T</title><p>one</p><p>two</p>");
+        let (one, two) = (id(&c, 1), id(&c, 2));
+        let g0 = c.generation;
+        assert_eq!(c.text_edits_since(g0), Some(&[][..]));
+        c.sel = Selection::caret(Pos::new(one, 3));
+        c.insert_text("x");
+        c.backspace();
+        c.sel = Selection::caret(Pos::new(two, 0));
+        c.delete_forward();
+        assert_eq!(c.text_edits_since(g0), Some(&[one, two][..]));
+        let g1 = c.generation;
+        c.replace_in_block(two, 0..0, "W");
+        assert_eq!(c.text_edits_since(g1), Some(&[one, two][..]), "a later start is covered by the same trail");
+        // Anything else ends it: here a block split off.
+        c.enter();
+        assert_eq!(c.text_edits_since(g0), None);
+        assert_eq!(c.text_edits_since(g1), None);
+        // A copy keeps no trail, its generations being its own from then on.
+        let g2 = c.generation;
+        c.insert_text("y");
+        assert!(c.text_edits_since(g2).is_some());
+        assert_eq!(c.clone().text_edits_since(g2), None);
+        // Typing over a selection that spans blocks is no text-only edit.
+        c.sel = Selection { anchor: Pos::new(one, 0), head: Pos::new(two, 1) };
+        let g3 = c.generation;
+        c.insert_text("z");
+        assert_eq!(c.text_edits_since(g3), None);
+    }
+
+    #[test]
     fn a_deleted_comment_comes_back_where_it_was() {
         let mut c = doc("<title>T</title><p>博士奖学金，三年</p><p>第二段</p>");
         let p = id(&c, 1);
@@ -5334,7 +5509,7 @@ mod tests {
         assert_eq!(c.undo.len(), UNDO_STEPS);
         // Huge steps: memory wins, down to the minimum.
         for _ in 0..UNDO_MIN_STEPS + 5 {
-            c.push_undo(Snapshot { doc: Document::default(), sel: c.sel, bytes: UNDO_BYTES / 4 });
+            c.push_undo(Snapshot { doc: Document::default(), sel: c.sel, bytes: UNDO_BYTES / 4, generation: None });
         }
         assert_eq!(c.undo.len(), UNDO_MIN_STEPS);
         assert!(c.undo());

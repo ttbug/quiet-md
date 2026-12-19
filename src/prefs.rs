@@ -7,6 +7,7 @@ use crate::l10n::{Lang, translate};
 use serde::{Deserialize, Serialize};
 use fdl_core::board::app_state::{AppState, BoxSelectionMode, InputDevice, STATS_ELEMENT_PROPERTIES, STATS_GENERAL};
 use std::path::{Path, PathBuf};
+use fdl_core::app_settings::{FolderLook, PageWidth};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::RwLock;
 
@@ -43,7 +44,7 @@ pub fn typewriter() -> bool { TYPEWRITER.load(Ordering::Relaxed) }
 pub fn title_mode() -> u8 { TITLE_MODE.load(Ordering::Relaxed) }
 pub(crate) fn title_mode_of(pref: &str) -> u8 { match pref { "small" => 1, "hidden" => 2, _ => 0 } }
 /// 外观 › 默认页宽 (#585, #604): the width of a document that hasn't picked its own in 「…」.
-pub fn page_width() -> crate::store::PageWidth { [crate::store::PageWidth::Standard, crate::store::PageWidth::Wide, crate::store::PageWidth::Full][PAGE_WIDTH.load(Ordering::Relaxed) as usize % 3] }
+pub fn page_width() -> PageWidth { [PageWidth::Standard, PageWidth::Wide, PageWidth::Full][PAGE_WIDTH.load(Ordering::Relaxed) as usize % 3] }
 pub(crate) fn page_width_of(pref: &str) -> u8 { match pref { "wide" => 1, "full" => 2, _ => 0 } }
 /// 外观 › 文档信息: the row under a title with when it was made and last changed (`editor/reading.rs`).
 pub fn doc_info() -> bool { DOC_INFO.load(Ordering::Relaxed) }
@@ -468,7 +469,7 @@ impl Preferences {
     }
 }
 
-fn path() -> std::path::PathBuf { crate::store::Store::settings_dir().join("preferences.json") }
+fn path() -> std::path::PathBuf { fdl_core::app_settings::settings_dir().join("preferences.json") }
 
 /// Show the interface in `lang` without saving it (first launch, before the library exists).
 #[cfg(not(target_family = "wasm"))]
@@ -484,8 +485,8 @@ pub fn load() {
     *STAMP.lock().unwrap() = stamp();
     let mut p = fdl_core::vfs::read(path()).ok().and_then(|b| serde_json::from_slice::<Preferences>(&b).ok()).unwrap_or_default();
     if settle_usage_stats(&mut p) { keep_usage_stats(p.usage_stats.unwrap_or(true)); }
-    if let Some(root) = look_dir() {
-        let look = crate::store::Store::look_at(&root);
+    if let Some(root) = look_dir() && let Some(io) = looks() {
+        let look = (io.read)(&root);
         let d = Preferences::default();
         p.theme = look.theme.unwrap_or(d.theme);
         p.feishu = look.feishu.unwrap_or(d.feishu);
@@ -517,14 +518,24 @@ fn keep_usage_stats(on: bool) {
 
 /// The top-level folder whose look is in use: the one in front, when a top-level folder is open.
 fn look_dir() -> Option<std::path::PathBuf> {
-    let root = crate::store::Store::active_dir();
-    (has_folders() && root.join(fdl_core::library_paths::INTERNAL).exists()).then_some(root)
+    let root = fdl_core::app_settings::active_dir();
+    (has_folders() && looks().is_some() && root.join(fdl_core::library_paths::INTERNAL).exists()).then_some(root)
 }
+
+/// A top-level folder's look read and written (`Store::{look_at, save_look_at}`): kept in the
+/// library's own format, given with the folders (`set_has_folders`) so the preferences, which
+/// every part of the interface reads, don't reach the whole store.
+pub(crate) struct Looks {
+    pub(crate) read: fn(&Path) -> FolderLook,
+    pub(crate) write: fn(&Path, &FolderLook) -> anyhow::Result<()>,
+}
+static LOOKS: std::sync::OnceLock<Looks> = std::sync::OnceLock::new();
+fn looks() -> Option<&'static Looks> { LOOKS.get() }
 
 /// Whether any top-level folder is open (none before first launch picks one).
 fn has_folders() -> bool { HAS_FOLDERS.load(Ordering::Relaxed) }
 static HAS_FOLDERS: AtomicBool = AtomicBool::new(false);
-pub(crate) fn set_has_folders(on: bool) { HAS_FOLDERS.store(on, Ordering::Relaxed); }
+pub(crate) fn set_has_folders(on: bool, looks: Looks) { let _ = LOOKS.set(looks); HAS_FOLDERS.store(on, Ordering::Relaxed); }
 
 /// What a change of preferences does above this layer: the document theme and fonts, names sorted
 /// again, the phone's shortcuts (`settings::effects`). Set before anything reads the preferences
@@ -598,7 +609,7 @@ pub fn set(f: impl FnOnce(&mut Preferences), cx: &mut gpui::App) -> anyhow::Resu
 
 pub(crate) fn save(p: &Preferences) -> anyhow::Result<()> {
     use std::io::Write;
-    let root = crate::store::Store::settings_dir();
+    let root = fdl_core::app_settings::settings_dir();
     fdl_core::vfs::create_dir_all(&root)?;
     let tmp = root.join("preferences.json.tmp");
     let mut f = fdl_core::vfs::File::create(&tmp)?;
@@ -607,9 +618,9 @@ pub(crate) fn save(p: &Preferences) -> anyhow::Result<()> {
     fdl_core::vfs::rename(tmp, path())?;
     *STAMP.lock().unwrap() = stamp();
     // The document theme, font and 正文字号 are the top-level folder in front's (W21).
-    if let Some(root) = look_dir() {
-        let look = crate::store::FolderLook { theme: Some(p.theme.clone()), feishu: Some(p.feishu), doc_family: Some(p.doc_family.clone()), doc_size: Some(p.doc_size.clone()) };
-        if crate::store::Store::look_at(&root) != look { crate::store::Store::save_look_at(&root, &look)?; }
+    if let Some(root) = look_dir() && let Some(io) = looks() {
+        let look = FolderLook { theme: Some(p.theme.clone()), feishu: Some(p.feishu), doc_family: Some(p.doc_family.clone()), doc_size: Some(p.doc_size.clone()) };
+        if (io.read)(&root) != look { (io.write)(&root, &look)?; }
     }
     apply(p.clone());
     Ok(())

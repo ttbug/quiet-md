@@ -60,29 +60,29 @@ impl Workspace {
 
     /// Expand the sidebar down to `id`. Only where the row was just made or changed (renamed,
     /// imported, created) and for 在侧栏中显示: opening a page leaves the folders as they are (#556).
-    pub(crate) fn reveal_in_tree(&mut self, id: &str) {
+    pub(crate) fn reveal_in_tree(&mut self, id: &str, cx: &mut App) {
         let ids: Vec<String> = self.ancestors(id).iter().map(|e| e.id.clone()).collect();
-        self.expanded.extend(ids);
+        self.sidebar.update(cx, |s, _| s.expanded.extend(ids));
     }
 
     /// The row the sidebar marks for the open page (the document, else the folder page): its own,
     /// or, inside folded folders, the outermost folded one holding it (#556).
-    pub(crate) fn here_row(&self) -> Option<String> {
+    pub(crate) fn here_row(&self, cx: &App) -> Option<String> {
         let id = match self.view {
             crate::shell::View::Doc => self.row_of(self.current.as_deref()?),
             crate::shell::View::Folder => self.folder_current.clone()?,
             _ => return None,
         };
         let above: Vec<&str> = self.ancestors(&id).iter().map(|e| e.id.as_str()).collect();
-        Some(shown_row(&above, &id, |f| self.expanded.contains(f)).to_string())
+        Some(shown_row(&above, &id, |f| self.sidebar.read(cx).expanded.contains(f)).to_string())
     }
 
     /// `here_row` for this frame's sidebar, worked out again only when what it reads changed.
-    pub(crate) fn update_sidebar_here(&mut self) {
-        let from = (self.view, self.current.clone(), self.folder_current.clone(), self.entries.generation(), self.expanded.clone());
-        if self.here_from.as_ref() == Some(&from) { return; }
-        self.sidebar_here = self.here_row();
-        self.here_from = Some(from);
+    pub(crate) fn update_sidebar_here(&mut self, cx: &mut App) {
+        let from = (self.view, self.current.clone(), self.folder_current.clone(), self.entries.generation(), self.sidebar.read(cx).expanded.clone());
+        if self.sidebar.read(cx).here_from.as_ref() == Some(&from) { return; }
+        let here = self.here_row(cx);
+        self.sidebar.update(cx, |s, _| (s.here, s.here_from) = (here, Some(from)));
     }
 
     /// 在侧栏中显示: the open page's row, its folders unfolded, the sidebar shown and
@@ -96,12 +96,12 @@ impl Workspace {
         let Some(id) = id else { return };
         if self.focus_mode.on() { self.leave_focus(window, cx); }
         self.set_sidebar(true, cx);
-        self.reveal_in_tree(&id);
+        self.reveal_in_tree(&id, cx);
         // Two frames: the first lays out the unfolded rows, the second has measured them.
         let this = cx.entity().downgrade();
         window.on_next_frame(move |window, _| window.on_next_frame(move |_, cx| {
             let _ = this.update(cx, |w, cx| {
-                if let Some(i) = w.tree_rows().iter().position(|(r, _)| *r == id) { w.tree_reveal(i); cx.notify(); }
+                if let Some(i) = w.tree_rows(cx).iter().position(|(r, _)| *r == id) { w.tree_reveal(i, cx); cx.notify(); }
             });
         }));
         cx.notify();
@@ -139,10 +139,10 @@ impl Workspace {
         match made {
             Ok(id) => {
                 self.entries.set(self.store.list());
-                self.sort();
+                self.sort(cx);
                 if let Some(folder) = self.entries.iter().find(|e| e.id == id).and_then(|e| e.meta.parent.clone()) {
-                    self.expanded.insert(folder.clone());
-                    self.reveal_in_tree(&folder);
+                    self.sidebar.update(cx, |s, _| s.expanded.insert(folder.clone()));
+                    self.reveal_in_tree(&folder, cx);
                 }
                 self.open(&id, window, cx);
                 if let Some(ed) = &self.editor { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
@@ -170,7 +170,7 @@ impl Workspace {
     /// What the 移动到 dialog asks; the keys go back to the window, not the page: ⌘Z right away
     /// undoes the move (`capture_file_history`).
     fn move_ask(&mut self, ask: &crate::move_dialog::MoveAsk, window: &mut Window, cx: &mut Context<Self>) {
-        if let crate::move_dialog::MoveAsk::Move { ids, target } = ask { self.batch = None; self.move_docs(ids, target.clone(), cx); }
+        if let crate::move_dialog::MoveAsk::Move { ids, target } = ask { self.batch.update(cx, |b, _| b.ids = None); self.move_docs(ids, target.clone(), cx); }
         self.close_move(window, cx);
     }
 
@@ -206,11 +206,11 @@ impl Workspace {
         let history = self.remember_tree_move(file_before, crate::l10n::tr("移动", "Move"));
         for mut m in moves.drain(..) { m.history = history; self.queue_tree_write(TreeWrite::Move(m), cx); }
         if let Some(t) = &target {
-            self.expanded.insert(t.clone());
-            self.reveal_in_tree(&t.clone());
+            self.sidebar.update(cx, |s, _| s.expanded.insert(t.clone()));
+            self.reveal_in_tree(&t.clone(), cx);
         }
         self.sync_sub_pages(cx);
-        self.sort();
+        self.sort(cx);
         self.show_toast(crate::l10n::text("移动成功"), cx);
         cx.notify();
     }
@@ -232,10 +232,10 @@ impl Workspace {
         let file_before = self.entries.to_vec();
         let mut moves: Vec<PendingMove> = ids.iter().map(|id| PendingMove { id: id.clone(), parent: parent.clone(), before: before.clone(), history: 0, joined: ids.len() > 1 }).collect();
         // each against the rows as the one before left them
-        for m in &moves { self.apply_tree_move(m); self.sort(); }
+        for m in &moves { self.apply_tree_move(m); self.sort(cx); }
         let history = self.remember_tree_move(file_before, label);
         for mut m in moves.drain(..) { m.history = history; self.queue_tree_write(TreeWrite::Move(m), cx); }
-        if let Some(p) = &parent { self.expanded.insert(p.clone()); }
+        if let Some(p) = &parent { self.sidebar.update(cx, |s, _| s.expanded.insert(p.clone())); }
         self.sync_sub_pages(cx);
         cx.notify();
     }
@@ -243,12 +243,12 @@ impl Workspace {
     /// 移到最前 / 移到最后 on the checked rows: each to the top or the bottom among its siblings, keeping
     /// their order. Under an automatic order nothing moves and a toast says why, as a drag's does.
     pub(crate) fn batch_to_end(&mut self, last: bool, cx: &mut Context<Self>) {
-        if self.folder_page.order().field != crate::folder_page::PageSort::Manual {
+        if self.folder_page.read(cx).order().field != crate::folder_page::PageSort::Manual {
             self.show_toast_with(crate::design::Toast::new(crate::ui::ToastKind::Info, crate::l10n::tr("当前按自动顺序排列", "Pages are sorted automatically"))
                 .description(crate::l10n::tr("在文件夹页的「显示」里选「手动排序」后可以拖动", "Choose Manual order in a folder's View menu to drag them")), cx);
             return;
         }
-        let Some(sel) = self.batch.clone() else { return };
+        let Some(sel) = self.batch.read(cx).ids.clone() else { return };
         let tree = Tree::new(&self.entries);
         let ids = tree.outermost(&sel);
         let rows: Vec<(String, Option<String>)> = tree.rows(|_| true).into_iter().map(|(e, _)| (e.id.clone(), e.meta.parent.clone())).collect();

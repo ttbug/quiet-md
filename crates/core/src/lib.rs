@@ -6,6 +6,9 @@
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
 pub mod app_dirs;
+pub mod app_settings;
+#[cfg(not(any(target_family = "wasm", target_os = "ios")))]
+pub mod proxy;
 pub mod app_url;
 pub mod asset_users;
 pub mod block_ref;

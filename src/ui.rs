@@ -16,14 +16,6 @@ pub fn toast(window: &Window, kind: ToastKind, msg: &str, cx: &mut App) {
     crate::design::toast::show(window.window_handle(), crate::design::Toast::new(kind, msg.to_string()), cx);
 }
 
-/// `prefs::set`, saying so in `window` when it could not save.
-pub fn set_pref(f: impl FnOnce(&mut crate::prefs::Preferences), window: &Window, cx: &mut App) -> bool {
-    match crate::prefs::set(f, cx) {
-        Ok(()) => true,
-        Err(e) => { toast(window, ToastKind::Error, &format!("{}: {e}", crate::l10n::tr("设置保存失败", "Saving settings failed")), cx); false }
-    }
-}
-
 /// Column headers of the page lists: tertiary text (measured #88898B on
 /// the name / last-viewed / created columns).
 pub fn list_header_text() -> Hsla {

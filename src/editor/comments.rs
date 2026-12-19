@@ -238,7 +238,10 @@ pub fn author() -> String { crate::profile::name() }
 impl Editor {
     /// Anchors and open threads, once per document change.
     pub(super) fn sync_comments(&mut self) {
-        if self.cm.generation != Some(self.core.generation) { self.sync_anchors() }
+        if self.cm.generation != Some(self.core.generation) {
+            // words typed where no comment is: the anchors are where they were
+            if self.plain_since(self.cm.generation) { self.cm.generation = Some(self.core.generation) } else { self.sync_anchors() }
+        }
         // The selection moved: the thread under the caret is the selected one (飞书: a click in the highlight picks its card).
         let sel = self.core.sel;
         if self.cm.sel_seen != Some(sel) {

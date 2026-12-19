@@ -47,6 +47,56 @@ pub(super) struct Frame {
     focused: bool,
 }
 
+/// The blocks whose words hold more than text for something worked out from the whole document:
+/// an inline object (a formula, a mention, a reminder…), a link, a comment, a `[TOC]` line. With
+/// the generation they were found at, and the last generation such a block was typed in.
+#[derive(Default)]
+pub(super) struct Rich { at: Option<u64>, ids: rustc_hash::FxHashSet<BlockId>, typed: u64 }
+
+fn rich_words(t: &RichText) -> bool {
+    t.runs.iter().any(|r| r.marks.inline.is_some() || r.marks.link.is_some() || !r.marks.comments.is_empty())
+}
+
+fn rich_block(b: &Block) -> bool {
+    rich_words(&b.text) || !b.comments.is_empty() || b.is_toc()
+}
+
+impl Editor {
+    /// Brings `rich` up to this generation: after typing, only the blocks typed in are looked at.
+    fn sync_rich(&mut self) {
+        let now = self.core.generation;
+        if self.rich.at == Some(now) { return }
+        match self.rich.at.and_then(|g| self.core.text_edits_since(g)).map(<[BlockId]>::to_vec) {
+            Some(ids) => for id in ids {
+                let is = if id == TITLE { rich_words(&self.core.doc.title) } else { self.core.block(id).is_some_and(rich_block) };
+                if is || self.rich.ids.contains(&id) { self.rich.typed = now }
+                if is { self.rich.ids.insert(id); } else { self.rich.ids.remove(&id); }
+            },
+            None => {
+                let mut ids = std::mem::take(&mut self.rich.ids);
+                ids.clear();
+                self.core.doc.for_each_block(|b| if rich_block(b) { ids.insert(b.id); });
+                if rich_words(&self.core.doc.title) { ids.insert(TITLE); }
+                self.rich = Rich { at: None, ids, typed: now };
+            }
+        }
+        self.rich.at = Some(now);
+    }
+
+    /// Since generation `since`, only plain words were typed: text in blocks holding nothing else
+    /// read from them (`Rich`), so what was worked out then from the document's links, comments,
+    /// formulas and `[TOC]` lines still holds. False for `None`.
+    pub(super) fn plain_since(&mut self, since: Option<u64>) -> bool {
+        self.sync_rich();
+        since.is_some_and(|g| self.rich.typed <= g && self.core.text_edits_since(g).is_some())
+    }
+
+    /// Since generation `since`, only text changed: the blocks, their order and kinds are as they were.
+    pub(super) fn same_blocks_since(&self, since: Option<u64>) -> bool {
+        since.is_some_and(|g| self.core.text_edits_since(g).is_some())
+    }
+}
+
 /// One row of the virtualized page.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Item {
@@ -192,20 +242,42 @@ pub(super) fn margins(b: &Block, env: Env) -> (f32, f32) {
     if env.cell {
         return (0., 0.);
     }
+    let g = gaps();
     let (mt, mb) = match &b.kind {
-        BlockKind::Heading { level, .. } => {
-            let m = theme::heading_metrics(*level);
-            (m.mt, m.mb)
-        }
+        BlockKind::Heading { level, .. } => g.heading[(*level).clamp(1, 9) as usize - 1],
         // Decorated blocks and code keep a little more air than text.
         BlockKind::Code { .. } | BlockKind::Callout { .. } => (16., 16.),
         // `.table`: 12 above and below.
-        BlockKind::Table(_) => if crate::prefs::feishu() { (29.5, 22.) } else { (16., 16.) },
+        BlockKind::Table(_) => g.table,
         // `.paragraph` padding: one block every 35pt.
-        _ => (theme::block_gap(), theme::block_gap()),
+        _ => (g.text, g.text),
     };
     // Grid columns: no bottom margins inside a column.
     (mt, if env.column { 0. } else { mb })
+}
+
+/// The numbers `margins` gives, for the theme drawn now: they come from the theme's properties by
+/// name, which cost more than walking a long document's blocks, so they are looked up once a
+/// theme generation (it moves with the theme, 正文字号 and 段间距).
+#[derive(Clone, Copy)]
+struct Gaps { key: (u64, usize, bool), heading: [(f32, f32); 9], table: (f32, f32), text: f32 }
+
+fn gaps() -> Gaps {
+    thread_local! { static GAPS: std::cell::Cell<Option<Gaps>> = const { std::cell::Cell::new(None) }; }
+    let key = (crate::themes::generation(), crate::themes::active() as *const _ as usize, crate::prefs::feishu());
+    GAPS.with(|c| match c.get() {
+        Some(g) if g.key == key => g,
+        _ => {
+            let g = Gaps {
+                key,
+                heading: std::array::from_fn(|i| { let m = theme::heading_metrics(i as u8 + 1); (m.mt, m.mb) }),
+                table: if key.2 { (29.5, 22.) } else { (16., 16.) },
+                text: theme::block_gap(),
+            };
+            c.set(Some(g));
+            g
+        }
+    })
 }
 
 /// Indices of the blocks shown in `list` (a folded heading hides what follows
@@ -1281,31 +1353,52 @@ impl Editor {
         if self.items_key == Some(frame_key) {
             return;
         }
+        let forced = self.items_key.is_none();
         self.items_key = Some(frame_key);
-        self.heading_orders = core::heading_orders(&self.core.doc.blocks);
-        let orders = &self.heading_orders;
-        #[allow(clippy::too_many_arguments)]
-        fn rows(list: &[Block], orders: &rustc_hash::FxHashMap<BlockId, String>, path: &mut Vec<usize>, lead: f32, seed: u64, items: &mut Vec<Item>, keys: &mut Vec<u64>) {
-            for (n, (ix, gap)) in visible_with_gaps(list, TOP).into_iter().enumerate() {
-                // A nested column starts 8px below its parent (`children_of`).
-                let gap = gap + if n == 0 { lead } else { 0. };
-                path.push(ix);
-                let mut h = FxHasher::default();
-                seed.hash(&mut h);
-                gap.to_bits().hash(&mut h);
-                path.len().hash(&mut h);
-                hash_block(&list[ix], orders, &mut h);
-                items.push(Item::Block { path: path.clone(), gap });
-                keys.push(h.finish());
-                if flattens(&list[ix]) {
-                    rows(&list[ix].children, orders, path, 8., seed, items, keys);
-                }
-                path.pop();
-            }
+        fn row_key(seed: u64, gap: f32, depth: usize, b: &Block, orders: &rustc_hash::FxHashMap<BlockId, String>) -> u64 {
+            let mut h = FxHasher::default();
+            seed.hash(&mut h);
+            gap.to_bits().hash(&mut h);
+            depth.hash(&mut h);
+            hash_block(b, orders, &mut h);
+            h.finish()
         }
-        rows(&self.core.doc.blocks, orders, &mut vec![], 0., seed, &mut items, &mut keys);
-        items.push(Item::Below);
-        keys.push(links);
+        // Only text typed since the rows were last listed (`Core::text_edits_since`): the same
+        // rows, and only those holding the blocks typed in hash again.
+        let typed = self.items_base.0.filter(|(_, s)| *s == seed && !forced).and_then(|(g, _)| self.core.text_edits_since(g)).map(<[BlockId]>::to_vec);
+        if let Some(ids) = typed {
+            items = std::mem::take(&mut self.items);
+            let mut base = std::mem::take(&mut self.items_base.1);
+            base[0] = keys[0];
+            *base.last_mut().unwrap() = links;
+            for id in ids.into_iter().filter(|id| *id != TITLE) {
+                let Some(ix) = super::grid::item_containing(&items, &self.core.doc.blocks, id) else { continue };
+                let Item::Block { path, gap } = &items[ix] else { continue };
+                if let Some(b) = row_block(&self.core.doc.blocks, path) { base[ix] = row_key(seed, *gap, path.len(), b, &self.heading_orders) }
+            }
+            keys = base;
+        } else {
+            self.heading_orders = core::heading_orders(&self.core.doc.blocks);
+            let orders = &self.heading_orders;
+            #[allow(clippy::too_many_arguments)]
+            fn rows(list: &[Block], orders: &rustc_hash::FxHashMap<BlockId, String>, path: &mut Vec<usize>, lead: f32, seed: u64, items: &mut Vec<Item>, keys: &mut Vec<u64>) {
+                for (n, (ix, gap)) in visible_with_gaps(list, TOP).into_iter().enumerate() {
+                    // A nested column starts 8px below its parent (`children_of`).
+                    let gap = gap + if n == 0 { lead } else { 0. };
+                    path.push(ix);
+                    items.push(Item::Block { path: path.clone(), gap });
+                    keys.push(row_key(seed, gap, path.len(), &list[ix], orders));
+                    if flattens(&list[ix]) {
+                        rows(&list[ix].children, orders, path, 8., seed, items, keys);
+                    }
+                    path.pop();
+                }
+            }
+            rows(&self.core.doc.blocks, orders, &mut vec![], 0., seed, &mut items, &mut keys);
+            items.push(Item::Below);
+            keys.push(links);
+        }
+        self.items_base = (Some((self.core.generation, seed)), keys.clone());
         for (id, nonce) in nonces {
             if let Some(ix) = super::grid::item_containing(&items, &self.core.doc.blocks, id) {
                 keys[ix] ^= nonce;
@@ -1933,13 +2026,13 @@ impl Editor {
         self.sync_items(focused, super::cover::cover_height(window));
         self.sync_lit(window);
         let generation = self.core.generation;
-        let (units, eqnos) = match self.frame.generation == Some(generation) {
-            true => (self.frame.units.clone(), self.frame.eqnos.clone()),
-            false => (Rc::new(self.core.units()), Rc::new(equation_numbers(&self.core.doc))),
-        };
+        // Typing keeps the units (the blocks are the same), and the formula numbers unless a formula's block was typed in.
+        let same = self.same_blocks_since(self.frame.generation);
+        let units = if same { self.frame.units.clone() } else { Rc::new(self.core.units()) };
+        let eqnos = if self.plain_since(self.frame.generation) { self.frame.eqnos.clone() } else { Rc::new(equation_numbers(&self.core.doc)) };
         // Walking a long document for the selected blocks costs ~10ms
-        // (1M chars): only when the selection or the document changed.
-        let selected = match self.frame.generation == Some(generation) && self.frame.sel == self.core.block_sel {
+        // (1M chars): only when the selection or the blocks changed.
+        let selected = match same && self.frame.sel == self.core.block_sel {
             true => self.frame.selected.clone(),
             false => Rc::new(self.core.block_sel_ids().into_iter().collect()),
         };
@@ -2286,14 +2379,10 @@ impl Editor {
 }
 
 impl Editor {
-    /// 版本历史 显示改动: the fill behind a block this snapshot added or
-    /// rewrote. None while the toggle is off (the map itself is dropped).
+    /// The fill behind a block: the embedding app's (`set_block_fills`), else 版本历史 显示改动's
+    /// for one this snapshot added or rewrote. None for most blocks.
     pub(super) fn mark_fill(&self, id: BlockId) -> Option<Hsla> {
-        use fdl_core::changes::Change;
-        Some(match self.diff_marks.as_ref()?.get(&id)? {
-            Change::Added => crate::theme::ca(crate::theme::craft::old::G500, 0.10),
-            Change::Changed => crate::theme::ca(crate::theme::craft::old::O500, 0.12),
-        })
+        mark_fill(id, &self.block_fills, self.diff_marks.as_ref())
     }
 
     /// 放大 / 缩小's percentage at the note's bottom right (shadcn's `Badge`), a
@@ -3032,6 +3121,49 @@ fn block_placeholder(kind: &BlockKind, empty: bool, cell: bool, read_only: bool,
         // Empty headings always show "H1"…"H9", focused or not.
         BlockKind::Heading { level, .. } if empty => Some(format!("H{level}").into()),
         _ => None,
+    }
+}
+
+/// The block an item's path leads to (each step a child of the last).
+fn row_block<'a>(blocks: &'a [Block], path: &[usize]) -> Option<&'a Block> {
+    let (first, rest) = path.split_first()?;
+    rest.iter().try_fold(blocks.get(*first)?, |b, i| b.children.get(*i))
+}
+
+/// `Editor::mark_fill` with its inputs spelled out; the diff marks are None while 显示改动 is off.
+fn mark_fill(id: BlockId, host: &HashMap<BlockId, Hsla>, marks: Option<&HashMap<BlockId, fdl_core::changes::Change>>) -> Option<Hsla> {
+    use fdl_core::changes::Change;
+    if let Some(f) = host.get(&id) { return Some(*f) }
+    Some(match marks?.get(&id)? {
+        Change::Added => crate::theme::ca(crate::theme::craft::old::G500, 0.10),
+        Change::Changed => crate::theme::ca(crate::theme::craft::old::O500, 0.12),
+    })
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::mark_fill;
+    use crate::model::BlockId;
+    use fdl_core::changes::Change;
+    use gpui::{hsla, Hsla};
+    use std::collections::HashMap;
+
+    #[test]
+    fn host_block_fills_win_over_diff_marks_and_default_to_none() {
+        let (a, b, c) = (BlockId(1), BlockId(2), BlockId(3));
+        let none = HashMap::new();
+        // Nothing set: no fill anywhere, the page as it always was.
+        assert_eq!(mark_fill(a, &none, None), None);
+        let marks: HashMap<_, _> = [(a, Change::Added), (b, Change::Changed)].into();
+        let added = mark_fill(a, &none, Some(&marks)).unwrap();
+        assert_ne!(added, mark_fill(b, &none, Some(&marks)).unwrap());
+        let red: Hsla = hsla(0., 0.8, 0.5, 0.15);
+        let host: HashMap<_, _> = [(a, red), (c, red)].into();
+        // The host's fill wins where both have one, and stands alone where only it does.
+        assert_eq!(mark_fill(a, &host, Some(&marks)), Some(red));
+        assert_eq!(mark_fill(c, &host, None), Some(red));
+        // A block only 显示改动 marks keeps its tint.
+        assert!(mark_fill(b, &host, Some(&marks)).is_some_and(|f| f != red));
     }
 }
 

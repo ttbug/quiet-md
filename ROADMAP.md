@@ -2,9 +2,13 @@
 
 ## 当前阶段
 
-已解决 main（`92e90e6a`）合并冲突，保留 AI 对话与 Memos 功能，并适配 GPUI 0.3.0 的异步开窗回归入口；workspace 测试、普通／devtools 全目标 Clippy、中英文指南往返及 AI／Memos 界面回放通过，尚未创建合并提交。Agent 面板支持双后端、文档写作闭环、引用预算及笔记库 CLI 上下文；Memos 支持手动单向增量导入、同步范围及子目录目标。真实 Memos 实例联调待确认。
+已解决 main（`a7b07ab7`）合并冲突，沿用上游应用设置模块拆分并保留 Agent 设置字段与兼容性回归；未创建合并提交。设置回归及核心库测试通过（1326 项通过、21 项忽略）；完整检查受架构依赖检查及本机缺少 Metal 编译工具阻塞。AI 对话与 Memos 功能保留，真实实例联调待确认。
 
 ## 已完成
+
+- 2026-12-19 修复 Agent 与上游版本历史重构的编译不兼容：改用 `Versions` 保存的预览和历史状态，保留历史预览时读取实时正文及禁止写入的行为，并适配回放入口。`devtools` 编译检查与完整模拟 Agent 界面回放通过。基于当前未提交的合并结果构建 0.2.13 arm64 本地测试包 `dist-release.vOmIGC/quiet-md-0.2.13-macos-arm64-unsigned.dmg`，启用 `runtime_shaders`，ad-hoc 签名、未公证；镜像校验、只读挂载、签名、架构及 CLI 版本检查通过，尚未启动包内应用。SHA-256：`d69a28341a654cd262e64b978ebc481bdb655c32a942eee6e8b8f8ac5a55f0ac`。
+
+- 2026-12-19 解决 main（`a7b07ab7`）的 `store.rs` 冲突：沿用 `app_settings.rs` 的类型定义与 Store 重导出，把 `agent_directory`、`agent_backend`、`agent_width` 迁至新 Settings，保留旧配置读取、外观独立和保存不丢字段的回归。设置回归通过；核心库测试在沙箱内的 9 项权限失败经沙箱外重跑消除，最终 1326 项通过、21 项忽略。完整检查未通过：Agent／Memos 直接依赖 Workspace 触发上游新增 DSM 规则，本机缺少 `metal` 导致 GPUI 构建失败；暂存内容另有上游 `.git-blame-ignore-revs` 第 38 行尾随空格。本次冲突文件空白检查通过，未进行桌面回放，未创建合并提交。
 
 - 2026-12-17 解决 main（`92e90e6a`）的三份文档冲突：`CONTRIBUTING.md` 保留本地 AI 对话说明并采用上游 GPUI 0.3.0／`vendor/gpui` 维护说明；图标许可文档合并 AI 图标与上游全部折叠图标，实际为 86 个 Nucleo 界面图标、30 个自绘界面图标及 177 个编辑器图标。`src/agent.rs`、`src/memos.rs` 和 `src/devtools.rs` 等待异步开窗及回归完成，保留原有断言；AI 回放改为按锚点点击审批、按名称切换后端，校准代码复制／滚动位置，并补齐专注模式必须先打开文档的前置条件。workspace 测试 2567 项通过、37 项忽略，两种配置的全目标 Clippy、中英文指南往返、Memos 多窗口及完整 AI 回放通过；未调用真实模型或 Memos，未创建合并提交。
 
@@ -73,6 +77,7 @@
 - 上一轮本地 Apple Silicon DMG：`dist-release.local-233b3_rl/quiet-md-0.1.11-agent-preview-macos-arm64.dmg`，应用名为 Quiet.md Preview，临时签名、未公证，关闭 `devtools`；尚不含右上角入口调整。
 
 ## 进行中
+
 
 
 - 无。

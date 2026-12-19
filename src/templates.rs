@@ -48,17 +48,6 @@ pub(crate) fn items(store: &SharedStore, entries: &Entries, parent: Option<Strin
     rows
 }
 
-/// How many rows `items` has (the keyboard's).
-pub(crate) fn count(store: &SharedStore, entries: &Entries, parent: Option<&str>) -> usize { templates_in(store, entries, parent).len() + 1 }
-
-/// The keyboard's pick in 从模板新建's submenu: row `i`.
-pub(crate) fn pick(i: usize, store: &SharedStore, entries: &Entries, parent: Option<String>, window: AnyWindowHandle, cx: &mut App) {
-    match templates_in(store, entries, parent.as_deref()).get(i) {
-        Some((id, _, _)) => new_from(store, id, parent, window, cx),
-        None => open_folder(store, parent, window, cx),
-    }
-}
-
 /// 从模板新建: a copy of template `id` in `parent`, its placeholders filled, opened.
 pub(crate) fn new_from(store: &SharedStore, id: &str, parent: Option<String>, window: AnyWindowHandle, cx: &mut App) {
     let (store, id) = (store.clone(), id.to_string());

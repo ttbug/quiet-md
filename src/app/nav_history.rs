@@ -52,7 +52,7 @@ impl Workspace {
         if self.search_open { self.close_search(window, cx); return true }
         if self.move_dlg.is_some() { self.close_move(window, cx); return true }
         if self.confirm.is_some() { self.dismiss_confirm(cx); return true }
-        if self.folder_page.sort_sheet.is_some() { return self.close_list_menus(window, cx) }
+        if self.folder_page.read(cx).sort_sheet.is_some() { return self.close_list_menus(window, cx) }
         if self.layer_open(window) { return true }
         if self.sidebar_open { self.slide_drawer(false, window, cx); return true }
         if matches!(self.view, View::Settings | View::Trash) { self.close_settings(cx); return true }
@@ -65,8 +65,8 @@ impl Workspace {
         let target = self.back_target()?;
         // Touch: a carried card held on it goes back a level (a folder's page only, never a document or the home page).
         let up = match &target { Place::Folder(id) if crate::design::touch() => Some(id.clone()), _ => None };
-        let lit = up.as_ref().is_some_and(|id| self.up_lit(id));
-        let up = up.map(|id| self.up_target(&id).into_any_element());
+        let lit = up.as_ref().is_some_and(|id| self.up_lit(id, cx));
+        let up = up.map(|id| self.up_target(&id, cx).into_any_element());
         Some(phone_nav::back_button(phone_nav::name(&target, &self.entries), lit, up, cx.listener(|w, _, window, cx| w.go_back(window, cx))))
     }
 
@@ -93,7 +93,7 @@ impl Workspace {
         let page = match &target {
             Place::Folder(id) => {
                 let shown = self.folder_current.replace(id.clone());
-                let el = if self.phone_pages(window) { self.render_phone_list(window, cx) } else { self.render_folder(window, cx) };
+                let el = if self.phone_pages(window, cx) { self.render_phone_list(window, cx) } else { self.render_folder(window, cx) };
                 self.folder_current = shown;
                 Some(el)
             }

@@ -138,6 +138,7 @@ mod selftest {
     pub fn start(_: &mut gpui::Window, _: &mut gpui::App) {}
 }
 mod sidebar;
+mod sidebar_batch;
 mod sidebar_slide;
 mod local_files;
 mod show_aside;
@@ -153,9 +154,11 @@ mod tray;
 mod toast;
 mod autostart;
 mod sidebar_drag;
+mod sidebar_tree;
 mod sidebar_drop;
 mod folder_card;
 mod folders;
+mod folder_tops;
 mod file_history;
 mod pin_drag;
 mod profile;
@@ -340,10 +343,10 @@ fn start(existed: bool, scripted: bool, background: bool, opening: impl FnOnce()
         let _ = ws.update(cx, |w, _, cx| { w.confirm = Some(app::Confirm::Migrate(r)); cx.notify(); });
     }
     if let Some((at, err)) = failed && let Some(ws) = cx.windows().into_iter().find_map(|w| w.downcast::<app::Workspace>()) {
-        let _ = ws.update(cx, |w, _, cx| { w.confirm = Some(app::local_folders::library_failed(at, &err)); cx.notify(); });
+        let _ = ws.update(cx, |w, _, cx| { w.confirm = Some(app::session::top_folders::library_failed(at, &err)); cx.notify(); });
     }
     incoming.deliver(cx);
-    app::local_folders::follow_folder_list(cx);
+    app::session::top_folders::follow_folder_list(cx);
     // In an agent's panel: what the page asks for and what the host is told (agent_panel.rs).
     #[cfg(target_family = "wasm")]
     if platform::embedded() { app::agent_panel::start(cx); }
@@ -411,7 +414,7 @@ fn main() {
     crash::install();
     hotpatch::start();
     // the design system's 组件库 panel alone: no library, no main window (src/gallery)
-    if gallery::wanted() { return gallery::run(); }
+    if gallery::wanted() { devtools::set_driver(app::devtools::start); return gallery::run(); }
     // `quiet render`: one document drawn into a PNG, nothing on screen, then quit (src/render.rs)
     if let Some(r) = render::wanted() { return render::run(r); }
     let scripted = devtools::scripted();

@@ -79,7 +79,7 @@ pub fn start(window: &mut Window, cx: &mut App) {
                         window.draw(cx).clear(cx);
                         if cmd != "anchor" { return row_center(window, name); }
                         let ws = root.downcast::<crate::app::Workspace>().map_err(|_| "no workspace window".to_string())?;
-                        let b = ws.read(cx).folder_page.anchor(name).or_else(|| probed_anchor(window, name)).ok_or(format!("no anchor {name:?}"))?;
+                        let b = ws.read(cx).folder_page.read(cx).anchor(name).or_else(|| probed_anchor(window, name)).ok_or(format!("no anchor {name:?}"))?;
                         Ok((f32::from(b.center().x).round(), f32::from(b.center().y).round()))
                     }).unwrap_or_else(|e| Err(e.to_string()));
                     match at {
@@ -152,7 +152,7 @@ pub fn start(window: &mut Window, cx: &mut App) {
                         window.refresh();
                         window.draw(cx).clear(cx);
                         let ws = root.downcast::<crate::app::Workspace>().map_err(|_| "no workspace window".to_string())?;
-                        let b = ws.read(cx).folder_page.anchor(&name).or_else(|| probed_anchor(window, &name)).map_or_else(|| row_bounds(window, &name), Ok)?;
+                        let b = ws.read(cx).folder_page.read(cx).anchor(&name).or_else(|| probed_anchor(window, &name)).map_or_else(|| row_bounds(window, &name), Ok)?;
                         Ok((f32::from(b.left() + b.size.width * fx).round(), f32::from(b.top() + b.size.height * fy).round()))
                     }).unwrap_or_else(|e| Err(e.to_string()));
                     match at {
@@ -290,7 +290,7 @@ pub fn start(window: &mut Window, cx: &mut App) {
                         let w = ws.read(cx);
                         let title = |id: &str| w.entries.iter().find(|e| e.id == id).map_or_else(|| id.to_string(), |e| e.title.to_string());
                         let page = match w.view { crate::shell::View::Folder => w.folder_current.as_deref().map(title), _ => w.current.as_deref().map(title) };
-                        let mut open: Vec<String> = w.expanded.iter().map(|id| title(id)).collect();
+                        let mut open: Vec<String> = w.sidebar.read(cx).expanded.iter().map(|id| title(id)).collect();
                         open.sort();
                         let ed = w.editor.as_ref().map(|e| e.read(cx));
                         Some(format!("view {:?} page {:?} open {open:?} scroll {:?} caret {:?}", w.view, page.unwrap_or_default(), ed.and_then(|e| e.scroll_top()), ed.and_then(|e| e.caret_place())))
@@ -353,6 +353,19 @@ pub fn start(window: &mut Window, cx: &mut App) {
                         eprintln!("devtools: selection: {e}");
                         std::process::exit(3);
                     }
+                    continue
+                }
+                // `hostrows <title>|<row>|<row>…`: the sidebar's host section (`sidebar_tree::host_rows`), as an
+                // app embedding Quiet sets it; a click on a row logs `devtools: host open <row>`. Bare: none.
+                "hostrows" => {
+                    use crate::sidebar_tree::host_rows::{HostRow, HostSection, set};
+                    let mut parts = rest.trim().split('|').map(str::trim).filter(|p| !p.is_empty());
+                    let section = parts.next().map(|title| HostSection {
+                        title: title.to_string(),
+                        rows: parts.map(|t| HostRow { id: t.to_lowercase(), title: t.to_string(), icon: "doc" }).collect(),
+                        open: std::rc::Rc::new(|id, _, _| eprintln!("devtools: host open {id}")),
+                    });
+                    cx.update(|cx| { set(section, cx); });
                     continue
                 }
                 // `listed`: waits up to 10 minutes for the library's listing (a first read of a big

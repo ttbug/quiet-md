@@ -1,6 +1,8 @@
 //! The open page as the window holds it: its mode (编辑 / 阅读), its 锁定 and the meta shown
 //! with it. The features that change them (`modes`, `lock_ui`, the info row) ask the window here.
 use crate::app::Workspace;
+use crate::docmenu::{Act, Page, Shown};
+use crate::store::PageWidth;
 use crate::ui::ToastKind;
 use gpui::*;
 
@@ -137,5 +139,138 @@ impl Workspace {
         crate::cloud::Cloud::resolve(&record, keep, cx);
         self.conflicts_for = None;
         cx.notify();
+    }
+
+    // The header's 「…」 (`docmenu`): drawn by the feature from what the window holds, its rows asking here.
+    pub(crate) fn close_doc_menu(&mut self, cx: &mut Context<Self>) {
+        self.doc_menu = false;
+        self.doc_sub = None;
+        cx.notify();
+    }
+
+    /// 下载为 › PNG / SVG… (the board's image export dialog) or Excalidraw (its 另存为…), for the open board.
+    fn board_files(&mut self, scene: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_doc_menu(cx);
+        let Some(view) = self.editor.as_ref().and_then(|e| e.read(cx).board_view()) else { return };
+        view.update(cx, |v, cx| if scene { crate::board::chrome::export::save_scene(v, window, cx) } else { crate::board::chrome::export::open(v, window, cx) });
+        cx.notify();
+    }
+
+    pub fn set_page_width(&mut self, width: PageWidth, cx: &mut Context<Self>) {
+        let Some(id) = self.current.clone() else { return };
+        if let Some(e) = self.entries.edit().iter_mut().find(|e| e.id == id) {
+            e.meta.width = Some(width);
+        }
+        let _ = self.store.set_width(&id, width);
+        if let Some(ed) = &self.editor {
+            ed.update(cx, |e, cx| {
+                e.page_width = Some(width);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// 查找和替换 (also ⌘F / ⌘⇧H).
+    pub fn find_in_doc(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_doc_menu(cx);
+        // the document's text is hidden under an open board
+        if self.editor.as_ref().is_some_and(|e| e.read(cx).board_open()) { return; }
+        if let Some(ed) = &self.editor {
+            ed.update(cx, |e, cx| e.open_find(replace, window, cx));
+        }
+    }
+
+    pub(crate) fn render_doc_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !self.doc_menu { return vec![]; }
+        let Some(id) = self.current.clone() else { return vec![] };
+        let entry = self.entries.iter().find(|e| e.id == id);
+        let page = self.editor.as_ref().map_or(Page::Doc, |e| { let e = e.read(cx); if e.table_file { Page::Table } else if e.board_file { Page::BoardFile } else if e.board_open() { Page::Board } else { Page::Doc } });
+        let shown = Shown {
+            title: entry.map(|e| crate::l10n::display_title(&e.title).to_string()).unwrap_or_default().into(),
+            pinned: entry.is_some_and(|e| e.meta.pinned),
+            width: entry.and_then(|e| e.meta.width).unwrap_or_else(crate::prefs::page_width),
+            refs_shown: !entry.is_some_and(|e| e.meta.refs_hidden),
+            read_only_file: entry.is_some_and(|e| e.meta.read_only_file()),
+            takes_children: self.takes_children(&id),
+            reading: self.reading(),
+            on_top: self.on_top,
+            focus: self.focus_mode.switch(),
+            sub: self.doc_sub,
+            sub_bounds: self.doc_sub_bounds.clone(),
+            more: self.more_btn_bounds.get(),
+            store: self.store.clone(),
+            window: self.window,
+            page,
+            id,
+        };
+        let ws = cx.entity().downgrade();
+        let to: crate::docmenu::OnAct = std::rc::Rc::new(move |a, window, cx| { let _ = ws.update(cx, |w, cx| w.doc_act(a, window, cx)); });
+        if crate::theme::compact(f32::from(window.viewport_size().width)) {
+            let title = shown.title.clone();
+            return vec![crate::settings::phone_sheet("doc-sheet", title, false, crate::docmenu::sheet(&shown, &to), |w, _, cx| w.close_doc_menu(cx), window, cx)];
+        }
+        crate::docmenu::menu(&shown, &to)
+    }
+
+    /// What a row of the 「…」 asks.
+    fn doc_act(&mut self, a: Act, window: &mut Window, cx: &mut Context<Self>) {
+        match a {
+            Act::Close => self.close_doc_menu(cx),
+            Act::Sub(s) => if self.doc_sub != s { self.doc_sub = s; cx.notify(); },
+            Act::Read(on) => self.set_mode(on, window, cx),
+            Act::FocusSwitch => { self.close_doc_menu(cx); self.focus_switch(cx) }
+            Act::Refs(on) => self.ask_refs(on, cx),
+            Act::Mark => { self.close_doc_menu(cx); if let Some(e) = self.editor.clone() { e.update(cx, |e, cx| e.mark_place(cx)) } }
+            Act::OnTop(on) => self.set_on_top(on, window, cx),
+            Act::Find => self.find_in_doc(false, window, cx),
+            Act::Move(id) => { self.close_doc_menu(cx); self.open_move(vec![id], window, cx); }
+            Act::Pin(id) => { self.toggle_pin(&id, cx); self.close_doc_menu(cx); }
+            // locked through its folder: says so, and unlocks that
+            Act::Lock(id) => {
+                self.close_doc_menu(cx);
+                match self.store.lock_of(&id) { None => self.set_locked(&id, true, window, cx), Some(crate::store::LockedBy::Own) => self.set_locked(&id, false, window, cx), Some(_) => { crate::lock_ui::refuse(&self.store, &id, self.window, cx); } }
+            }
+            Act::Child(id) => { self.close_doc_menu(cx); self.new_child(&id, window, cx); }
+            // as the sidebar row's: from a main window a window of its own, sized and with the sidebar as
+            // this one; from a document's own window, the window showing it comes forward (`show_document`)
+            Act::Window(id) => {
+                self.close_doc_menu(cx);
+                let (opener, main) = (self.opener(window), self.frame == crate::quick_note::Frame::Main);
+                cx.defer(move |cx| if main { crate::app::quick_note::open_document(Some(id), opener, cx) } else { crate::app::quick_note::show_document(id, None, cx) });
+            }
+            Act::Copy(id) => self.duplicate_doc(&id, window, cx),
+            // 存为模板 (#603): a copy in the top-level folder's templates folder, for 新建 › 从模板新建
+            Act::Template(id) => { self.close_doc_menu(cx); self.row_menu = None; crate::templates::save_as(&self.store, &id, self.window, cx) }
+            Act::CopyMd => {
+                self.close_doc_menu(cx);
+                if let Some(ed) = self.editor.clone() {
+                    ed.update(cx, |e, cx| e.copy_markdown(cx));
+                    self.show_toast(crate::l10n::text("已复制为 Markdown"), cx);
+                }
+            }
+            Act::CopyPath { id, rel } => { self.close_doc_menu(cx); crate::copy_path::copy(&id, rel, window, cx); }
+            Act::Print(id) => { self.close_menus(); let d = self.page_now(&id, cx); crate::export::print(d, window, cx) }
+            Act::Pdf(id) => { self.close_menus(); cx.notify(); let d = self.page_now(&id, cx); crate::export::pdf(d, window, cx) }
+            Act::ExportMd(id) => self.open_export_md(&id, window, cx),
+            Act::BoardFiles(scene) => self.board_files(scene, window, cx),
+            Act::IndentAll => {
+                self.close_doc_menu(cx);
+                if let Some(ed) = self.editor.clone() { ed.update(cx, |e, cx| e.indent_all_paragraphs(window, cx)); }
+            }
+            Act::Info => self.open_doc_info(window, cx),
+            Act::History => { self.close_doc_menu(cx); if let Some(id) = self.current.clone() { self.open_history(&id, window, cx) } }
+            Act::PageComment => {
+                self.close_doc_menu(cx);
+                if let Some(ed) = self.editor.clone() { ed.update(cx, |e, cx| e.start_page_comment(window, cx)); }
+            }
+            Act::Comments => {
+                self.close_doc_menu(cx);
+                if let Some(ed) = self.editor.clone() { ed.update(cx, |e, cx| e.toggle_history(cx)); }
+            }
+            Act::Delete(id) => self.ask_delete(&id, cx),
+            Act::Shortcuts => { self.close_doc_menu(cx); self.shortcuts = true; cx.notify(); }
+            Act::Width(w) => self.set_page_width(w, cx),
+        }
     }
 }

@@ -9,6 +9,10 @@ pub(crate) mod bs;
 mod text_preview;
 #[path = "folder_header.rs"]
 pub(crate) mod header;
+mod pictures;
+mod masonry_page;
+pub(crate) mod menus;
+pub(crate) mod cards;
 use crate::l10n::display_title;
 use crate::model::BlockKind;
 use crate::search::doc_icon;
@@ -114,6 +118,29 @@ pub(crate) struct CardGrids {
 }
 thread_local! { pub(crate) static GRIDS: std::cell::RefCell<CardGrids> = Default::default(); }
 pub(crate) const KEPT: usize = 128;
+
+/// Reads the grids `card_grid` was asked for this frame on the background executor (the file, its
+/// view run, cut to what a card shows), and draws `T` again as each comes in; the main thread only
+/// lays the cut copy out.
+pub(crate) fn fetch_card_grids<T: 'static>(cx: &mut Context<T>) {
+    let asked = GRIDS.with(|g| { let mut g = g.borrow_mut(); let asked = std::mem::take(&mut g.asked); for (k, _, _, _) in &asked { g.reading.insert(k.clone()); } asked });
+    let (rows, width) = crate::table::still::Thumb::room();
+    for (key, r, time, root) in asked {
+        let read = cx.background_executor().spawn({ let r = r.clone(); async move { let _s = crate::devtools::span("card-grid-read"); fdl_core::table::block_still(&root, &r, rows, width) } });
+        cx.spawn(async move |this, cx| {
+            let still = read.await;
+            GRIDS.with(|g| {
+                let mut g = g.borrow_mut();
+                g.reading.remove(&key);
+                let thumb = still.map(|s| crate::table::still::Thumb::new(s, &r, key.3));
+                if g.done.len() >= KEPT && !g.done.contains_key(&key) && let Some(old) = g.done.iter().min_by_key(|(_, (_, _, used))| *used).map(|(k, _)| k.clone()) { g.done.remove(&old); }
+                g.done.insert(key, (time, thumb, web_time::Instant::now()));
+                g.arrived += 1;
+            });
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }).detach();
+    }
+}
 
 /// A card's grid of the 数据库 `r` (`inline`: a block in a page), or none while it is read
 /// (`fetch_card_grids`); a grid of an older file time stands in meanwhile.
@@ -500,7 +527,7 @@ pub struct FolderPage {
     /// both sides of it hide (`ui::row_line`); the trash list shares it.
     pub(crate) list_hover: Option<SharedString>,
     /// 瀑布流 (`masonry`): its scroll, springs, pictures and viewer.
-    pub(crate) masonry: crate::masonry::Masonry,
+    pub(crate) masonry: Rc<crate::masonry::Masonry>,
 }
 
 pub(crate) struct Level { pub(crate) key: (u64, u64), pub(crate) parent: Option<String>, pub(crate) order: Order, pub(crate) entries: Rc<Vec<Entry>> }
@@ -540,6 +567,177 @@ impl Default for FolderPage {
 }
 
 impl FolderPage {
+    /// One level of the tree as a folder's page shows it, from the window's rows: the level last
+    /// shown while the rows, the visits held and the order stay as they were.
+    /// Cards show no body, links or reminders: the entries come without them (`tree::face`).
+    pub(crate) fn level_entries(&self, entries: &crate::entries::Entries, parent: Option<&str>) -> Rc<Vec<Entry>> {
+        let (key, order) = ((entries.generation(), held_generation()), self.effective_order(parent, entries));
+        let mut level = self.level.borrow_mut();
+        if let Some(l) = level.as_ref().filter(|l| l.key == key && l.order == order && l.parent.as_deref() == parent) { return l.entries.clone(); }
+        let rows = shared_level(&entries.shared(), parent, order);
+        *level = Some(Level { key, parent: parent.map(str::to_string), order, entries: rows.clone() });
+        rows
+    }
+
+    /// 手动排序: the sidebar's own order, one for every folder.
+    pub(crate) fn manual(&self) -> bool { self.sort == PageSort::Manual }
+
+    /// The page back at its top: the grid, the list and the 瀑布流.
+    pub(crate) fn reset_scroll(&self) {
+        self.folder_grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.folder_list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.masonry.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    /// The view and sort order as remembered (`settings.json`).
+    pub(crate) fn load_view(&mut self, s: crate::store::Settings) {
+        self.grid = grid_of(&s);
+        self.hidden_cols = COLS.into_iter().filter(|c| s.page_hidden_cols.iter().any(|k| k == c.key())).collect();
+        self.folders_first = s.page_folders_first.unwrap_or(true);
+        // Never set: 手动排序, the sidebar's own order; one picked stays as it was saved.
+        self.sort = s.page_sort.as_deref().map(PageSort::of).unwrap_or(PageSort::Manual);
+        release_visits(None);
+        // Settings from before directions existed keep the order they used to show.
+        self.sort_dir = s.page_sort_dir.as_deref().map(SortDir::of).unwrap_or_else(|| self.sort.default_dir());
+        // 文件夹级排序: unknown orders are not used, and they and stale folder ids are saved back as they were.
+        self.overrides = Rc::new(parse_folder_sorts(&s.folder_sorts));
+        self.saved_sorts = s.folder_sorts;
+    }
+
+    /// The view and sort order written into `s`, to remember.
+    pub(crate) fn save_view(&self, s: &mut crate::store::Settings) {
+        s.page_folders_first = Some(self.folders_first);
+        s.page_phone_list = false;
+        s.page_hidden_cols = self.hidden_cols.iter().map(|c| c.key().to_string()).collect();
+        (s.page_list, s.page_sort) = (!self.grid, Some(self.sort.key().to_string()));
+        s.page_sort_dir = Some(self.sort_dir.key().to_string());
+        s.folder_sorts = self.saved_sorts.clone();
+    }
+
+    /// Sort by `field` (手动排序 once its order is ready): picking the current one flips 升序 / 降序.
+    /// A sort picked shows everything in it, the latest visits too, from the top.
+    pub(crate) fn pick_sort(&mut self, field: PageSort) {
+        if field == PageSort::Manual { self.sort = PageSort::Manual; }
+        else if self.sort == field { self.sort_dir = self.sort_dir.flip(); }
+        else { self.sort = field; self.sort_dir = field.default_dir(); }
+        release_visits(None);
+        self.folder_grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.folder_list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    /// Pick or clear (`None`: 跟随全局) `folder`'s own sort (文件夹级排序): what it shows, from the top.
+    pub(crate) fn pick_folder_sort(&mut self, folder: &str, spec: Option<SortSpec>) {
+        self.set_override(folder, spec);
+        release_visits(None);
+        self.folder_grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.folder_list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    pub(crate) fn thumb(&self, e: &Entry, store: &crate::shared_store::SharedStore, entries: &crate::entries::Entries) -> Thumb {
+        let root = store.top_of(&e.id).and_then(|k| store.top_path(&k));
+        let was = CARD_ROOT.with(|r| r.replace(root));
+        let t = self.thumb_in(e, store, entries);
+        CARD_ROOT.with(|r| *r.borrow_mut() = was);
+        t
+    }
+
+    fn thumb_in(&self, e: &Entry, store: &crate::shared_store::SharedStore, entries: &crate::entries::Entries) -> Thumb {
+        use std::hash::{Hash, Hasher};
+        let mut stamp = rustc_hash::FxHasher::default();
+        e.meta.modified.hash(&mut stamp);
+        crate::prefs::feishu().hash(&mut stamp);
+        // a 数据库's rows live in its file, saved apart from the index: its time is the card's too
+        let file_time = (e.meta.kind == crate::doc_kind::DocKind::Table).then(|| store.file_path(&e.id).and_then(|p| modified(&p))).flatten();
+        file_time.hash(&mut stamp);
+        // and a page's embedded tables: a row changed there redraws the card
+        let cached_tables = self.thumbs.borrow().get(&e.id).map(|(_, t, _)| tables_time(&t.tables)).unwrap_or(0);
+        let mut page_stamp = stamp.clone();
+        cached_tables.hash(&mut stamp);
+        let base_stamp = stamp.finish();
+        // If the preview contains no sibling subpages, modified + settings uniquely
+        // identifies it without rebuilding the whole tree on every frame.
+        let listed = (entries.generation(), base_stamp);
+        if let Some((m, t, used)) = self.thumbs.borrow_mut().get_mut(&e.id)
+            && (if t.has_subpages { t.listed == listed } else { *m == base_stamp }) { *used = web_time::Instant::now(); return t.clone(); }
+        // A phone's cards: not read and laid out in the frame that scrolls the card in. What
+        // it showed last (or its title alone) stands in until `pump_thumbs` has built it.
+        if self.thumb_deferred.get() {
+            let mut q = self.thumb_queue.borrow_mut();
+            let waits = self.thumb_failed.borrow().get(&e.id).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+            if !waits && !q.contains(&e.id) { q.push(e.id.clone()); }
+            return self.thumbs.borrow().get(&e.id).map(|(_, t, _)| t.clone()).unwrap_or_else(|| Rc::new(ThumbContent { blocks: vec![], eqnos: HashMap::new(), grids: HashMap::new(), has_subpages: false, tables: vec![], listed: (0, 0) }));
+        }
+        // A child-page list shows the other pages in the document's folder, as in
+        // the open document (`sync_sub_pages`).
+        let tree = crate::tree::Tree::new(entries);
+        // A document with children (a folder's 正文) lists them.
+        let level = if e.note.is_some() { Some(e.id.as_str()) } else { e.meta.parent.as_deref() };
+        let children: Vec<&Entry> = tree.children(level).iter().copied().filter(|p| p.id != e.id).collect();
+        let mut full_stamp = rustc_hash::FxHasher::default();
+        e.meta.modified.hash(&mut full_stamp);
+        file_time.hash(&mut full_stamp);
+        crate::prefs::feishu().hash(&mut full_stamp);
+        for child in &children { (&child.id, &child.title, &child.icon).hash(&mut full_stamp); }
+        let mut children_stamp = full_stamp.clone();
+        cached_tables.hash(&mut full_stamp);
+        let full_stamp = full_stamp.finish();
+        if let Some((m, t, used)) = self.thumbs.borrow_mut().get_mut(&e.id)
+            && *m == full_stamp {
+            *used = web_time::Instant::now();
+            if t.has_subpages && t.listed != listed { *t = Rc::new(ThumbContent { blocks: t.blocks.clone(), eqnos: t.eqnos.clone(), grids: t.grids.clone(), has_subpages: true, tables: t.tables.clone(), listed }); }
+            return t.clone();
+        }
+        let _s = crate::devtools::span("thumb-miss");
+        // The derived rows exist only in this preview tree and never enter the editor/store.
+        fn subpages(blocks: &mut [crate::model::Block], entries: &[&Entry], budget: &mut usize) {
+            for b in blocks {
+                if matches!(b.kind, BlockKind::SubPageList) {
+                    b.children = entries.iter().take(*budget).map(|e| crate::model::Block::text(&format!("{}{}", e.icon.as_ref().map(|i| format!("{i} ")).unwrap_or_default(), display_title(&e.title)))).collect();
+                    *budget -= b.children.len();
+                } else {
+                    subpages(&mut b.children, entries, budget);
+                    if let BlockKind::Table(t) = &mut b.kind { for row in &mut t.rows { for cell in row { subpages(&mut cell.blocks, entries, budget); } } }
+                }
+            }
+        }
+        // A phone's card is half a desktop one: what fits on it is all that is laid out.
+        let mut budget = if crate::design::touch() { 8 } else { 32 };
+        let (mut eqnos, mut grids) = (HashMap::new(), HashMap::new());
+        let doc = { let _s = crate::devtools::span("thumb-load"); store.load(e.note.as_deref().unwrap_or(&e.id)) };
+        let loaded = doc.as_ref().map(|doc| {
+            // a table file: its grid, the card's whole face (its title is the card's)
+            if e.meta.kind == crate::doc_kind::DocKind::Table {
+                return doc.blocks.iter().filter_map(|b| match &b.kind {
+                    BlockKind::DataTable(r) => { let g = card_grid(r, false)?; let copy = b.clone(); grids.insert(copy.id, g); Some(copy) }
+                    _ => None,
+                }).collect();
+            }
+            let numbers = crate::editor::equation_numbers(doc);
+            thumb_blocks(&doc.blocks, &mut budget, 0, &numbers, &mut eqnos, &mut grids)
+        });
+        let read = loaded.is_ok();
+        let mut blocks = loaded.unwrap_or_default();
+        let has_subpages = has_subpage_list(&blocks);
+        if has_subpages { subpages(&mut blocks, &children, &mut budget); }
+        let mut tables = vec![];
+        if let Ok(doc) = &doc { table_srcs(&doc.blocks, &mut tables); }
+        // stamped with the tables just found, so the next frame finds it
+        let tt = tables_time(&tables);
+        let stamp = if has_subpages { tt.hash(&mut children_stamp); children_stamp.finish() } else { tt.hash(&mut page_stamp); page_stamp.finish() };
+        let t: Thumb = Rc::new(ThumbContent { blocks, eqnos, grids, has_subpages, tables, listed });
+        // A failed read (mid-write by another process, still in iCloud) is not
+        // remembered: the card would stay blank until the document changes.
+        if !read { return t; }
+        let mut thumbs = self.thumbs.borrow_mut();
+        // Keep recent previews warm without retaining every document ever visited.
+        if thumbs.len() >= 128 && !thumbs.contains_key(&e.id) {
+            let oldest = thumbs.iter().min_by_key(|(_, (_, _, used))| *used).map(|(id, _)| id.clone());
+            if let Some(id) = oldest { thumbs.remove(&id); }
+        }
+        thumbs.insert(e.id.clone(), (stamp, t.clone(), web_time::Instant::now()));
+        t
+    }
+
     /// The page list's current order, for anything else that lists pages
     /// (the sidebar's tree).
     pub(crate) fn order(&self) -> Order {
@@ -1118,4 +1316,38 @@ mod thumb_color_tests {
             })); }
         }
     }
+}
+
+/// `indent`: room before the title for 批量管理's checkbox; `h`: the card's height (a table file's grid is drawn to it).
+pub(crate) fn thumb_page_with(e: &Entry, thumb: &Thumb, pad: f32, indent: f32, h: f32) -> Div {
+    if thumb.blocks.is_empty() && e.title.trim().is_empty() {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(img(crate::trash::illus_for("illus/blank-doc.svg")).size(px(64.)))
+                .child(div().mt(px(4.)).text_size(px(14.)).line_height(px(22.)).text_color(Theme::text_placeholder()).child(crate::l10n::text("空白文档")))
+        } else {
+            let mut p = div().size_full().p(px(pad)).overflow_hidden().flex().flex_col();
+            p = p.child(div().flex_none().flex().items_start().gap(px(6.)).mb(px(8.)).pl(px(indent))
+                .when_some(e.icon.as_ref(), |d, emoji| d.child(div().flex_none().text_size(px(14.)).line_height(px(20.)).child(emoji.clone())))
+                .child(div().min_w_0().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::BOLD).child(e.title.clone())));
+            // A 画板: its board, drawn to fit the rest of the card.
+            if e.meta.kind == crate::doc_kind::DocKind::Board {
+                let board = thumb.blocks.iter().find_map(|b| match &b.kind { BlockKind::Board(bd) => Some(bd.clone()), _ => None }).unwrap_or_default();
+                return p.child(canvas(|_, _, _| {}, move |bounds, _, window, cx| crate::board::render::paint_card(&board, bounds, window, cx)).flex_1().w_full());
+            }
+            // A 数据库: its grid's top-left, the rows the card has room for.
+            if e.meta.kind == crate::doc_kind::DocKind::Table {
+                return p.children(thumb.blocks.first().and_then(|b| thumb.grids.get(&b.id)).map(|g| g.element(bs::scale(), h - pad - 28.)));
+            }
+            for (i, block) in thumb.blocks.iter().enumerate() {
+                let (mt, _) = bs::gap(&block.kind);
+                let prev = if i == 0 { 0. } else { bs::gap(&thumb.blocks[i - 1].kind).1 };
+                p = p.child(div().flex_none().mt(px(mt.max(prev) * bs::scale())).child(thumb_block(block, 0, None, false, thumb)));
+            }
+            p
+        }
 }

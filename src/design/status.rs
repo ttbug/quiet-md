@@ -38,11 +38,12 @@ impl RenderOnce for Progress {
                 // (from, to, since): the value shown moves from `from` to `to`
                 let st = window.use_keyed_state((id, "progress"), cx, |_, _| (target, target, None::<web_time::Instant>));
                 let (from, to, at) = *st.read(cx);
-                let k = at.map_or(1., |at| (at.elapsed().as_secs_f32() / EASE.as_secs_f32()).min(1.));
+                let now = cx.background_executor().now();
+                let k = at.map_or(1., |at| (now.duration_since(at).as_secs_f32() / EASE.as_secs_f32()).min(1.));
                 let shown = from + (to - from) * (1. - (1. - k) * (1. - k));
                 if target != to {
                     let from = if target < shown { target } else { shown };
-                    st.update(cx, |s, _| *s = (from, target, Some(web_time::Instant::now())));
+                    st.update(cx, |s, _| *s = (from, target, Some(now)));
                     window.request_animation_frame();
                     from
                 } else {

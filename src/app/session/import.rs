@@ -10,10 +10,10 @@ use crate::import_apps::ImportAsk;
 use crate::transfer::{Choice, IMPORT_FOLDER_LIMIT, ImportKind, ImportPick, Imported, ImportedFiles, Listed, cloud_skipped, import_all, import_problems, import_tree, is_siyuan_zip, open_paths, scan_folder};
 
 /// What to do with a folder 导入文件夹 brought in (a drop puts it in its slot).
-pub(crate) type AfterImport = Box<dyn FnOnce(&mut Workspace, &str)>;
+pub(crate) type AfterImport = Box<dyn FnOnce(&mut Workspace, &str, &mut App)>;
 
 /// What `import_paths_then` does with what it made, once it is in (a drop puts it in its slot).
-pub(crate) type AfterImports = Box<dyn FnOnce(&mut Workspace, &[String])>;
+pub(crate) type AfterImports = Box<dyn FnOnce(&mut Workspace, &[String], &mut App)>;
 
 impl Workspace {
     /// 上传 / 导入为文档: pick Markdown or DocxXML files, each becoming a
@@ -45,7 +45,7 @@ impl Workspace {
         let paths = paths.as_slice();
         if paths.is_empty() { return; }
         if let [dir] = paths && dir.fs_is_dir() {
-            let then = then.map(|t| Box::new(move |w: &mut Workspace, id: &str| t(w, &[id.to_string()])) as AfterImport);
+            let then = then.map(|t| Box::new(move |w: &mut Workspace, id: &str, cx: &mut App| t(w, &[id.to_string()], cx)) as AfterImport);
             return self.import_folder_then(dir, parent, open, then, window, cx);
         }
         if self.store.file_task_busy() || self.file_history.busy { return; }
@@ -82,10 +82,10 @@ impl Workspace {
                 w.remember_file_changes(imported.changes, crate::l10n::tr("导入", "Import"));
                 let b = imported.brought;
                 let made: Vec<String> = b.made.iter().map(|(id, _)| id.clone()).collect();
-                if let Some(then) = then { then(w, &made); }
-                for (id, _) in b.made.iter().filter(|(_, folder)| *folder) { w.reveal_in_tree(id); }
+                if let Some(then) = then { then(w, &made, cx); }
+                for (id, _) in b.made.iter().filter(|(_, folder)| *folder) { w.reveal_in_tree(id, cx); }
                 // The last document, else the last folder.
-                if let Some(id) = b.last.clone().or_else(|| made.last().cloned()).filter(|_| open) { w.reveal_in_tree(&id); w.open(&id, window, cx); }
+                if let Some(id) = b.last.clone().or_else(|| made.last().cloned()).filter(|_| open) { w.reveal_in_tree(&id, cx); w.open(&id, window, cx); }
                 if let Some(files) = b.too_many {
                     w.show_toast_kind(ToastKind::Error, &crate::localized_format!("共有 {} 个文件，一次最多导入 {} 个", "There are {} files; up to {} can be imported at once", files, IMPORT_FOLDER_LIMIT), cx);
                 } else if b.bad { w.show_toast_kind(ToastKind::Error, crate::l10n::text("导入失败，请检查文件格式"), cx); }
@@ -182,7 +182,7 @@ impl Workspace {
 
     /// What a 导入 row does, into `parent` (from a click or the keyboard).
     pub(crate) fn run_import(&mut self, pick: ImportPick, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.create_menu = None;
+        self.shut_create_menu(cx);
         match pick { ImportPick::Kind(kind) => self.open_import_kind(kind, parent, window, cx), ImportPick::Apps => self.open_import_apps(parent, window, cx) }
     }
 
@@ -286,7 +286,7 @@ impl Workspace {
                 w.remember_file_changes(changes, crate::l10n::tr("导入思源笔记", "Import from SiYuan"));
                 match done {
                     Ok((top, report)) => {
-                        if let Some(id) = &top { w.reveal_in_tree(id); w.open(id, window, cx); }
+                        if let Some(id) = &top { w.reveal_in_tree(id, cx); w.open(id, window, cx); }
                 let (error, text) = crate::siyuan::summary(&report);
                         w.show_toast_kind(if error { ToastKind::Error } else { ToastKind::Info }, &text, cx);
                     }
@@ -327,9 +327,9 @@ impl Workspace {
                     Ok(folder) => {
                         w.remember_file_changes(changes, crate::l10n::tr("导入开始指南", "Import the guide"));
                         // 欢迎使用 Quiet: the folder's first page, as a first launch opens it.
-                        let first = w.level_entries(Some(&folder)).iter().find(|e| e.meta.folder.is_none()).map(|e| e.id.clone());
-                        w.reveal_in_tree(&folder);
-                        if let Some(id) = &first { w.reveal_in_tree(id); w.open(id, window, cx); }
+                        let first = w.level_entries(Some(&folder), cx).iter().find(|e| e.meta.folder.is_none()).map(|e| e.id.clone());
+                        w.reveal_in_tree(&folder, cx);
+                        if let Some(id) = &first { w.reveal_in_tree(id, cx); w.open(id, window, cx); }
                         let title = w.entries.iter().find(|e| e.id == folder).map(|e| crate::l10n::display_title(&e.title)).unwrap_or_else(|| name.to_string());
                         w.show_toast_with(crate::design::Toast::new(ToastKind::Success, crate::localized_format!("已导入「{}」到「{}」", "Imported “{}” into “{}”", title, w.place_name(row.as_deref())))
                             .description(crate::l10n::tr("已有的指南和文档保持原样", "Your existing guides and documents stay as they were")), cx);
@@ -350,7 +350,7 @@ impl Workspace {
         let entries = self.store.adopt_listed(&key, writer, entries);
         self.sync_peers(cx, &entries, None);
         self.entries.set(entries);
-        self.sort();
+        self.sort(cx);
     }
 
     fn finish_import_folder(&mut self, imported: Imported, open: bool, then: Option<AfterImport>, window: &mut Window, cx: &mut Context<Self>) {
@@ -368,8 +368,8 @@ impl Workspace {
         };
         self.remember_file_changes(changes, crate::l10n::tr("导入文件夹", "Import folder"));
         if let Some(id) = top.clone() {
-            if let Some(then) = then { then(self, &id); }
-            self.reveal_in_tree(&id);
+            if let Some(then) = then { then(self, &id, cx); }
+            self.reveal_in_tree(&id, cx);
             if open { self.open(&id, window, cx); }
         }
         if let Err(e) = saved {

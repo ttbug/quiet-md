@@ -357,7 +357,7 @@ fn to_vim_key(ks: &Keystroke) -> Option<VimKey> {
 /// ⌘⇧J: flips 设置's Vim 编辑模式 (preferences.json) and says what it did in `window`.
 pub fn toggle(window: &mut gpui::Window, cx: &mut gpui::App) {
     let on = !crate::prefs::vim();
-    if crate::ui::set_pref(|p| p.vim = on, window, cx) {
+    if crate::typewriter::set_pref(|p| p.vim = on, window, cx) {
         crate::ui::toast(window, crate::ui::ToastKind::Success, if on { crate::l10n::tr("Vim 编辑模式已打开", "Vim mode on") } else { crate::l10n::tr("Vim 编辑模式已关闭", "Vim mode off") }, cx);
     }
 }

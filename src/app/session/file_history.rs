@@ -211,7 +211,7 @@ impl Workspace {
                 Ok(()) => self.show_toast(&format!("{}{}", if redo { crate::l10n::tr("已重做：", "Redone: ") } else { crate::l10n::tr("已撤销：", "Undone: ") }, record.label), cx),
                 Err(e) => { self.file_history.requests.clear(); self.show_toast_kind(crate::ui::ToastKind::Error, &e.to_string(), cx); }
             }
-            self.sort();
+            self.sort(cx);
             cx.notify();
             return self.run_file_history(window, cx);
         }
@@ -237,7 +237,7 @@ impl Workspace {
                         entry.meta.parent = target.meta.parent.clone(); entry.meta.order = target.meta.order; entry.meta.top_order = target.meta.top_order;
                     }
                 } else { self.entries.edit().push(target.clone()); }
-                if let Some(parent) = &target.meta.parent { self.expanded.insert(parent.clone()); }
+                if let Some(parent) = &target.meta.parent { self.sidebar.update(cx, |s, _| s.expanded.insert(parent.clone())); }
             } else { self.entries.edit().retain(|e| e.id != id); }
         }
         // Each change goes to the top-level folder holding its page now (one that holds none, to the
@@ -301,7 +301,7 @@ impl Workspace {
                         }
                         if w.folder_current.as_ref().is_some_and(|id| !w.entries.iter().any(|e| &e.id == id)) { w.folder_current = None; w.view = View::Default; }
                         w.trash = w.store.list_trash();
-                        w.batch = None; w.row_menu = None;
+                        w.batch.update(cx, |b, _| b.ids = None); w.row_menu = None;
                         w.sync_sub_pages(cx);
                         w.show_toast(&format!("{}{}", if redo { crate::l10n::tr("已重做：", "Redone: ") } else { crate::l10n::tr("已撤销：", "Undone: ") }, record.label), cx);
                     }
@@ -311,7 +311,7 @@ impl Workspace {
                         w.show_toast_kind(crate::ui::ToastKind::Error, &e.to_string(), cx);
                     }
                 }
-                w.sort();
+                w.sort(cx);
                 w.run_file_history(window, cx); cx.notify();
             });
         }).detach();

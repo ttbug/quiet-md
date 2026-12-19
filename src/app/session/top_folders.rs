@@ -1,15 +1,15 @@
-//! The window's side of `local_folders` (its `impl Workspace`): moved here from src/local_folders.rs,
-//! which keeps the feature's own types and logic.
+//! The top-level folders from the library session's side: adding (the open panel, a drop, Open With),
+//! removing, renaming and following them, and answering their rows (`folder_tops::Act`); the
+//! feature draws them (`folder_tops`), `local_folders` picks folders.
 use crate::app::Workspace; use crate::shell::{RowMenu, View};
-use crate::theme::Theme;
 use crate::l10n::tr;
 use crate::ui::ToastKind;
 use fdl_core::top_folders::{AddError, RenameError};
 use fdl_core::shown::Survey;
-use gpui::{prelude::FluentBuilder, *};
+use gpui::*;
 use std::path::PathBuf;
+use std::rc::Rc;
 use crate::local_folders::pick;
-use crate::local_files::{can_reveal, show_in_files};
 
 /// The dialog for a library that couldn't be made at `at` (#660).
 pub(crate) fn library_failed(at: PathBuf, err: &anyhow::Error) -> crate::app::Confirm {
@@ -77,10 +77,6 @@ impl Workspace {
         let _ = name;
     }
 
-    /// The labels of 添加文件夹… where it makes a folder instead (the web: `new_folder_dialog`).
-    /// On Android a picked folder is copied into the app (no lasting access to the folder itself), so the label says so (#740).
-    pub(crate) fn add_folder_label() -> &'static str { if cfg!(target_family = "wasm") { tr("新建文件夹…", "New Folder…") } else if cfg!(target_os = "android") { tr("导入文件夹副本…", "Import a folder copy…") } else { tr("添加文件夹…", "Add folder…") } }
-
     /// Add `dirs` as top-level folders; the sidebar shows the last one. A folder
     /// added for the first time is looked at first, off the main thread: a very
     /// big one is added only once the user says so (`Confirm::AddFolder`).
@@ -134,13 +130,13 @@ impl Workspace {
     }
 
     fn folder_added(&mut self, key: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        self.folded_tops.remove(key);
+        self.sidebar.update(cx, |s, _| s.folded_tops.remove(key));
         if self.store.set_active_top(key) { cx.defer(crate::app::settings::top_switched); }
         // Listed off the main thread, as a big library is at launch (`loading`): here at
         // once when quick, else every window takes it in when done (`Workspace::loaded`).
         if let Some(entries) = crate::app::loading::begin_added(&mut self.store, key, cx) {
             self.entries.set(entries);
-            self.sort();
+            self.sort(cx);
         }
         self.show_store_warnings_from(&self.store.take_warnings(), cx);
         cx.notify();
@@ -149,7 +145,7 @@ impl Workspace {
     /// A folder that is already open: shown there instead.
     fn add_failed(&mut self, e: AddError, cx: &mut Context<Self>) {
         match e {
-            AddError::Open(key) => { self.folded_tops.remove(&key); cx.notify(); }
+            AddError::Open(key) => { self.sidebar.update(cx, |s, _| s.folded_tops.remove(&key)); cx.notify(); }
             AddError::TooBroad => self.show_toast_kind(ToastKind::Error, tr("请分别添加文稿、桌面等文件夹", "Add Documents, Desktop and other folders one at a time"), cx),
             AddError::System => self.show_toast_kind(ToastKind::Error, tr("请添加存放笔记的文件夹", "Add the folder your notes are in"), cx),
             AddError::Other(e) => self.show_toast_with(crate::design::Toast::new(ToastKind::Error, tr("添加文件夹失败", "Adding the folder failed")).description(crate::l10n::diagnostic(&e)), cx),
@@ -189,7 +185,7 @@ impl Workspace {
         cx.defer(crate::app::settings::top_switched);
         self.entries.set(self.store.list());
         self.trash = self.store.list_trash();
-        self.sort();
+        self.sort(cx);
         cx.notify();
     }
 
@@ -219,7 +215,7 @@ impl Workspace {
         cx.defer(crate::app::settings::top_switched);
         self.entries.set(self.store.list());
         self.trash = self.store.list_trash();
-        self.sort();
+        self.sort(cx);
         cx.notify();
     }
 
@@ -227,7 +223,7 @@ impl Workspace {
     fn folders_relisted(&mut self, entries: crate::shared_store::Rows, cx: &mut Context<Self>) {
         self.entries.set(entries);
         self.trash = self.store.list_trash();
-        self.sort();
+        self.sort(cx);
         cx.notify();
     }
 
@@ -291,7 +287,7 @@ impl Workspace {
         if gone(self, &self.folder_current) { self.folder_current = None; if self.view == View::Folder { self.view = View::Default; } }
         self.entries.set(self.store.listed_rows());
         self.trash = self.store.list_trash();
-        self.sort();
+        self.sort(cx);
         cx.notify();
     }
 
@@ -310,147 +306,119 @@ impl Workspace {
             e.meta.folder = Some(name.clone());
             e.title = name;
         }
-        self.sort();
+        self.sort(cx);
         if !self.store.file_task_busy() && !self.store.loading() { self.relist(vec![key.to_string()], cx); }
         cx.notify();
     }
 
     /// The "…" menu of a top-level folder's row (two or more top-level folders).
     pub(crate) fn top_row_menu(&self, key: &str, m: RowMenu, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let row = |id: &'static str, glyph: &'static str, label: &'static str| crate::design::MenuItem::new(id).icon(glyph).label(label);
-        let pos = m.pos;
         let open = self.store.top_folders().into_iter().find(|r| r.0 == key);
         let (name, path, missing) = open.map(|r| (r.1, r.2, r.3.is_some())).unwrap_or_default();
-        let (doc, folder, rename, k1, k2, k3, top_row, win, cm) = (m.id.clone(), m.id.clone(), m.id.clone(), key.to_string(), key.to_string(), key.to_string(), m.id.clone(), m.id.clone(), m.id.clone());
-        let k4 = key.to_string();
-        let k5 = key.to_string();
-        let (k6, top6) = (key.to_string(), m.id.clone());
-        // 全部折叠 (#760): anything open inside it
-        let open_inside = self.entries.iter().any(|e| e.top == key && e.id != m.id && self.expanded.contains(&e.id));
-        let zip_dir = path.clone();
         // from its page's header "…": 批量管理 over that page, as its header's own button did
         let page = m.from.as_deref() == Some(crate::folder_page::header::TB_MORE);
-        let sub = crate::app::folder_page::row_sort_sub();
-        let mut menu = crate::design::Popover::new("top-row-menu").menu().w(px(crate::design::menu_w::SM))
-            .on_mouse_down_out(cx.listener(|w, ev: &MouseDownEvent, _, cx| { if crate::folder_page::in_sort_sub(ev.position) { return } w.row_menu = None; cx.notify(); }))
-            .on_mouse_move(self.sort_sub_shut(sub.clone(), cx))
-            .keyboard(crate::app::docmenu::on_ws(cx, |w, cx| { w.row_menu = None; cx.notify(); }));
-        if missing {
-            menu = menu.child(row("rr-retry", "folder", tr("重新查找", "Look again")).on_click(cx.listener(move |w, _, _, cx| {
-                w.row_menu = None;
-                w.store.retry_folder(&k1);
-                w.entries.set(w.store.list());
-                w.sort();
-                cx.notify();
-            })));
-        } else {
-            // As a folder's: its "…" (the sidebar row's, its page's) only manages it, 新建 is its "+"; a
-            // right-click still creates straight from the menu, the 快捷新建 type as ⌘N does (a Markdown
-            // default made 文档 here before, a report from 小红书, 2026-12-03).
-            let create = m.from.is_none();
-            menu = menu.when(create, |menu| menu
-                .child(row("rr-new-doc", "doc", tr("新建文档", "New document")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; let md = w.quick_markdown(Some(&doc)); w.create_doc(md, Some(doc.clone()), window, cx); })))
-                .child(row("rr-new-folder", "folder", tr("新建文件夹", "New folder")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_folder(Some(folder.clone()), window, cx); }))))
-                // 批量管理 lives here, one top-level folder at a time: its rows check, the others don't.
-                .child(row("rr-batch", "batch", crate::l10n::text("批量管理")).on_click(cx.listener(move |w, _, _, cx| {
-                    w.row_menu = None;
-                    w.batch = Some(vec![]);
-                    w.folder_page.view_menu = false;
-                    if page { w.batch_top = None } else { w.batch_top = Some(k3.clone()); w.expanded.insert(top_row.clone()); }
-                    cx.notify();
-                })))
-                // every folder open in it folds, at once; the top-level folder itself stays open
-                .when(open_inside, |m| m.child(row("rr-collapse", "chevrons-down-up", tr("全部折叠", "Collapse all")).on_click(cx.listener(move |w, _, _, cx| {
-                    w.row_menu = None;
-                    let inside: Vec<String> = w.entries.iter().filter(|e| e.top == k6 && e.id != top6).map(|e| e.id.clone()).collect();
-                    for id in inside { w.expanded.remove(&id); }
-                    cx.notify();
-                }))))
-                // as a folder's: its page in a window of its own
-                .child(row("rr-tab", "plus", tr("在新标签页中打开", "Open in New Tab")).on_click(cx.listener({ let id = win.clone(); move |w, _, window, cx| { w.row_menu = None; w.open_in(&id, crate::shell::OpenIn::Tab, window, cx); } })))
-                .child(row("rr-side", "page-width", tr("在右侧打开", "Open to the Side")).on_click(cx.listener({ let id = win.clone(); move |w, _, window, cx| { w.row_menu = None; w.open_in(&id, crate::shell::OpenIn::Side, window, cx); } })))
-                .when(!cfg!(any(target_family = "wasm", mobile)), |m| m.child(row("rr-window", "copy", crate::l10n::text("在新窗口中打开")).on_click(cx.listener(move |w, _, window, cx| { w.open_in(&win, crate::shell::OpenIn::Window, window, cx); }))))
-                // 所有评论 in it (comments.md 6)
-                .child(row("rr-comments", "comment", tr("查看评论", "Comments")).on_click(cx.listener(move |w, _, window, cx| w.open_comments_page(Some(cm.clone()), window, cx))))
-                // its pictures and attachments, the documents using them and what nothing uses (#586)
-                .child(row("rr-assets", "image", tr("图片与附件", "Pictures & files")).on_click(cx.listener(move |w, _, window, cx| w.open_assets_page(k5.clone(), window, cx))))
-                // the folder's 版本历史: its changes, who made them, undone or put back (history_folder)
-                .when(crate::app::history::folder_history_offered(key, cx), |m| m.child(row("rr-history", "restore", tr("版本历史", "Version history"))
-                    .on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.folder_history(&k4, window, cx) }))))
-                // A top-level folder is the folder on disk, not a name for it (#561).
-                .when(self.store.can_rename_folder_top(key), |m| m.child(row("rr-rename", "pen-line", tr("重命名", "Rename")).description(tr("改的是磁盘上的文件夹", "Renames the folder on disk")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.start_rename(&rename.clone(), window, cx); }))))
-                // A folder the system names, or a preview's own: in sight, greyed, saying why.
-                .when(self.store.folder_top_keeps_name(key), |m| m.child(row("rr-rename", "pen-line", tr("重命名", "Rename")).disabled(true).description(tr("这个文件夹保持原名", "This folder keeps its name"))))
-                // 文件夹级排序: how its top level sorts, as a folder's row has it; not in its page's "…",
-                // where 显示 › 仅此文件夹 is the same thing
-                .when(!page, |d| d.child(self.folder_sort_row("rr-sort", crate::l10n::text("排序"), m.sub && !missing, sub.clone(), cx)))
-                .when(can_reveal(), |m| m.child(row("rr-reveal", "folder", show_in_files()).on_click(cx.listener(move |w, _, _, cx| { w.row_menu = None; cx.reveal_path(&path); cx.notify(); }))))
-                // the folder as one .zip, its pictures inside wherever the library keeps them (folder_zip)
-                .when(crate::folder_zip::offered(), |m| m.child(row("rr-zip", "export", crate::folder_zip::label()).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; cx.notify(); crate::folder_zip::export(&w.store, zip_dir.clone(), window, cx) }))))
-                // the top-level folder itself: no path from it to copy
-                .children(crate::copy_path::items(&m.id, false, self.closes_row_menu(cx)))
-                // 锁定 / 解锁 the whole top-level folder (lock_ui.rs)
-                .child(crate::lock_ui::lock_row("rr-lock", &m.id, &self.store, self.window))
-                .child(crate::design::MenuSeparator::new());
-            // cloud sync: on, off (the files stay), or the cloud's copy removed (asked first)
-            if let Some(synced) = cx.try_global::<crate::cloud::Cloud>().map(|_| crate::cloud::Cloud::folder(key, cx).is_some()) {
-                use crate::cloud::ui::Act;
-                let (k, n) = (key.to_string(), name.clone());
-                let on = crate::cloud::ui::act::on();
-                menu = if synced && crate::cloud::sync_first() {
-                    // A phone keeps every folder of the account: removing one removes it from the cloud, for every device.
-                    menu.child(row("rr-sync-remove", "bin", tr("从云端删除…", "Remove from the cloud…")).destructive(true).on_click(crate::cloud::ui::send(&on, Act::RemoveFromCloud(k, n))))
-                } else if synced {
-                    menu.child(row("rr-sync-off", "cloud-slash", tr("停止同步（本机文件保留）", "Stop syncing (files stay on this computer)")).on_click(crate::cloud::ui::send(&on, Act::Toggle(k.clone(), false))))
-                        .child(row("rr-sync-remove", "bin", tr("从云端删除…", "Remove from the cloud…")).destructive(true).on_click(crate::cloud::ui::send(&on, Act::RemoveFromCloud(k, n))))
-                } else {
-                    menu.child(row("rr-sync-on", "cloud", tr("同步到云端", "Sync to the cloud")).on_click(crate::cloud::ui::send(&on, Act::Toggle(k, true))))
-                };
+        let sub = crate::app::session::row_sort_sub();
+        // cloud sync: on, off (the files stay), or the cloud's copy removed (asked first)
+        let mut cloud = vec![];
+        if let Some(synced) = cx.try_global::<crate::cloud::Cloud>().map(|_| crate::cloud::Cloud::folder(key, cx).is_some()) {
+            use crate::cloud::ui::Act;
+            let row = |id: &'static str, glyph: &'static str, label: &'static str| crate::design::MenuItem::new(id).icon(glyph).label(label);
+            let (k, n) = (key.to_string(), name.clone());
+            let on = crate::cloud::ui::act::on();
+            if synced && crate::cloud::sync_first() {
+                // A phone keeps every folder of the account: removing one removes it from the cloud, for every device.
+                cloud.push(row("rr-sync-remove", "bin", tr("从云端删除…", "Remove from the cloud…")).destructive(true).on_click(crate::cloud::ui::send(&on, Act::RemoveFromCloud(k, n))));
+            } else if synced {
+                cloud.push(row("rr-sync-off", "cloud-slash", tr("停止同步（本机文件保留）", "Stop syncing (files stay on this computer)")).on_click(crate::cloud::ui::send(&on, Act::Toggle(k.clone(), false))));
+                cloud.push(row("rr-sync-remove", "bin", tr("从云端删除…", "Remove from the cloud…")).destructive(true).on_click(crate::cloud::ui::send(&on, Act::RemoveFromCloud(k, n))));
+            } else {
+                cloud.push(row("rr-sync-on", "cloud", tr("同步到云端", "Sync to the cloud")).on_click(crate::cloud::ui::send(&on, Act::Toggle(k, true))));
             }
         }
-        // A phone's synced folder leaves only by 从云端删除 (above): out of the sidebar alone it would be a copy nothing syncs.
-        let held = crate::cloud::sync_first() && cx.try_global::<crate::cloud::Cloud>().is_some_and(|_| crate::cloud::Cloud::folder(key, cx).is_some());
-        // the rule above 从侧栏移除, none under the menu's last row when it isn't there (a phone's synced folder)
-        let synced_rows = !missing && cx.try_global::<crate::cloud::Cloud>().is_some();
-        menu = menu.when(synced_rows && !held, |m| m.child(crate::design::MenuSeparator::new()));
-        menu = menu.when(!held, |menu| menu.child(row("rr-remove", "x", tr("从侧栏移除", "Remove from sidebar")).on_click(cx.listener(move |w, _, _, cx| {
-            w.row_menu = None;
-            w.confirm = Some(crate::app::Confirm::RemoveFolder(k2.clone(), name.clone()));
-            cx.notify();
-        }))));
-        let mut out = vec![deferred(anchored().anchor(m.corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu.fit(crate::design::room(pos, m.corner)))).with_priority(2).into_any_element()];
+        let shown = crate::folder_tops::Menu {
+            key: key.to_string(), id: m.id.clone(), name, path, missing, create: m.from.is_none(), page,
+            // 全部折叠 (#760): anything open inside it
+            open_inside: self.entries.iter().any(|e| e.top == key && e.id != m.id && self.sidebar.read(cx).expanded.contains(&e.id)),
+            history: crate::app::versions::folder_history_offered(key, cx),
+            can_rename: self.store.can_rename_folder_top(key), keeps_name: self.store.folder_top_keeps_name(key),
+            sort_row: (!page && !missing).then(|| self.folder_sort_row("rr-sort", crate::l10n::text("排序"), m.sub, sub.clone(), cx)),
+            copy: if missing { vec![] } else { crate::copy_path::items(&m.id, false, self.closes_row_menu(cx)) },
+            lock: crate::lock_ui::lock_row("rr-lock", &m.id, &self.store, self.window),
+            cloud,
+            rule: !missing && cx.try_global::<crate::cloud::Cloud>().is_some(),
+            held: crate::cloud::sync_first() && cx.try_global::<crate::cloud::Cloud>().is_some_and(|_| crate::cloud::Cloud::folder(key, cx).is_some()),
+            pos: m.pos, corner: m.corner,
+        };
+        let mut out = vec![crate::folder_tops::menu(shown, self.sort_sub_shut(sub.clone(), cx), &self.tops_to(cx))];
         out.extend(self.folder_sort_sub(&m.id, m.sub && !missing, sub, cx));
         out
     }
 
-    /// The sidebar with no top-level folder open: a way to open one (a new one is made in the open panel).
+    /// The sidebar with no top-level folder open (`folder_tops::empty_sidebar`).
     pub(crate) fn empty_sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let button = |id: &'static str, label: &'static str| crate::design::MenuItem::new(id).label(label);
-        // iOS holds the account's cloud folders: they come down by themselves, not from a folder picked here.
-        if crate::cloud::sync_first() {
-            return div().flex().flex_col().gap(px(2.)).px(px(4.)).pt(px(12.))
-                .child(div().px(px(8.)).pb(px(6.)).text_size(px(crate::theme::ui_font())).line_height(px(crate::theme::ui_font() + 7.)).text_color(Theme::text_caption())
-                    .child({
-                        // None anywhere (the account answered, nothing in the cloud either): make the first one here.
-                        let s = crate::cloud::Cloud::status(cx);
-                        if s.usage.is_some() && s.elsewhere.is_empty() { tr("新建一个文件夹开始写。它会同步到云端，在电脑上的 Quiet 里也能打开。", "Make a folder to start writing. It syncs to the cloud, and opens in Quiet on your computer too.") }
-                        else { tr("你的文件夹会自动同步到这台设备，到了就出现在这里。", "Your folders sync to this device by themselves and show up here once they arrive.") }
-                    }))
-                .child(button("empty-cloud-new", tr("新建文件夹", "New Folder")).on_click(cx.listener(|w, _, _, cx| { w.sidebar_open = false; crate::cloud::ui::mobile::new_folder(cx); })));
-        }
-        div().flex().flex_col().gap(px(2.)).px(px(4.)).pt(px(12.))
-            .child(div().px(px(8.)).pb(px(6.)).text_size(px(crate::theme::ui_font())).line_height(px(crate::theme::ui_font() + 7.)).text_color(Theme::text_caption())
-                .child(tr("还没有打开任何文件夹。笔记就是文件夹里的文件。", "No folder is open yet. Your notes are the files in a folder.")))
-            .child(button("empty-open", Self::add_folder_label()).on_click(cx.listener(|w, _, window, cx| w.open_folder_dialog(window, cx))))
+        let cloud = crate::cloud::sync_first().then(|| {
+            // None anywhere (the account answered, nothing in the cloud either): make the first one here.
+            let s = crate::cloud::Cloud::status(cx);
+            if s.usage.is_some() && s.elsewhere.is_empty() { tr("新建一个文件夹开始写。它会同步到云端，在电脑上的 Quiet 里也能打开。", "Make a folder to start writing. It syncs to the cloud, and opens in Quiet on your computer too.") }
+            else { tr("你的文件夹会自动同步到这台设备，到了就出现在这里。", "Your folders sync to this device by themselves and show up here once they arrive.") }
+        });
+        crate::folder_tops::empty_sidebar(cloud, &self.tops_to(cx))
     }
 
-    /// The main area with no top-level folder open (2.8), centred: what to do first.
-    pub(crate) fn empty_main(&self, cx: &mut Context<Self>) -> Div {
-        div().flex_1().flex().flex_col().items_center().justify_center().pb(px(64.)).px(px(16.))
-            .child(img(crate::trash::illus_for("illus/empty-list.svg")).size(px(120.)))
-            .child(div().mt(px(16.)).text_size(px(13.)).line_height(px(20.)).text_color(Theme::text_caption()).child(tr("还没有打开任何文件夹。笔记就是文件夹里的文件。", "No folder is open yet. Your notes are the files in a folder.")))
-            .child(div().mt(px(20.)).flex().gap(px(8.))
-                .child(crate::design::Button::primary("empty-main-open").label(Self::add_folder_label()).on_click(cx.listener(|w, _, window, cx| w.open_folder_dialog(window, cx)))))
+    /// The main area with no top-level folder open (`folder_tops::empty_main`).
+    pub(crate) fn empty_main(&self, cx: &mut Context<Self>) -> Div { crate::folder_tops::empty_main(&self.tops_to(cx)) }
+
+    /// Where the top-level folders' rows ask (`folder_tops::Act`).
+    fn tops_to(&self, cx: &Context<Self>) -> crate::folder_tops::OnAct {
+        let ws = cx.entity().downgrade();
+        Rc::new(move |a, window, cx| { let _ = ws.update(cx, |w, cx| w.tops_act(a, window, cx)); })
+    }
+
+    /// What a top-level folder's row asked.
+    fn tops_act(&mut self, a: crate::folder_tops::Act, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::folder_tops::Act;
+        let close = |w: &mut Self| w.row_menu = None;
+        match a {
+            Act::Close => { close(self); cx.notify(); }
+            Act::Retry(k) => {
+                close(self);
+                self.store.retry_folder(&k);
+                self.entries.set(self.store.list());
+                self.sort(cx);
+                cx.notify();
+            }
+            Act::NewDoc(doc) => { close(self); let md = self.quick_markdown(Some(&doc)); self.create_doc(md, Some(doc), window, cx); }
+            Act::NewFolder(f) => { close(self); self.new_folder(Some(f), window, cx); }
+            Act::Batch { row, top } => {
+                close(self);
+                self.folder_page.update(cx, |p, _| p.view_menu = false);
+                let page = top.is_none();
+                self.batch.update(cx, |b, _| (b.ids, b.top) = (Some(vec![]), top));
+                if !page { self.sidebar.update(cx, |s, _| s.expanded.insert(row)); }
+                cx.notify();
+            }
+            Act::CollapseAll { key, row } => {
+                close(self);
+                let inside: Vec<String> = self.entries.iter().filter(|e| e.top == key && e.id != row).map(|e| e.id.clone()).collect();
+                for id in inside { self.sidebar.update(cx, |s, _| s.expanded.remove(&id)); }
+                cx.notify();
+            }
+            Act::Open(id, crate::shell::OpenIn::Window) => { self.open_in(&id, crate::shell::OpenIn::Window, window, cx); }
+            Act::Open(id, how) => { close(self); self.open_in(&id, how, window, cx); }
+            Act::Comments(id) => self.open_comments_page(Some(id), window, cx),
+            Act::Assets(k) => self.open_assets_page(k, window, cx),
+            Act::History(k) => { close(self); self.folder_history(&k, window, cx) }
+            Act::Rename(id) => { close(self); self.start_rename(&id, window, cx); }
+            Act::Reveal(path) => { close(self); cx.reveal_path(&path); cx.notify(); }
+            Act::Zip(dir) => { close(self); cx.notify(); crate::folder_zip::export(&self.store, dir, window, cx) }
+            Act::Remove(k, name) => {
+                close(self);
+                self.confirm = Some(crate::app::Confirm::RemoveFolder(k, name));
+                cx.notify();
+            }
+            Act::AddFolder => self.open_folder_dialog(window, cx),
+            Act::CloudNewFolder => { self.sidebar_open = false; crate::cloud::ui::mobile::new_folder(cx); }
+        }
     }
 
     /// What the top of the tree is called where nothing names a top-level folder: the

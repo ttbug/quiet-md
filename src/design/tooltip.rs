@@ -18,8 +18,8 @@ pub struct Tooltip {
 
 #[cfg(test)]
 thread_local! {
-    /// A bubble was drawn (the behaviour contracts' tooltip driver, `design::contract`).
-    pub(crate) static TIP_DRAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where the last bubble was painted (the behaviour contracts' tooltip driver, `design::contract`).
+    pub(crate) static TIP_AT: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -75,8 +75,6 @@ impl Render for Tooltip {
             if keys.is_empty() { return div().child(ui_text(t)) }
             div().flex().items_center().gap(px(TIP_KBD_GAP)).child(ui_text(t)).child(div().flex().gap(px(4.)).children(keys.into_iter().map(cap)))
         };
-        #[cfg(test)]
-        TIP_DRAWN.set(true);
         let bubble = div()
             .pl(px(g.tip_px))
             // `has-data-[slot=kbd]:pr-1.5`
@@ -92,6 +90,8 @@ impl Render for Tooltip {
             .flex()
             .flex_col()
             .children(lines.iter().map(row));
+        #[cfg(test)]
+        let bubble = bubble.relative().child(canvas(|b, _, _| TIP_AT.set(Some(b)), |_, _, _, _| {}).absolute().inset_0());
         // `.cn-tooltip-content`: fades in over 150ms, 8 in from the trigger's side (`design::motion`)
         let enter = |el: Div, side| crate::design::motion::Enter::new("tip-enter", el, crate::design::motion::TIP).side(side).into_any_element();
         let Some(anchor) = self.anchor else {
@@ -267,7 +267,11 @@ pub(crate) fn tip_with(el: Stateful<Div>, side: TipSide, label: impl Fn(&mut Win
             {
                 let tip = window.use_keyed_state("focus-tip", cx, |_, _| Tooltip { label: text.clone(), anchor: Some(b), origin: Point::default(), side });
                 tip.update(cx, |t, _| { t.label = text; t.anchor = Some(b); });
-                window.defer_draw(tip.into_any_element(), Point::default(), 30, None);
+                // laid out before it is handed over: `defer_draw` only prepaints and paints (as
+                // `deferred` lays its child out first); one never laid out panics there
+                let mut el = tip.into_any_element();
+                el.layout_as_root(AvailableSpace::min_size(), window, cx);
+                window.defer_draw(el, Point::default(), 30, None);
             }
         }, |_, _, _, _| {}).absolute().inset_0())
             .capture_any_mouse_down(move |_, _, _| TIP_PRESSED.set(press.get()))

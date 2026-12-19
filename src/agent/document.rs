@@ -18,7 +18,7 @@ pub(super) struct Target {
 
 impl Target {
     pub fn capture(w: &Workspace, cx: &App) -> Option<Self> {
-        if w.view != View::Doc || w.preview.is_some() { return None }
+        if w.view != View::Doc || w.previewing(cx) { return None }
         let editor = w.editor.as_ref()?;
         let e = editor.read(cx);
         if e.read_only || e.preview || e.core.in_block_mode() || e.core.cell_sel.is_some()
@@ -33,7 +33,7 @@ impl Target {
 
     fn editor(&self, w: &Workspace, cx: &App) -> Result<Entity<Editor>, &'static str> {
         let error = tr("原文档已切换或修改，请重新发起请求", "The original document changed or was closed. Please ask again.");
-        if w.view != View::Doc || w.preview.is_some() || w.current.as_ref() != Some(&self.id) { return Err(error) }
+        if w.view != View::Doc || w.previewing(cx) || w.current.as_ref() != Some(&self.id) { return Err(error) }
         let editor = self.editor.upgrade().ok_or(error)?;
         if w.editor.as_ref() != Some(&editor) { return Err(error) }
         let e = editor.read(cx);

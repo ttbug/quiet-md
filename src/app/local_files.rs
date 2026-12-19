@@ -66,7 +66,7 @@ impl Workspace {
             }
         }
         self.entries.set(self.store.list());
-        self.sort();
+        self.sort(cx);
         if !opened.is_empty() {
             // This window is being updated: the others are looked through once it is done.
             let here = window.window_handle();
@@ -81,7 +81,7 @@ impl Workspace {
         match self.store.open_local(path) {
             Ok(id) => {
                 self.entries.set(self.store.list());
-                self.sort();
+                self.sort(cx);
                 // This window is being updated: the others are looked through once it is done.
                 let here = window.window_handle();
                 cx.defer(move |cx| show_opened(id, here, Landing::Tab, cx));
@@ -236,7 +236,7 @@ impl Workspace {
         let id = existing.or_else(|| self.store.open_local(&path).ok());
         let Some(id) = id else { return };
         self.entries.set(self.store.list());
-        self.sort();
+        self.sort(cx);
         if self.open_in(&id, how, window, cx) && !anchor.is_empty() && let Some(ed) = &self.editor {
             ed.update(cx, |e, cx| {
                 if let Some(id) = crate::markdown::find_heading(&e.core.doc, anchor) { e.scroll_to_block(id, cx); }

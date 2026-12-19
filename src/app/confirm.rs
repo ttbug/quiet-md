@@ -14,7 +14,7 @@ impl Workspace {
         match c {
             Confirm::Delete { ids, batch } => {
                 if batch {
-                    self.batch = None;
+                    self.batch.update(cx, |b, _| b.ids = None);
                 }
                 self.delete_docs(&ids, window, cx);
             }

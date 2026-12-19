@@ -18,6 +18,13 @@ use gpui::{prelude::FluentBuilder, *};
 use std::collections::{HashMap, HashSet};
 
 /// The folder's history the drawer reads who made each cloud version from, and undoes with (`history_ops`).
+mod drawer;
+pub(crate) use drawer::{Act, OnAct, banner, drawer};
+mod versions;
+pub(crate) use versions::{CloudReads, Versions};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use drawer::ask;
+
 #[cfg(not(target_family = "wasm"))]
 pub type Past = std::sync::Arc<fdl_core::history_ops::Hist>;
 #[cfg(target_family = "wasm")]

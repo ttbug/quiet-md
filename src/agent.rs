@@ -166,7 +166,7 @@ impl Panel {
         if let Some(workspace) = self.workspace.upgrade() {
             let w = workspace.read(cx);
             if w.current.as_deref() == Some(reference.id.as_str()) && let Some(editor) = &w.editor {
-                ctx = Some(if let Some(preview) = &w.preview { document_context(&reference.id, &preview.core.doc) }
+                ctx = Some(if let Some(preview) = &w.versions.read(cx).preview { document_context(&reference.id, &preview.core.doc) }
                     else { document_context(&reference.id, &editor.read(cx).core.doc) });
             }
         }
@@ -174,7 +174,7 @@ impl Panel {
             for window in cx.windows().into_iter().filter_map(|w| w.downcast::<crate::app::Workspace>()) {
                 let Ok(w) = window.read(cx) else { continue };
                 if w.current.as_deref() == Some(reference.id.as_str()) && let Some(editor) = &w.editor {
-                    ctx = Some(if let Some(preview) = &w.preview { document_context(&reference.id, &preview.core.doc) }
+                    ctx = Some(if let Some(preview) = &w.versions.read(cx).preview { document_context(&reference.id, &preview.core.doc) }
                         else { document_context(&reference.id, &editor.read(cx).core.doc) });
                     break;
                 }
@@ -722,7 +722,8 @@ fn check_reference_state(phase: &str, cx: &mut App) -> Option<Task<()>> {
         "preview-a" => {
             handle.update(cx, |w, _, cx| {
                 let e = current_editor.read(cx);
-                w.preview = Some(crate::history::Preview { core: e.core.clone(), reading: e.read_only, name: "reference-qa".into() });
+                let preview = crate::history::Preview { core: e.core.clone(), reading: e.read_only, name: "reference-qa".into() };
+                w.versions.update(cx, |v, _| v.preview = Some(preview));
                 current_editor.update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc("Historical A", "OLDA")), cx));
                 cx.notify();
             }).unwrap();
@@ -768,7 +769,8 @@ fn check_reference_state(phase: &str, cx: &mut App) -> Option<Task<()>> {
                         let editor = w.editor.as_ref().unwrap().clone();
                         editor.update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc("Reference A", "PEERA")), cx));
                         let e = editor.read(cx);
-                        w.preview = Some(crate::history::Preview { core: e.core.clone(), reading: e.read_only, name: "peer-qa".into() });
+                        let preview = crate::history::Preview { core: e.core.clone(), reading: e.read_only, name: "peer-qa".into() };
+                        w.versions.update(cx, |v, _| v.preview = Some(preview));
                         editor.update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc("Historical A", "PEEROLD")), cx));
                         cx.notify();
                     }).unwrap();

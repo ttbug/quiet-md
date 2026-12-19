@@ -86,7 +86,7 @@ impl Workspace {
         rename.gesture = Some(RenameGesture { row: row.to_string(), was: old.title.trim().to_string(), history });
         if self.current.as_deref() == Some(id) && let Some(ed) = &self.editor { ed.update(cx, |e, cx| e.receive_file_title(title, cx)); }
         self.queue_tree_write(TreeWrite::Rename(rename), cx);
-        self.sort();
+        self.sort(cx);
     }
 
     /// The pending writes over rows listed from the library, which does not have them yet.
@@ -234,7 +234,7 @@ impl Workspace {
                 self.show_toast_kind(ToastKind::Error, &move_failed(&e), cx);
             }
         }
-        self.sort();
+        self.sort(cx);
         self.sync_sub_pages(cx);
     }
 
@@ -254,7 +254,7 @@ impl Workspace {
             (TreeWrite::Move(m), Ok(())) => {
                 self.tree_move_written(m, changes);
                 // Into another folder: the library takes over the writer, so paths are right from here on.
-                if let Some(entries) = entries { self.entries.set(self.store.adopt_written(key, n, writer, entries)); self.sort(); self.sync_sub_pages(cx); self.tops_moved(cx); }
+                if let Some(entries) = entries { self.entries.set(self.store.adopt_written(key, n, writer, entries)); self.sort(cx); self.sync_sub_pages(cx); self.tops_moved(cx); }
             }
             (TreeWrite::Move(m), Err(e)) => {
                 self.forget_file_change(m.history);
@@ -296,7 +296,7 @@ impl Workspace {
                     (None, Ok(())) => {}
                     (None, Err(e)) => self.show_toast_kind(ToastKind::Error, &name_not_followed(&e), cx),
                 }
-                self.sort();
+                self.sort(cx);
                 self.sync_sub_pages(cx);
             }
         }
@@ -349,7 +349,7 @@ impl Workspace {
             }
         }
         self.entries.set(self.store.list());
-        self.sort();
+        self.sort(cx);
         self.sync_sub_pages(cx);
         self.run_after_tree_writes(cx);
         cx.notify();

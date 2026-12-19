@@ -4,7 +4,7 @@ use crate::l10n::tr;
 
 pub struct Shortcuts { pub(crate) base: Vec<KeyBinding>, pub(crate) custom: BTreeMap<String, String> }
 impl Global for Shortcuts {}
-fn path() -> std::path::PathBuf { crate::store::Store::settings_dir().join("shortcuts.json") }
+fn path() -> std::path::PathBuf { fdl_core::app_settings::settings_dir().join("shortcuts.json") }
 /// The system-wide quick note hotkey unless the user picked another.
 pub const GLOBAL_DEFAULT: &str = "alt-space";
 pub fn global_key() -> String { saved("global").unwrap_or_else(|| GLOBAL_DEFAULT.into()) }

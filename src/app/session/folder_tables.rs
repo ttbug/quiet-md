@@ -17,9 +17,9 @@ impl Workspace {
 
     fn folder_table_ask(&mut self, _: &Entity<FolderTables>, ask: &FolderTableAsk, window: &mut Window, cx: &mut Context<Self>) {
         match ask {
-            FolderTableAsk::Views(f, j) => self.folder_page.masonry.set_table_views(f, j),
+            FolderTableAsk::Views(f, j) => self.folder_page.read(cx).masonry.set_table_views(f, j),
             FolderTableAsk::Ops { folder, state, ops } => self.folder_table_ops(folder, state, ops.clone(), window, cx),
-            FolderTableAsk::OpenPage { folder, path } => if let Some(id) = self.table_row_doc(folder, path) { self.open(&id, window, cx) },
+            FolderTableAsk::OpenPage { folder, path } => if let Some(id) = self.table_row_doc(folder, path, cx) { self.open(&id, window, cx) },
             FolderTableAsk::Toast(msg) => self.show_toast(msg, cx),
         }
     }
@@ -30,8 +30,8 @@ impl Workspace {
     }
 
     /// The document in folder page `folder` that is file `path`.
-    fn table_row_doc(&self, folder: &str, path: &Path) -> Option<String> {
-        self.level_entries(Some(folder)).iter().find(|e| self.store.file_path(&e.id).as_deref() == Some(path)).map(|e| e.id.clone())
+    fn table_row_doc(&self, folder: &str, path: &Path, cx: &App) -> Option<String> {
+        self.level_entries(Some(folder), cx).iter().find(|e| self.store.file_path(&e.id).as_deref() == Some(path)).map(|e| e.id.clone())
     }
 
     /// An Obsidian `.base`'s table (#498) on folder `dir`: its rows made, renamed and deleted as the
@@ -75,13 +75,13 @@ impl Workspace {
                     }
                 }
                 Change::Rename { file, title } => {
-                    let Some(id) = self.table_row_doc(folder, &file) else { continue };
+                    let Some(id) = self.table_row_doc(folder, &file, cx) else { continue };
                     self.rename_ahead(&id, &id, &title, cx);
                     self.settle_tree_writes(cx);
                     let to = self.store.file_path(&id).map(|p| file_name(&p)).unwrap_or_default();
                     state.update(cx, |s, _| s.folder_renamed(&file_name(&file), &to, &title));
                 }
-                Change::Trash { rec, file } => if let Some(id) = self.table_row_doc(folder, &file) {
+                Change::Trash { rec, file } => if let Some(id) = self.table_row_doc(folder, &file, cx) {
                     self.folder_tables.update(cx, |t, _| t.trash(folder, rec, id.clone()));
                     trash.push(id)
                 },
@@ -90,7 +90,7 @@ impl Workspace {
         }
         if !trash.is_empty() { self.delete_docs(&trash, window, cx); }
         self.entries.set(self.store.list());
-        self.sort();
+        self.sort(cx);
         state.update(cx, |s, _| s.folder_settled());
         cx.notify();
     }

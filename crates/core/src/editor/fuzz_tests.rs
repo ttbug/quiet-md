@@ -1606,6 +1606,16 @@ fn diff(a: &str, b: &str) -> String {
     format!("from line {}:\n--- expected\n{}\n--- actual\n{}", i + 1, near(&a), near(&b))
 }
 
+/// `new` is `old` with only the text of `ids` changed (the title's as `TITLE`).
+fn text_only(old: &Document, new: &Document, ids: &[BlockId]) -> Result<(), String> {
+    let mut texts: std::collections::HashMap<BlockId, RichText> = Default::default();
+    new.for_each_block(|b| if ids.contains(&b.id) { texts.insert(b.id, b.text.clone()); });
+    let mut was = old.clone();
+    if ids.contains(&TITLE) { was.title = new.title.clone() }
+    was.for_each_block_mut(|b| if let Some(t) = texts.get(&b.id) { b.text = t.clone() });
+    if was == *new { Ok(()) } else { Err(format!("more changed: {}", diff(&serialize(&was), &serialize(new)))) }
+}
+
 fn run(seed: u64, steps: usize) {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut c = Core::new(seed_doc(seed));
@@ -1618,6 +1628,10 @@ fn run(seed: u64, steps: usize) {
         let tail = log.iter().rev().take(12).rev().cloned().collect::<Vec<_>>().join("\n  ");
         panic!("seed {seed}, step {}: {e}\nlast steps:\n  {tail}\ndocument:\n{}", log.len(), serialize(&c.doc));
     };
+    // The documents of the last few steps, by generation: what `text_edits_since` claims is checked against them.
+    let mut seen: std::collections::VecDeque<(u64, Document)> = Default::default();
+    let mut slow: Option<crate::editor::core::SlowCopy> = None;
+    use crate::editor::core::Copying;
     for i in 0..steps {
         let (before, generation) = (c.doc.clone(), c.generation);
         log.push(step(&mut c, &mut rng, &mut vim, &mut base));
@@ -1627,6 +1641,29 @@ fn run(seed: u64, steps: usize) {
         }
         // Editor::changed, after every command.
         c.reveal_caret();
+        if seen.len() == 4 { seen.pop_front(); }
+        seen.push_back((generation, before));
+        for (g, old) in &seen {
+            if let Some(ids) = c.text_edits_since(*g) && let Err(e) = text_only(old, &c.doc, ids) {
+                fail(&log, &c, format!("text_edits_since({g}) says only {ids:?} changed their text, but {e}"));
+            }
+            // The autosave's copy (`Core::copy`), from an earlier one or the undo history, is the document to the byte.
+            if c.copy(&mut Some((*g, old.clone())), false).is_some_and(|copy| copy.make().as_ref() != Some(&c.doc)) {
+                fail(&log, &c, format!("copy from generation {g} is not the document"));
+            }
+        }
+        if c.copy(&mut None, true).and_then(|copy| copy.make()).as_ref() != Some(&c.doc) {
+            fail(&log, &c, "copy from the undo history is not the document".into());
+        }
+        // A copy made a block a step while the editing goes on (`copy_some`): once done, the document.
+        slow = match c.copy_some(slow.take().unwrap_or_else(|| c.start_copy()), std::time::Duration::ZERO) {
+            Copying::More(s) => Some(s),
+            Copying::Changed(_) => None,
+            Copying::Done(copy) => {
+                if copy.make().as_ref() != Some(&c.doc) { fail(&log, &c, "a copy made a slice at a time is not the document".into()); }
+                None
+            }
+        };
         if std::env::var("FDL_FUZZ_TRACE").is_ok() {
             eprintln!("step {i}: {}\n  after: sel {:?}\n{}", log[i], c.sel, serialize(&c.doc));
         }

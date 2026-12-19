@@ -6,7 +6,7 @@ use crate::design::rows::NARROW;
 use crate::l10n::{Lang, lang, tr, label, diagnostic};
 use crate::prefs::{typewriter, paragraph_focus, browsers, Preferences, prefs};
 use crate::{theme::{self, Theme}, themes, ui};
-use crate::design::{Button, ButtonSize, Field, FieldSize, MenuItem, MenuLabel, Popover, Segment, Segmented, menu};
+use crate::design::{Select, SelectEvent, SelectItem, SelectList, Button, ButtonSize, Field, FieldSize, MenuItem, MenuLabel, Popover, Segment, Segmented, menu};
 use crate::ui::{TitleBarExt, TipExt};
 use crate::input::{TextField, TextFieldEvent};
 use gpui::{prelude::FluentBuilder, *};
@@ -65,11 +65,8 @@ pub(crate) struct SettingsView {
     pub(crate) settings_scroll: ScrollHandle,
     /// 外观's theme dropdown while open: the theme its preview shows.
     pub(crate) theme_menu: Option<String>,
-    /// Where the theme dropdown's button was drawn last frame.
-    pub(crate) theme_anchor: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// 通用's language dropdown while open: the highlighted language.
     pub(crate) lang_menu: Option<Lang>,
-    pub(crate) lang_anchor: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// 通用's other dropdowns (快捷新建, 网页搜索, 打开链接) and 同步's ⋯: the open one, and where each
     /// button was drawn last frame.
     pub(crate) pref_menu: Option<PrefMenu>,
@@ -131,7 +128,7 @@ impl SettingsView {
         ];
         SettingsView {
             settings_page: Default::default(), settings_index: true, settings_phone: std::cell::Cell::new(false), settings_scroll: ScrollHandle::new(),
-            theme_menu: None, theme_anchor: Default::default(), lang_menu: None, lang_anchor: Default::default(),
+            theme_menu: None, lang_menu: None,
             pref_menu: None, pref_anchors: Default::default(), font_menu: None, font_anchors: Default::default(),
             settings_filter, quick_path_field, quick_name_field, sync_proxy_field, profile_name_field, avatar_crop: None,
             shortcut_recording: None, shortcut_strokes: vec![], shortcut_error: None,
@@ -172,11 +169,10 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Keys while a dropdown is open (the theme's, the language's, another): ↑ ↓, ↩ picks, Esc
-    /// closes it; true when used.
+    /// Keys while a ⋯ actions menu is open: ↑ ↓, ↩ picks, Esc closes it; true when used. The
+    /// dropdowns (`design::Select`) take their own on their trigger.
     pub(crate) fn menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        (self.theme_menu.is_some() && self.theme_menu_key(key, cx)) || (self.lang_menu.is_some() && self.lang_menu_key(key, cx))
-            || (self.pref_menu.is_some() && self.pref_menu_key(key, cx))
+        self.pref_menu.is_some() && self.pref_menu_key(key, cx)
     }
 
     pub(crate) fn set_pref(&mut self, f: impl FnOnce(&mut Preferences), cx: &mut Context<Self>) {
@@ -306,33 +302,54 @@ impl SettingsView {
         }).collect();
         drop(list);
         if phone(window) { return Some(crate::settings::phone_sheet("theme-menu", tr("文档主题", "Document theme").into(), false, sheet_rows("theme-menu-list", rows), |w, _, cx| { w.theme_menu = None; cx.notify(); }, window, cx)) }
-        let b = self.theme_anchor.get()?;
-        let anchor = self.theme_anchor.clone();
-        let menu = Popover::new("theme-menu")
-            .on_mouse_down_out(cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
-                // A press on the button itself: its click closes the menu.
-                if anchor.get().is_some_and(|b| b.contains(&ev.position)) { return }
-                w.theme_menu = None;
-                cx.notify();
-            }))
-            .child({ let h = crate::design::scroll::handle("theme-menu-list"); crate::design::scroll::make_room(div().id("theme-menu-list").w(px(220.)).max_h(px(302.)).overflow_y_scroll().track_scroll(&h).py(px(menu::PAD)).flex().flex_col(), "theme-menu-list", menu::PAD).children(rows).child(crate::design::scroll::bar("theme-menu-list", &h, crate::design::geo().menu_r)) });
-        Some(deferred({ let (pos, corner) = crate::design::hang(b, crate::design::Align::End, None); anchored().anchor(corner).position(pos) }.snap_to_window_with_margin(crate::design::menu::margin()).child(menu)).with_priority(2).into_any_element())
+        // the desktop's list is the `Select`'s (`theme_select`)
+        None
     }
 
-    /// A choice as a dropdown button, like 界面语言's: the picked label, a menu of the rest.
-    pub(crate) fn select<L: Into<SharedString>>(&self, id: &'static str, labels: Vec<L>, selected: usize, on: impl Fn(&mut SettingsView, usize, &mut Context<SettingsView>) + 'static, cx: &mut Context<Self>) -> Field {
+    /// 文档主题's dropdown (`design::Select`): every theme, a long list scrolling; the first open
+    /// loads the themes not loaded yet.
+    fn theme_select(&self, current: &str, name: String, open_id: String, cx: &mut Context<Self>) -> Select {
+        let list = themes::themes();
+        let ids: Vec<String> = list.iter().map(|t| t.id.clone()).collect();
+        let open = self.theme_menu.is_some();
+        // the rows only while open
+        let items = if open { list.iter().map(|t| SelectItem::new(format!("theme-opt-{}", t.id), t.name().to_string()).badge(badge(t).map(Into::into))).collect() } else { vec![] };
+        drop(list);
+        let (picked, lit) = (ids.iter().position(|id| id == current), self.theme_menu.as_ref().and_then(|m| ids.iter().position(|id| id == m)));
+        let me = cx.entity().downgrade();
+        Select::new("theme-picker", name, move |e, _, cx| { let _ = me.update(cx, |w, cx| {
+            match e {
+                SelectEvent::Open => {
+                    if !themes::all_loaded() { themes::load(&prefs().theme_id(), true, || cx.text_system().all_font_names()); }
+                    w.theme_menu = Some(open_id.clone())
+                }
+                SelectEvent::Close => w.theme_menu = None,
+                SelectEvent::Highlight(i) => if let Some(id) = ids.get(i) { w.theme_menu = Some(id.clone()) },
+                SelectEvent::Pick(i) => if let Some(id) = ids.get(i) { return apply_theme(w, id.clone(), cx) },
+            }
+            cx.notify();
+        }); })
+        .items(items).picked(picked).open(open).lit(lit).list_id("theme-menu").list(SelectList::Scroll { w: 220., max_h: 302., key: "theme-menu-list" }).sheet(self.settings_phone.get())
+    }
+
+    /// A choice as a dropdown (`design::Select`), like 界面语言's: the picked label, a menu of them all.
+    pub(crate) fn select<L: Into<SharedString>>(&self, id: &'static str, labels: Vec<L>, selected: usize, on: impl Fn(&mut SettingsView, usize, &mut Context<SettingsView>) + 'static, cx: &mut Context<Self>) -> Select {
         let labels: Vec<SharedString> = labels.into_iter().map(Into::into).collect();
-        let open = self.pref_menu.as_ref().is_some_and(|m| m.id == id);
-        let anchors = self.pref_anchors.clone();
+        let lit = self.pref_menu.as_ref().filter(|m| m.id == id && m.actions.is_none()).map(|m| m.focused);
+        let items = labels.iter().enumerate().map(|(i, l)| SelectItem::new(format!("{id}-opt-{i}"), crate::l10n::label(l))).collect();
+        let value = labels.get(selected).cloned().unwrap_or_default();
         let on: std::rc::Rc<dyn Fn(&mut SettingsView, usize, &mut Context<SettingsView>)> = std::rc::Rc::new(on);
-        popup_button(id, labels.get(selected).cloned().unwrap_or_default(), open)
-            .child(canvas(move |b, _, _| { anchors.borrow_mut().insert(id.into(), b); }, |_, _, _, _| {}).absolute().inset_0())
-            .relative()
-            .on_click(cx.listener(move |w, _, _, cx| {
-                w.lang_menu = None;
-                w.pref_menu = (!open).then(|| PrefMenu { id: id.into(), labels: labels.clone(), actions: None, selected, focused: selected, on: on.clone() });
-                cx.notify();
-            }))
+        let me = cx.entity().downgrade();
+        Select::new(id, value, move |e, _, cx| { let _ = me.update(cx, |w, cx| {
+            match e {
+                SelectEvent::Open => { w.lang_menu = None; w.pref_menu = Some(PrefMenu { id: id.into(), labels: labels.clone(), actions: None, selected, focused: selected, on: on.clone() }) }
+                SelectEvent::Close => w.pref_menu = None,
+                SelectEvent::Highlight(i) => if let Some(m) = &mut w.pref_menu { m.focused = i },
+                SelectEvent::Pick(i) => w.pick_pref(i, cx),
+            }
+            cx.notify();
+        }); })
+        .items(items).picked(Some(selected)).open(lit.is_some()).lit(lit).list_id("pref-menu").sheet(self.settings_phone.get())
     }
 
     pub(crate) fn render_pref_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -354,6 +371,8 @@ impl SettingsView {
             };
             return Some(crate::settings::phone_sheet("pref-menu", title, false, sheet_rows("pref-menu-list", rows), |w, _, cx| { w.pref_menu = None; cx.notify(); }, window, cx))
         }
+        // a choice's list is its `Select`'s; only a ⋯'s actions hang from here
+        m.actions?;
         let b = *self.pref_anchors.borrow().get(&m.id)?;
         let anchors = self.pref_anchors.clone();
         let id = m.id.clone();
@@ -634,6 +653,8 @@ impl SettingsView {
     /// Keys while a 通用 dropdown is open; true when used.
     pub(crate) fn pref_menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         let Some(m) = &mut self.pref_menu else { return false };
+        // a choice's keys are its `Select`'s (on its trigger)
+        if m.actions.is_none() { return false }
         match key {
             "escape" => self.pref_menu = None,
             "up" => m.focused = m.focused.saturating_sub(1),
@@ -660,47 +681,26 @@ impl SettingsView {
             let rows = rows.into_iter().map(|r| r.into_any_element()).collect();
             return Some(crate::settings::phone_sheet("lang-menu", tr("界面语言", "Interface language").into(), false, sheet_rows("lang-menu-list", rows), |w, _, cx| { w.lang_menu = None; cx.notify(); }, window, cx))
         }
-        let b = self.lang_anchor.get()?;
-        let anchor = self.lang_anchor.clone();
-        let menu = Popover::new("lang-menu").menu().w(px(crate::design::menu_w::SM))
-            .modal({ let me = cx.entity().downgrade(); move |_: &mut Window, cx: &mut App| { let _ = me.update(cx, |w, cx| { w.lang_menu = None; cx.notify(); }); } })
-            .on_mouse_down_out(cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
-                if anchor.get().is_some_and(|b| b.contains(&ev.position)) { return }
-                w.lang_menu = None;
-                cx.notify();
-            }))
-            .children(rows);
-        { let (pos, corner) = crate::design::hang(b, crate::design::Align::End, None); Some(deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu.fit(crate::design::room(pos, corner)))).with_priority(2).into_any_element()) }
+        // the desktop's list is the `Select`'s (`lang_select`)
+        None
     }
 
-    /// Keys while the language dropdown is open; true when used.
-    pub(crate) fn lang_menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        let at = self.lang_menu.map_or(0, |l| l as usize);
-        match key {
-            "escape" => self.lang_menu = None,
-            "up" => self.lang_menu = Some(Lang::ALL[at.saturating_sub(1)]),
-            "down" => self.lang_menu = Some(Lang::ALL[(at + 1).min(Lang::ALL.len() - 1)]),
-            "enter" | "space" => { self.pick_lang(Lang::ALL[at], cx); return true }
-            _ => return false,
-        }
-        cx.notify();
-        true
+    /// 界面语言's dropdown (`design::Select`), each language in its own name.
+    fn lang_select(&self, current: Lang, cx: &mut Context<Self>) -> Select {
+        let items = Lang::ALL.map(|l| SelectItem::new(format!("lang-opt-{}", l.code()), l.name())).into_iter().collect();
+        let me = cx.entity().downgrade();
+        Select::new("lang-picker", current.name(), move |e, _, cx| { let _ = me.update(cx, |w, cx| {
+            match e {
+                SelectEvent::Open => { w.pref_menu = None; w.lang_menu = Some(current) }
+                SelectEvent::Close => w.lang_menu = None,
+                SelectEvent::Highlight(i) => w.lang_menu = Some(Lang::ALL[i]),
+                SelectEvent::Pick(i) => w.pick_lang(Lang::ALL[i], cx),
+            }
+            cx.notify();
+        }); })
+        .items(items).picked(Some(current as usize)).open(self.lang_menu.is_some()).lit(self.lang_menu.map(|l| l as usize)).list_id("lang-menu").sheet(self.settings_phone.get())
     }
 
-    /// Keys while the theme dropdown is open; true when used.
-    pub(crate) fn theme_menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        let ids: Vec<String> = themes::themes().iter().map(|t| t.id.clone()).collect();
-        let at = self.theme_menu.as_ref().and_then(|p| ids.iter().position(|id| id == p)).unwrap_or(0);
-        match key {
-            "escape" => self.theme_menu = None,
-            "up" => self.theme_menu = Some(ids[at.saturating_sub(1)].clone()),
-            "down" => self.theme_menu = Some(ids[(at + 1).min(ids.len().saturating_sub(1))].clone()),
-            "enter" | "space" => { apply_theme(self, ids[at].clone(), cx); return true }
-            _ => return false,
-        }
-        cx.notify();
-        true
-    }
 }
 
 impl SettingsView {
@@ -859,14 +859,7 @@ impl SettingsView {
             .child(group("group-profile", Some(tr("你的资料", "Profile")), self.profile_rows(cx)))
             // On the web a visit always opens on its folder's page and has no files opened alone.
             .child(group("group-general", Some(tr("基本", "Basics")), [
-                Some(row(tr("界面语言", "Interface language"), None, {
-                    let anchor = self.lang_anchor.clone();
-                    let current = p.lang();
-                    popup_button("lang-picker", current.name(), self.lang_menu.is_some())
-                        .child(canvas(move |b, _, _| anchor.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
-                        .relative()
-                        .on_click(cx.listener(move |w, _, _, cx| { w.pref_menu = None; w.lang_menu = if w.lang_menu.is_some() { None } else { Some(current) }; cx.notify(); }))
-                }).into_any_element()),
+                Some(row(tr("界面语言", "Interface language"), None, self.lang_select(p.lang(), cx)).into_any_element()),
                 (!cfg!(target_family = "wasm")).then(|| row(tr("启动时打开", "On launch"), desc(tr("上次阅读的文档，或文档文件夹。", "The document read last, or the documents folder.")),
                     segmented("pref-start", &[tr("上次文档", "Last document"), tr("文档文件夹", "Documents folder")], p.start_folder as usize,
                         |w, i, cx| w.set_pref(|p| p.start_folder = i == 1, cx), cx)).into_any_element()),
@@ -1056,17 +1049,7 @@ impl SettingsView {
             None => tr("内置主题", "Built in").into(),
         };
         let (edit_id, dup_id, rm_id, open_id) = (sel_id.clone(), sel_id.clone(), sel_id.clone(), sel_id);
-        let anchor = self.theme_anchor.clone();
-        let picker = popup_button("theme-picker", sel_name, self.theme_menu.is_some())
-            .child(canvas(move |b, _, _| anchor.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
-            .relative()
-            .on_click(cx.listener(move |w, _, _, cx| {
-                if w.theme_menu.is_none() && !themes::all_loaded() {
-                    themes::load(&prefs().theme_id(), true, || cx.text_system().all_font_names());
-                }
-                w.theme_menu = if w.theme_menu.is_some() { None } else { Some(open_id.clone()) };
-                cx.notify();
-            }));
+        let picker = self.theme_select(&current, sel_name, open_id, cx);
         // One group, top to bottom: the choice, how it looks, its stylesheet.
         // The preview is a page of the theme on a quiet band, like a sheet on a desk.
         // The page itself, the group's last row: no frame around it.

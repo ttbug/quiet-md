@@ -206,9 +206,14 @@ pub struct Editor {
     pub(super) item_keys: Vec<u64>,
     /// Everything `item_keys` was built from, hashed (`sync_items`).
     pub(super) items_key: Option<u64>,
+    /// `item_keys` before the rows' editor-state nonces, and the generation and seed they were
+    /// listed at: typing then hashes only the rows it typed in (`sync_items`).
+    pub(super) items_base: (Option<(u64, u64)>, Vec<u64>),
     /// Scroll request applied once this frame's layout is known.
     pub(super) reveal: Option<(super::render::Reveal, u8)>,
     pub(super) frame: super::render::Frame,
+    /// The blocks holding more than words (`render::Rich`), for `plain_since`.
+    pub(super) rich: super::render::Rich,
     /// Wrapped rows per hard line of code blocks (last frame).
     pub(super) code_rows: HashMap<BlockId, Vec<usize>>,
     /// Slash / "+" menu list (keyboard selection is kept in view).
@@ -338,6 +343,10 @@ pub struct Editor {
     pub(super) cat_generation: Option<u64>,
     /// The outline's measured width, and the generation and UI font it was measured for.
     pub(super) cat_width: (Option<(u64, &'static str)>, f32),
+    /// Each outline label's semibold width as last measured, by label and size, for the UI font in
+    /// `.0`: an edit measures only the labels it changed (shaping every heading of a long
+    /// document took most of a keystroke).
+    pub(super) cat_text_w: (&'static str, rustc_hash::FxHashMap<(SharedString, u32), f32>),
     /// The outline row with a formula under the pointer: its rich label takes the hover colour.
     pub(super) cat_hover: Option<BlockId>,
     /// A heading being dragged in the outline (#582), and the rows as last drawn.
@@ -431,6 +440,9 @@ pub struct Editor {
     pub history_drawer: bool,
     /// Blocks this snapshot added or rewrote, tinted while 显示改动 is on.
     pub diff_marks: Option<std::collections::HashMap<BlockId, fdl_core::changes::Change>>,
+    /// Fills an embedding app puts behind blocks (`set_block_fills`), drawn where 显示改动's are
+    /// and ahead of them; none by default, which leaves the page as it was.
+    pub(super) block_fills: std::collections::HashMap<BlockId, Hsla>,
     /// Cloud sync's conflict bars over this document (`conflict_bar`), which show the other
     /// side, and where each sits as last placed (`cloud_place`).
     pub cloud_bars: Vec<crate::editor::conflict_bar::Bar>,
@@ -461,6 +473,22 @@ impl EventEmitter<EditorEvent> for Editor {}
 pub struct CloudPlace { pub key: Option<(u64, u64)>, pub at: rustc_hash::FxHashMap<BlockId, Vec<(usize, bool)>>, pub head: Vec<usize>, pub bars: u64, pub stale: rustc_hash::FxHashSet<usize> }
 
 impl Editor {
+    /// A fill behind each of these blocks, for an app that embeds the editor to mark blocks its own
+    /// way (who last changed each, say): set the whole map each time, an empty one clears them.
+    /// They sit where 版本历史's 显示改动 tints do and win over them; blocks the document no longer
+    /// has are ignored. Only the paint changes: no layout, no edit, no undo step.
+    // Nothing in Quiet calls these: they are for apps that build the editor in as a library.
+    #[allow(dead_code)]
+    pub fn set_block_fills(&mut self, fills: std::collections::HashMap<BlockId, Hsla>, cx: &mut Context<Self>) {
+        if fills == self.block_fills { return }
+        self.block_fills = fills;
+        cx.notify();
+    }
+
+    /// The fills `set_block_fills` gave.
+    #[allow(dead_code)]
+    pub fn block_fills(&self) -> &std::collections::HashMap<BlockId, Hsla> { &self.block_fills }
+
     /// New conflict bars for this document (none: they all go).
     pub fn set_cloud_bars(&mut self, bars: Vec<crate::editor::conflict_bar::Bar>, cx: &mut Context<Self>) {
         if bars == self.cloud_bars { return }
@@ -653,6 +681,8 @@ impl Editor {
             items: vec![],
             item_keys: vec![],
             items_key: None,
+            items_base: (None, vec![]),
+            rich: Default::default(),
             reveal: None,
             frame: Default::default(),
             code_rows: HashMap::new(),
@@ -728,6 +758,7 @@ impl Editor {
             tocs: Default::default(),
             cat_generation: None,
             cat_width: (None, 0.),
+            cat_text_w: Default::default(),
             cat_hover: None,
             cat_drag: None,
             cat_rows: vec![],
@@ -772,6 +803,7 @@ impl Editor {
             locked: false,
             history_drawer: false,
             diff_marks: None,
+            block_fills: Default::default(),
             cloud_bars: vec![],
             cloud_open: Default::default(),
             cloud_place: Default::default(),
