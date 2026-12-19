@@ -735,8 +735,9 @@ impl Workspace {
                     crate::update::check_if_stale(cx); crate::usage::opened(); crate::cloud::Cloud::focused(cx); cx.notify();
                 }
                 else if !this.store.file_task_busy() { this.cancel_card_drag(cx); this.end_folder_drag(true, cx); this.cancel_shortcut_recording(cx); if !this.tree_writes_pending() {
-                    // (a computer's window comes back to the cell being edited, which its blur keeps; a phone's app may not come back)
-                    if cfg!(any(target_os = "ios", target_os = "android")) { this.flush(cx); } else { this.flush_in_use(cx); }
+                    // (a computer's window comes back to the cell being edited, which its blur keeps, and writes it
+                    // off the main thread, no key to wait for: a 1M-character page held it 54–83 ms; a phone's app may not come back)
+                    if cfg!(any(target_os = "ios", target_os = "android")) { this.flush(cx); } else { this.autosave_copying(true, cx); }
                 } }
             }),
             // Last resort (the system logging out): ⌘Q and the close button
@@ -3289,7 +3290,7 @@ impl Workspace {
             .children(folder_drag_overlay)
             .when(self.file_history.busy || self.store.file_task_busy(), |d| d.child(deferred(div().id("file-history-pending").absolute().inset_0().occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())).with_priority(20)))
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())).with_priority(crate::design::layer::TOAST)))
             .children(card_drag_overlay)
             .children(create_menu)
             .children(crumb_menu)

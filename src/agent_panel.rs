@@ -164,7 +164,7 @@ pub fn attached_bar(window: &Window) -> Option<AnyElement> {
     let (vw, vh) = (window.viewport_size().width, window.viewport_size().height);
     let bar = deferred(anchored().anchor(Anchor::BottomLeft).position(point(px(0.), vh - px(12.))).position_mode(AnchoredPositionMode::Window)
         .child(div().w(vw).flex().justify_center().child(div().relative().child(bar_view(OPEN.with(|o| o.get()), &items, "Claude", act))
-            .child(canvas(|b, _, _| BAR_AT.with(|at| at.set(Some(b))), |_, _, _, _| ()).absolute().inset_0())))).with_priority(15);
+            .child(canvas(|b, _, _| BAR_AT.with(|at| at.set(Some(b))), |_, _, _, _| ()).absolute().inset_0())))).with_priority(crate::design::layer::AGENT);
     Some(div().child(watch).child(bar).into_any_element())
 }
 

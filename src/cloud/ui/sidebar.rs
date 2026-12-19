@@ -94,7 +94,7 @@ pub fn pop_in(window: &Window, cx: &mut App) -> Option<AnyElement> {
     let f = s.folders.iter().find(|f| f.key == key && matches!(f.state, SyncState::Attention(_)))?.clone();
     let quota = s.usage.map(|u| u.quota);
     let pop = explain(&f, quota, &act::on()).occlude().on_mouse_down_out(|_, window, cx| { Cloud::set_pop(None, cx); window.refresh(); });
-    Some(deferred(anchored().position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(pop)).with_priority(2).into_any_element())
+    Some(deferred(anchored().position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(pop)).with_priority(crate::design::layer::MENU).into_any_element())
 }
 
 /// The mark beside top-level folder `key`'s name in the sidebar of window `at`.

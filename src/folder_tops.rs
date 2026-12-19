@@ -130,7 +130,7 @@ pub(crate) fn menu(m: Menu, on_move: impl Fn(&MouseMoveEvent, &mut Window, &mut 
     // the rule above 从侧栏移除, none under the menu's last row when it isn't there (a phone's synced folder)
     menu = menu.when(rule && !held, |m| m.child(MenuSeparator::new()));
     menu = menu.when(!held, |menu| menu.child(row("rr-remove", "x", tr("从侧栏移除", "Remove from sidebar")).on_click(ask(to, Act::Remove(key.clone(), name.clone())))));
-    deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu.fit(crate::design::room(pos, corner)))).with_priority(2).into_any_element()
+    deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu.fit(crate::design::room(pos, corner)))).with_priority(crate::design::layer::MENU).into_any_element()
 }
 
 /// The sidebar with no top-level folder open: a way to open one (a new one is made in the open

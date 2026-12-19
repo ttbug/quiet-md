@@ -95,7 +95,12 @@ impl Editor {
     /// A view for every 数据库 block of the page; views of blocks that are gone are dropped.
     pub(super) fn sync_tables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // a build without 数据库: no view ever opens its file; the block stays a placeholder
-        if !self.same_blocks_since(self.datatables.blocks.0) {
+        // kept while no 数据库 block is among the blocks changed, added or gone, nor moved
+        let listed = &self.datatables.blocks.1;
+        let kept = self.datatables.blocks.0.and_then(|g| self.core.changes_since(g)).is_some_and(|c| !c.shape
+            || !c.gone.iter().chain(&c.ids).chain(&c.moved).any(|id| listed.iter().any(|b| b.0 == *id))
+            && !c.ids.iter().any(|id| self.core.block(*id).is_some_and(|b| matches!(b.kind, BlockKind::DataTable(_)))));
+        if !kept {
             let mut blocks: Vec<(BlockId, TableRef)> = vec![];
             self.core.doc.for_each_block(|b| if let BlockKind::DataTable(t) = &b.kind { blocks.push((b.id, t.clone())) });
             self.datatables.blocks.1 = blocks;

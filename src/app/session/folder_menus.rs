@@ -112,7 +112,7 @@ impl Workspace {
             return out;
         }
         let place = |pos: Point<Pixels>, corner: Anchor, menu: crate::design::Popover| {
-            deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu.fit(crate::design::room(pos, corner)))).with_priority(2).into_any_element()
+            deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu.fit(crate::design::room(pos, corner)))).with_priority(crate::design::layer::MENU).into_any_element()
         };
         if self.folder_page.read(cx).view_menu && let Some(b) = self.folder_page.read(cx).anchor("page-view") {
             let (pos, corner) = crate::design::hang(b, crate::design::Align::End, None);

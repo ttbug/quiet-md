@@ -2026,7 +2026,7 @@ impl Editor {
             .child(close)
             .child(pill);
         let _ = window;
-        Some(deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(layer)).with_priority(10).into_any_element())
+        Some(deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(layer)).with_priority(crate::design::layer::VIEWER).into_any_element())
     }
 
     // ---- toast

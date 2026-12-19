@@ -108,7 +108,7 @@ impl FolderPage {
                     .on_click(ask(to, SortAct::FolderSort(folder.to_string(), Some(SortSpec { field: spec.field, dir })))));
             }
         }
-        Some(deferred(crate::design::beside(span, crate::design::menu::SUB_GAP, false).child(sub)).with_priority(2).into_any_element())
+        Some(deferred(crate::design::beside(span, crate::design::menu::SUB_GAP, false).child(sub)).with_priority(crate::design::layer::MENU).into_any_element())
     }
 
     /// The rows of a phone's sheet for `folder`'s own sort: what `sort_sub` lists. A pick shows

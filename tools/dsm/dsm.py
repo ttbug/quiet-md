@@ -61,8 +61,8 @@ EXCEPTIONS = {
 }
 # Numbers that must stay under a ceiling, whatever the baseline.
 # Fail at or above, whatever the baseline: the propagation cost; `impl Workspace` outside the window's
-# own files and a `过渡` left behind, held at none.
-CEILINGS = {'propagation_cost': 20, 'workspace_impls_in_features': 1, 'transitional': 1}
+# own files, a `过渡` left behind and a paint priority outside design::layer, held at none.
+CEILINGS = {'propagation_cost': 20, 'workspace_impls_in_features': 1, 'transitional': 1, 'raw_priorities': 1}
 
 def test_only(root):
     """Files that are `#[cfg(test)] mod x;` of their parent: tests, not the architecture."""
@@ -191,6 +191,10 @@ def measure():
     # A step of a refactor that leaves the code in between says so (`// 过渡: …`, what it waits for);
     # none may stay behind: counted, and held at none.
     marks = sum(open(os.path.join(dp, f), errors='ignore').read().count('过渡:') for top in ('src', 'crates') for dp, _, fs in os.walk(os.path.join(ROOT, top)) if '/target' not in dp for f in fs if f.endswith('.rs'))
+    # An overlay's paint order is a step of design::layer's ladder, named there: a priority written
+    # anywhere else (a number, a variable) is counted, and held at none.
+    pri = re.compile(r'\bwith_priority\(\s*(?!(?:crate::|super::)?(?:design::)?layer::)')
+    raw = sum(len(pri.findall(strip(open(os.path.join(dp, f), errors='ignore').read()))) for dp, _, fs in os.walk(os.path.join(ROOT, 'src')) for f in fs if f.endswith('.rs') and os.path.join(dp, f) != os.path.join(ROOT, 'src/design/layer.rs'))
     return {
         'modules': len(nodes), 'module_edges': len(edges), 'layer_edges': sum(pairs.values()), 'violations': sum(up.values()),
         'largest_cycle_app': cyc('app/'), 'largest_cycle_core': cyc('core/'),
@@ -200,7 +204,7 @@ def measure():
         'workspace_outside_shell': len(outside),
         'workspace_impls': sum(blocks.values()), 'workspace_impl_files': sum(1 for v in blocks.values() if v),
         'workspace_impls_in_features': sum(v for f, v in blocks.items() if not shell_file(f)),
-        'transitional': marks,
+        'transitional': marks, 'raw_priorities': raw,
     }, pairs, up, edges, blocks
 
 RATCHET = ('violations', 'largest_cycle_app', 'largest_cycle_core', 'shell_used_by', 'workspace_outside_shell', 'workspace_impls', 'workspace_impl_files', 'workspace_impls_in_features', 'transitional')

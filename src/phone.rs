@@ -509,7 +509,7 @@ impl Phone {
         Some(deferred(anchored().position(point(px(0.), px(0.))).child(
             div().id("phone-held").relative().w(vp.width).h(vp.height).pt(px(top + 16.)).pb(px(bottom + 16.)).px(px(16.)).flex().flex_col().justify_center().gap(px(12.)).opacity(ease(t))
                 .child(div().id("phone-held-scrim").absolute().inset_0().bg(black().opacity(0.28)).occlude().on_mouse_down(MouseButton::Left, shut))
-                .children(follow).child(preview).child(menu))).with_priority(2).into_any_element())
+                .children(follow).child(preview).child(menu))).with_priority(crate::design::layer::MENU).into_any_element())
     }
 }
 

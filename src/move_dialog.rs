@@ -216,6 +216,6 @@ impl Render for MoveDialog {
                 .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(MoveAsk::Close)))
                 .child(dialog),
         )
-        .with_priority(3)
+        .with_priority(crate::design::layer::DIALOG)
     }
 }

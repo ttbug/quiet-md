@@ -77,7 +77,7 @@ pub(crate) fn batch_menu(n: usize, pos: Point<Pixels>, corner: Anchor, to: &OnBa
         .child(item("bm-bottom", "move-bottom", crate::l10n::tr("移到最后", "Move to Bottom")).on_click(ask(to, BatchAct::ToEnd(true))))
         .child(item("bm-delete", "bin", crate::l10n::text("删除")).on_click(ask(to, BatchAct::Delete)));
     deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu.fit(crate::design::room(pos, corner))))
-        .with_priority(2)
+        .with_priority(crate::design::layer::MENU)
         .into_any_element()
 }
 
@@ -183,7 +183,7 @@ pub(crate) fn doc_menu(m: DocMenu, copy: Vec<MenuItem>, lock: MenuItem, sub_boun
     let room = crate::design::room(origin, corner);
     let mut out = vec![
         deferred(anchored().anchor(corner).position(origin).snap_to_window_with_margin(crate::design::menu::margin()).child(menu.fit(room).scroll(scroll)))
-            .with_priority(2)
+            .with_priority(crate::design::layer::MENU)
             .into_any_element(),
     ];
     if m.sub {
@@ -206,7 +206,7 @@ pub(crate) fn doc_menu(m: DocMenu, copy: Vec<MenuItem>, lock: MenuItem, sub_boun
                         .child(crate::docmenu::sub_item("rm-md", "Markdown").on_click(ask(to, DocAct::Markdown))),
                 ),
             )
-            .with_priority(2)
+            .with_priority(crate::design::layer::MENU)
             .into_any_element(),
         ); }
     } else {

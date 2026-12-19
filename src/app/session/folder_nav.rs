@@ -186,7 +186,7 @@ impl Workspace {
         let (ws, id) = (cx.entity().downgrade(), m.id.clone());
         let to: crate::folders::row_menu::OnRow = Rc::new(move |a, window, cx| { let _ = ws.update(cx, |w, cx| w.folder_row_act(&id, a, window, cx)); });
         let menu = folder_menu(info, sort, copy, lock, self.sort_sub_shut(sub.clone(), cx), &to);
-        let mut out = vec![deferred(anchored().anchor(m.corner).position(m.pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu)).with_priority(2).into_any_element()];
+        let mut out = vec![deferred(anchored().anchor(m.corner).position(m.pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu)).with_priority(crate::design::layer::MENU).into_any_element()];
         out.extend(self.folder_sort_sub(&m.id, m.sub, sub, cx));
         out
     }
@@ -247,7 +247,7 @@ impl Workspace {
                     match &target { Some(t) => { w.open(t, window, cx); } None => w.show_view(View::Default, cx) }
                     cx.notify();
                 }))));
-        Some(deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu)).with_priority(3).into_any_element())
+        Some(deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu)).with_priority(crate::design::layer::DIALOG).into_any_element())
     }
 
     /// Where a path's top-level folder crumb goes: its own page when it has one, else the default page.

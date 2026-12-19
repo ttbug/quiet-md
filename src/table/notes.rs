@@ -745,7 +745,7 @@ pub(crate) fn ask(v: &TableView, window: &mut Window, cx: &Context<TableView>) -
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .title(label(if a.fields.is_empty() { "删除记录" } else { "删除字段/列" }))
                 .description(body)
-                .footer(buttons)))).with_priority(7).into_any_element())
+                .footer(buttons)))).with_priority(crate::design::layer::PAGE_ASK).into_any_element())
 }
 
 #[cfg(test)]

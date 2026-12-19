@@ -498,12 +498,16 @@ pub fn start(window: &mut Window, cx: &mut App) {
             }
             if cmd == "bench" {
                 let (n, step) = rest.trim().split_once(' ').unwrap_or((rest.trim(), "noop"));
-                let (scmd, srest) = step.split_once(' ').unwrap_or((step, ""));
+                let scmd = step.split(' ').next().unwrap_or(step);
                 let mut samples = vec![];
+                let mut cpu = vec![];
+                // `a ; b`: the slowest of a step's parts (each key draws its own frame)
+                let mut part_cpu = vec![];
                 for _ in 0..n.parse().unwrap_or(20) {
                     // the step, then (its effects and observers through, as
                     // after a real event) the frame
                     let t0 = Instant::now();
+                    let c0 = thread_cpu_ms();
                     let _ = handle.update(cx, |root, window, cx| {
                         BENCHING.store(true, std::sync::atomic::Ordering::Relaxed);
                         // `switch`: the next document of the folder the one in front is in (a document switch).
@@ -516,11 +520,20 @@ pub fn start(window: &mut Window, cx: &mut App) {
                                 if let Some(next) = docs.get(at).cloned() { w.open(&next, window, cx); }
                             });
                         } else {
-                            run(scmd, srest, window, cx);
+                            // `a ; b`: several steps timed as one (a selection, then the key that acts on it)
+                            let mut worst = 0f64;
+                            for part in step.split(" ; ") {
+                                let (c, r) = part.trim().split_once(' ').unwrap_or((part.trim(), ""));
+                                let c1 = thread_cpu_ms();
+                                run(c, r, window, cx);
+                                worst = worst.max(thread_cpu_ms() - c1);
+                            }
+                            part_cpu.push(worst);
                         }
                         BENCHING.store(false, std::sync::atomic::Ordering::Relaxed);
                     });
                     let t1 = Instant::now();
+                    cpu.push(thread_cpu_ms() - c0);
                     let _ = handle.update(cx, |_, window, cx| {
                         RENDER_NS.store(0, std::sync::atomic::Ordering::Relaxed);
                         window.draw(cx).clear(cx);
@@ -538,13 +551,22 @@ pub fn start(window: &mut Window, cx: &mut App) {
                 let mean = samples.iter().map(|s| s.1).sum::<f64>() / samples.len().max(1) as f64;
                 let drops = samples.iter().filter(|s| s.1 > 1000. / 60.).count();
                 let drops120 = samples.iter().filter(|s| s.1 > 1000. / 120.).count();
+                cpu.sort_by(f64::total_cmp);
+                let cq = |q: f64| cpu.get(((cpu.len() as f64 - 1.) * q).round() as usize).copied().unwrap_or(0.);
+                part_cpu.sort_by(f64::total_cmp);
+                let parts = if step.contains(" ; ") {
+                    let pq = |q: f64| part_cpu.get(((part_cpu.len() as f64 - 1.) * q).round() as usize).copied().unwrap_or(0.);
+                    format!("; its slowest part's [p50 {:.2} p95 {:.2} max {:.2}] ms", pq(0.5), pq(0.95), pq(1.))
+                } else { String::new() };
                 eprintln!(
-                    "bench {step:?} x{}: frame mean {mean:.2} drops {drops} over 8.3 {drops120}: step [{}] frame [{}] editor render [{}] ms",
+                    "bench {step:?} x{}: frame mean {mean:.2} drops {drops} over 8.3 {drops120}: step [{}] frame [{}] editor render [{}] ms; the step's main-thread cpu [p50 {:.2} p95 {:.2} max {:.2}] ms{parts}",
                     samples.len(),
                     stat(|s| s.0),
                     stat(|s| s.1),
-                    stat(|s| s.2)
+                    stat(|s| s.2),
+                    cq(0.5), cq(0.95), cq(1.)
                 );
+                flush_frames();
                 continue;
             }
             if frames_on() && matches!(cmd, "click" | "dclick" | "key") { *STEP.lock().unwrap() = Some((format!("{cmd} {}", rest.trim()), Instant::now())); }
@@ -1223,4 +1245,16 @@ fn capture(window: &mut Window, cx: &mut App, path: &str) -> anyhow::Result<()> 
 #[cfg(not(target_os = "macos"))]
 fn grab(_: &Window) -> anyhow::Result<(usize, usize, Vec<u8>)> {
     anyhow::bail!("capture is only implemented on macOS")
+}
+
+/// This thread's CPU time (`bench`: a step's own work, apart from the waits around it).
+fn thread_cpu_ms() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        // <time.h>: CLOCK_THREAD_CPUTIME_ID is 16 there
+        unsafe extern "C" { fn clock_gettime(clock: u32, t: *mut [i64; 2]) -> i32; }
+        let mut t = [0i64; 2];
+        if unsafe { clock_gettime(16, &mut t) } == 0 { return t[0] as f64 * 1e3 + t[1] as f64 / 1e6 }
+    }
+    0.
 }

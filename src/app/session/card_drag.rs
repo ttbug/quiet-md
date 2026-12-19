@@ -176,7 +176,7 @@ impl Workspace {
                 .shadow(crate::design::shadow::toast()).rounded(px(10.))
                 .map(|d| match face { Some(f) => d.child(f), None => d.child(lines) }))
             .children(self.render_doc_drop(true, window));
-        Some(deferred(layer).with_priority(5).into_any_element())
+        Some(deferred(layer).with_priority(crate::design::layer::PAGE).into_any_element())
     }
 }
 

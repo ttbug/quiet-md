@@ -689,7 +689,7 @@ impl Render for MenuHost {
             .child(row("delta", cx).on_hover(shut(cx)));
         let sub = self.sub.then(|| painted_row("charlie")).flatten().map(|r| deferred(beside_row(r, false).child(
             Popover::new("contract-sub").menu().submenu().w(px(super::menu_w::SM)).child(row("xray", cx)).child(row("yankee", cx)),
-        )).with_priority(2));
+        )).with_priority(crate::design::layer::MENU));
         div().size_full().child(button).child(div().absolute().top(px(60.)).left(px(self.left)).child(menu)).children(sub)
     }
 }

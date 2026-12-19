@@ -128,7 +128,7 @@ pub(crate) fn resize_edges(window: &Window) -> Vec<Deferred> {
             ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
         };
         deferred(div().id(("window-resize", i)).absolute().left(b.left()).top(b.top()).w(b.size.width).h(b.size.height).occlude().cursor(cursor)
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| { cx.stop_propagation(); window.start_window_resize(edge); })).with_priority(30)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| { cx.stop_propagation(); window.start_window_resize(edge); })).with_priority(crate::design::layer::EDGE)
     }).collect()
 }
 

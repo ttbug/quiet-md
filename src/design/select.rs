@@ -170,6 +170,6 @@ impl Select {
         // `anchored` moves by whole points from where it is laid out, halves away from there: laid
         // out at the window's corner, as a list drawn at the window's root is, not at the trigger
         div().absolute().left(-b.origin.x).top(-b.origin.y)
-            .child(deferred(place.child(div().track_focus(focus).on_key_down(keys).child(list))).with_priority(2)).into_any_element()
+            .child(deferred(place.child(div().track_focus(focus).on_key_down(keys).child(list))).with_priority(crate::design::layer::MENU)).into_any_element()
     }
 }

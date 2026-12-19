@@ -594,7 +594,7 @@ impl SearchDialog {
                 .child(modal)
                 .children(menu),
         )
-        .with_priority(3)
+        .with_priority(crate::design::layer::DIALOG)
         .into_any_element()
     }
 
@@ -654,6 +654,6 @@ impl SearchDialog {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().flex_none().px(px(16.)).py(px(8.)).flex().items_center().child(field).child(cancel))
             .child(list);
-        deferred(anchored().position(point(px(0.), px(0.))).child(page)).with_priority(3).into_any_element()
+        deferred(anchored().position(point(px(0.), px(0.))).child(page)).with_priority(crate::design::layer::DIALOG).into_any_element()
     }
 }

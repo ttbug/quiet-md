@@ -113,7 +113,7 @@ impl Workspace {
             crate::design::scrim().id("confirm-mask")
                 .on_mouse_down(MouseButton::Left, cx.listener(|w, _, _, cx| { cx.stop_propagation(); w.dismiss_confirm(cx); }))
                 .child(sheet),
-        ).with_priority(3).into_any_element()
+        ).with_priority(crate::design::layer::DIALOG).into_any_element()
     }
 
     pub(crate) fn render_confirm(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -451,7 +451,7 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(dialog),
             )
-            .with_priority(3)
+            .with_priority(crate::design::layer::DIALOG)
             .into_any_element(),
         )
     }

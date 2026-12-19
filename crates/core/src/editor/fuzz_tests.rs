@@ -138,6 +138,7 @@ fn tables(doc: &Document) -> Vec<BlockId> {
 /// One editing command; returns its name for the failure report. `vim` lasts the run
 /// (its register and `.`), as the view's does.
 fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut Core) -> String {
+    c.extra.clear();
     if rng.chance(70) {
         random_selection(c, rng);
     }
@@ -152,7 +153,7 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(35) {
+    match rng.below(36) {
         0..=2 => {
             let s = *rng.pick(TEXTS);
             c.insert_text(s);
@@ -412,6 +413,22 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
             c.markdown_inline_shortcut();
             if rng.chance(30) { c.unpair_backspace(); }
             format!("typed_with_options({s:?}, {:?})", c.typing)
+        }
+        35 => {
+            let body: Vec<_> = us.iter().filter(|u| u.text && u.scope.is_none()).map(|u| u.id).collect();
+            c.cell_sel = None;
+            for _ in 0..3 {
+                let id = *rng.pick(&body);
+                c.add_caret(Pos::new(id, offset_in(c, id, rng)));
+            }
+            if rng.chance(50) { c.add_next_occurrence(); c.add_next_occurrence(); }
+            match rng.below(4) {
+                0 => c.multi_delete(prev_grapheme),
+                1 => c.multi_delete(next_word),
+                2 => c.apply_marks(|m| m.bold = true),
+                _ => c.multi_insert(rng.pick(TEXTS), true),
+            }
+            "multi-cursor".into()
         }
         _ => {
             c.trailing_line();
@@ -1484,6 +1501,13 @@ pub(super) fn check(c: &Core) -> Result<(), String> {
     check_blocks(&c.doc.blocks, None, &mut HashSet::new())?;
     check_comments(&c.doc)?;
     let us = c.units();
+    if !c.extra.is_empty() {
+        let mut normalized = c.clone();
+        normalized.set_selections(c.selections());
+        if normalized.selections() != c.selections() {
+            return Err(format!("invalid or overlapping selections {:?}", c.selections()))
+        }
+    }
     if let Some(bs) = c.block_sel {
         // Block mode: the text selection is not shown; its ends are.
         for id in [bs.anchor, bs.head] {
@@ -1616,6 +1640,46 @@ fn text_only(old: &Document, new: &Document, ids: &[BlockId]) -> Result<(), Stri
     if was == *new { Ok(()) } else { Err(format!("more changed: {}", diff(&serialize(&was), &serialize(new)))) }
 }
 
+/// Whether `c` (`Core::changes_since`) tells all that changed from `old` to `new`.
+fn told(old: &Document, new: &Document, c: &crate::editor::core::Changes) -> Result<(), String> {
+    if !c.shape { return text_only(old, new, &c.ids) }
+    // a block as itself: what it holds by id only
+    fn own(b: &Block) -> String {
+        let stub = |c: &Block| { let mut s = Block::text(""); s.id = c.id; s };
+        let mut o = b.clone();
+        o.children = b.children.iter().map(stub).collect();
+        if let BlockKind::Table(t) = &mut o.kind { t.rows.iter_mut().flatten().for_each(|cell| cell.blocks = cell.blocks.iter().map(stub).collect()) }
+        format!("{o:?}")
+    }
+    let (mut was, mut before, mut after) = (std::collections::HashMap::new(), vec![], vec![]);
+    old.for_each_block(|b| { was.insert(b.id, own(b)); before.push(b.id) });
+    let mut err = None;
+    new.for_each_block(|b| {
+        after.push(b.id);
+        if c.ids.contains(&b.id) { return }
+        match was.get(&b.id) {
+            Some(o) if *o == own(b) => {}
+            Some(o) => { err.get_or_insert(format!("{:?} changed: {o} → {}", b.id, own(b))); }
+            None => { err.get_or_insert(format!("{:?} was added", b.id)); }
+        }
+    });
+    if let Some(e) = err { return Err(e) }
+    let now: std::collections::HashSet<BlockId> = after.iter().copied().collect();
+    if let Some(id) = before.iter().find(|id| !now.contains(id) && !c.gone.contains(id)) { return Err(format!("{id:?} is gone")) }
+    if old.title != new.title && !c.ids.contains(&TITLE) { return Err("the title changed".into()) }
+    if (&old.icon, &old.cover, &old.props, &old.comments) != (&new.icon, &new.cover, &new.props, &new.comments) { return Err("more than the blocks changed".into()) }
+    let told = |id: &BlockId| c.ids.contains(id) || c.gone.contains(id) || c.moved.contains(id);
+    let heading = |d: &Document| { let mut h = vec![]; d.for_each_block(|b| if matches!(b.kind, BlockKind::Heading { .. }) && (c.ids.contains(&b.id) || c.gone.contains(&b.id)) { h.push(b.id) }); h };
+    if !c.headings && (!heading(old).is_empty() || !heading(new).is_empty()) { return Err("a heading changed".into()) }
+    let headings = |d: &Document| { let mut h = vec![]; d.for_each_block(|b| if matches!(b.kind, BlockKind::Heading { .. }) { h.push(b.id) }); h };
+    if !c.headings && headings(old) != headings(new) { return Err("the headings are in another order".into()) }
+    if let Some(id) = c.moved.iter().find(|id| !was.contains_key(id) || !now.contains(id)) { return Err(format!("{id:?} moved, but it wasn't there before and after")) }
+    let a: Vec<_> = before.iter().filter(|id| now.contains(id) && !told(id)).collect();
+    let b: Vec<_> = after.iter().filter(|id| !told(id)).collect();
+    if a != b { return Err("blocks moved".into()) }
+    Ok(())
+}
+
 fn run(seed: u64, steps: usize) {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut c = Core::new(seed_doc(seed));
@@ -1634,18 +1698,39 @@ fn run(seed: u64, steps: usize) {
     use crate::editor::core::Copying;
     for i in 0..steps {
         let (before, generation) = (c.doc.clone(), c.generation);
+        let normal = c.is_normal().then(|| c.doc.blocks.clone());
         log.push(step(&mut c, &mut rng, &mut vim, &mut base));
+        if let Some(was) = normal && !c.is_normal() {
+            let tops = |bs: &[Block]| bs.iter().map(|b| format!("{:?} {:?} [{}]", b.id, b.kind, b.children.len())).collect::<Vec<_>>().join("\n  ");
+            fail(&log, &c, format!("the page was left with an empty container (`normalize`):\n  {}\nafter\n  {}", tops(&was), tops(&c.doc.blocks)));
+        }
         // The editor caches per-frame work against `generation`.
         if c.generation == generation && c.doc != before {
             fail(&log, &c, "the document changed without bumping `generation`".into());
         }
         // Editor::changed, after every command.
         c.reveal_caret();
+        {
+            let (all, near) = (c.units(), c.units_near(c.sel.head.block));
+            let at = near.first().and_then(|f| all.iter().position(|u| u == f));
+            if at.is_none_or(|at| all.get(at..at + near.len()) != Some(&near[..])) {
+                fail(&log, &c, format!("units_near({:?}) {near:?} is not of the units {all:?}", c.sel.head.block));
+            }
+        }
+        if c.block_sel_ids() != c.block_sel_ids_listed() {
+            fail(&log, &c, format!("block_sel_ids {:?}, but the blocks in order say {:?}", c.block_sel_ids(), c.block_sel_ids_listed()));
+        }
+        if c.block_sel.is_none() && c.cell_sel.is_none() && c.selected_blocks() != c.selected_blocks_listed() {
+            fail(&log, &c, format!("selected_blocks {:?}, but the units say {:?}", c.selected_blocks(), c.selected_blocks_listed()));
+        }
         if seen.len() == 4 { seen.pop_front(); }
         seen.push_back((generation, before));
         for (g, old) in &seen {
             if let Some(ids) = c.text_edits_since(*g) && let Err(e) = text_only(old, &c.doc, ids) {
                 fail(&log, &c, format!("text_edits_since({g}) says only {ids:?} changed their text, but {e}"));
+            }
+            if let Some(ch) = c.changes_since(*g) && let Err(e) = told(old, &c.doc, &ch) {
+                fail(&log, &c, format!("changes_since({g}) says {ch:?}, but {e}"));
             }
             // The autosave's copy (`Core::copy`), from an earlier one or the undo history, is the document to the byte.
             if c.copy(&mut Some((*g, old.clone())), false).is_some_and(|copy| copy.make().as_ref() != Some(&c.doc)) {

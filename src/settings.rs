@@ -621,7 +621,7 @@ pub(crate) fn phone_sheet<V: 'static>(id: &'static str, title: SharedString, tal
         div().id(id).relative().w(px(vw)).h(px(vh))
             .child(div().id(SharedString::from(format!("{id}-scrim"))).absolute().inset_0().bg(crate::design::color::overlay()).opacity(dim).occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(move |w, _, window, cx| { cx.stop_propagation(); crate::phone::sheet_closed(id); close(w, window, cx) })))
-            .child(panel))).with_priority(2).into_any_element()
+            .child(panel))).with_priority(crate::design::layer::MENU).into_any_element()
 }
 
 #[cfg(test)]

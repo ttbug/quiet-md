@@ -101,7 +101,7 @@ impl Render for AssetsPage {
             .child(head)
             .child(div().flex_1().min_h_0().relative().flex().flex_col().child(list).child(crate::design::scroll::bar("ap-list", &p.scroll, 0.)))
             .child(foot);
-        deferred(scrim().id("assets-page-mask").on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(Ask::Close))).child(modal)).with_priority(3)
+        deferred(scrim().id("assets-page-mask").on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(Ask::Close))).child(modal)).with_priority(crate::design::layer::DIALOG)
     }
 }
 

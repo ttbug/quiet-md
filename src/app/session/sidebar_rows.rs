@@ -309,6 +309,6 @@ impl Workspace {
                     .bg(Theme::sidebar_drop_slot()).text_size(px(11.)).text_color(Theme::sidebar_text()).font_weight(FontWeight::MEDIUM)
                     .opacity(a).child(inside.to_string()))));
         }
-        Some(deferred(layer.children(self.render_doc_drop(true, window))).with_priority(5).into_any_element())
+        Some(deferred(layer.children(self.render_doc_drop(true, window))).with_priority(crate::design::layer::PAGE).into_any_element())
     }
 }

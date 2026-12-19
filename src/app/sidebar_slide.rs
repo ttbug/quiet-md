@@ -207,7 +207,7 @@ impl Workspace {
                     .on_mouse_up(MouseButton::Left, cx.listener(move |ws, _, _, cx| end(ws, cx)))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(move |ws, _, _, cx| end(ws, cx))),
             )
-            .with_priority(4)
+            .with_priority(crate::design::layer::LIFT)
             .into_any_element(),
         )
     }

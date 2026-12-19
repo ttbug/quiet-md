@@ -19,7 +19,8 @@ use crate::design::Pointer;
 /// Per-frame render context shared by all blocks.
 pub(super) struct R<'a> {
     pub ed: &'a Editor,
-    pub units: Rc<Vec<Unit>>,
+    /// The page's units, listed the first time a row asks (only a selection's rows do).
+    pub units: Rc<std::cell::OnceCell<Vec<Unit>>>,
     /// Equation numbers before each block that has equations.
     pub eqnos: Rc<HashMap<BlockId, u32>>,
     pub focused: bool,
@@ -39,7 +40,7 @@ pub(super) struct R<'a> {
 pub(super) struct Frame {
     /// `core.generation` that `units` / `eqnos` were computed at.
     generation: Option<u64>,
-    units: Rc<Vec<Unit>>,
+    units: Rc<std::cell::OnceCell<Vec<Unit>>>,
     pub eqnos: Rc<HashMap<BlockId, u32>>,
     selected: Rc<HashSet<BlockId>>,
     /// The block selection `selected` was computed for.
@@ -53,6 +54,111 @@ pub(super) struct Frame {
 #[derive(Default)]
 pub(super) struct Rich { at: Option<u64>, ids: rustc_hash::FxHashSet<BlockId>, typed: u64 }
 
+fn row_key(seed: u64, gap: f32, depth: usize, b: &Block, orders: &rustc_hash::FxHashMap<BlockId, String>) -> u64 {
+    let mut h = FxHasher::default();
+    seed.hash(&mut h);
+    gap.to_bits().hash(&mut h);
+    depth.hash(&mut h);
+    hash_block(b, orders, &mut h);
+    h.finish()
+}
+
+/// The rows of `list` (at `path`) and of the children with rows of their own, with their keys.
+#[allow(clippy::too_many_arguments)]
+fn rows(list: &[Block], orders: &rustc_hash::FxHashMap<BlockId, String>, path: &mut Vec<usize>, lead: f32, seed: u64, items: &mut Vec<Item>, keys: &mut Vec<u64>) {
+    for (n, (ix, gap)) in visible_with_gaps(list, TOP).into_iter().enumerate() {
+        // A nested column starts 8px below its parent (`children_of`).
+        let gap = gap + if n == 0 { lead } else { 0. };
+        path.push(ix);
+        items.push(Item::Block { path: path.clone(), gap });
+        keys.push(row_key(seed, gap, path.len(), &list[ix], orders));
+        if flattens(&list[ix]) {
+            rows(&list[ix].children, orders, path, 8., seed, items, keys);
+        }
+        path.pop();
+    }
+}
+
+/// The rows after `c` (a change of the page's shape, the headings as they were) from the last ones
+/// (`items`, their keys `base`, listed for the top-level blocks `tops`): those of the top-level
+/// blocks it touched and of the first shown after them listed again, the others kept, their paths
+/// moved along (a million characters' ~27,000 rows took ~3 ms to list again at each Enter): the rows
+/// from `.0` to `.1` replaced by as many as from `.0` to `.2`. None, and nothing changed, when that
+/// can't be told.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn splice_rows(core: &core::Core, items: &mut Vec<Item>, base: &mut Vec<u64>, tops: &mut Vec<BlockId>, c: &core::Changes, orders: &rustc_hash::FxHashMap<BlockId, String>, seed: u64, head: u64, links: u64) -> Option<(usize, usize, usize)> {
+    let blocks = &core.doc.blocks;
+    let (n, w) = (blocks.len(), tops.len());
+    if items.len() != base.len() || items.len() < 2 { return None }
+    let told: rustc_hash::FxHashSet<BlockId> = c.ids.iter().chain(&c.moved).copied().filter(|id| *id != TITLE).collect();
+    let gone: rustc_hash::FxHashSet<BlockId> = c.gone.iter().copied().collect();
+    // the top-level blocks touched, where they were and where they are (looked up, not walked to: a
+    // walk over the page's blocks took a millisecond or more, its memory cold)
+    let (mut p, mut was_end, mut end) = (usize::MAX, 0, 0);
+    for (i, id) in tops.iter().enumerate() {
+        if told.contains(id) || gone.contains(id) { p = p.min(i); was_end = i + 1 }
+    }
+    for id in &told {
+        let Some(core::Seg::Child(i)) = core.path(*id).and_then(|p| p.first().copied()) else { continue };
+        p = p.min(i);
+        end = end.max(i + 1);
+    }
+    if p == usize::MAX { return None }
+    // before `p` and the last `same` as they were
+    let same = (n - end.max(p)).min(w - was_end.max(p));
+    let q = n - same;
+    let delta = n as isize - w as isize;
+    // whether the blocks from `p` on are under a folded heading: the headings before, back to one
+    // of the first level
+    let mut hide: Option<u8> = None;
+    let mut stop = u8::MAX;
+    for b in blocks[..p].iter().rev() {
+        if let BlockKind::Heading { level, .. } = b.kind && level < stop {
+            if b.folded { hide = Some(level) }
+            stop = level;
+            if stop <= 1 { break }
+        }
+    }
+    let rows_from = |ix: usize| 1 + items[1..items.len() - 1].partition_point(|i| matches!(i, Item::Block { path, .. } if path[0] < ix));
+    let ia = rows_from(p);
+    let mut prev = items[1..ia].iter().rev().find_map(|i| match i { Item::Block { path, .. } if path.len() == 1 => Some(margins(&blocks[path[0]], TOP).1), _ => None });
+    let (mut new, mut keys) = (vec![], vec![]);
+    let mut ix = p;
+    while ix < n {
+        let b = &blocks[ix];
+        ix += 1;
+        if let Some(level) = hide {
+            match b.kind {
+                BlockKind::Heading { level: l, .. } if l <= level => hide = None,
+                _ => continue,
+            }
+        }
+        if let BlockKind::Heading { level, .. } = b.kind && b.folded { hide = Some(level) }
+        let (mt, mb) = margins(b, TOP);
+        let gap = prev.map(|p| p.max(mt)).unwrap_or(0.);
+        prev = Some(mb);
+        new.push(Item::Block { path: vec![ix - 1], gap });
+        keys.push(row_key(seed, gap, 1, b, orders));
+        if flattens(b) { rows(&b.children, orders, &mut vec![ix - 1], 8., seed, &mut new, &mut keys) }
+        // through the first shown after the blocks touched, whose margin above may have changed
+        if ix > q { break }
+    }
+    let was = (ix as isize - delta) as usize;
+    let ib = rows_from(was);
+    let after = items.split_off(ib);
+    items.truncate(ia);
+    let made = new.len();
+    items.extend(new);
+    let from = items.len();
+    items.extend(after);
+    if delta != 0 { items[from..].iter_mut().for_each(|i| if let Item::Block { path, .. } = i { path[0] = (path[0] as isize + delta) as usize }) }
+    base[0] = head;
+    *base.last_mut().unwrap() = links;
+    base.splice(ia..ib, keys);
+    tops.splice(p..was, blocks[p..ix].iter().map(|b| b.id));
+    Some((ia, ib, ia + made))
+}
+
 fn rich_words(t: &RichText) -> bool {
     t.runs.iter().any(|r| r.marks.inline.is_some() || r.marks.link.is_some() || !r.marks.comments.is_empty())
 }
@@ -62,16 +168,21 @@ fn rich_block(b: &Block) -> bool {
 }
 
 impl Editor {
-    /// Brings `rich` up to this generation: after typing, only the blocks typed in are looked at.
+    /// Brings `rich` up to this generation: after typing or Enter, only the blocks changed are looked at.
     fn sync_rich(&mut self) {
         let now = self.core.generation;
         if self.rich.at == Some(now) { return }
-        match self.rich.at.and_then(|g| self.core.text_edits_since(g)).map(<[BlockId]>::to_vec) {
-            Some(ids) => for id in ids {
-                let is = if id == TITLE { rich_words(&self.core.doc.title) } else { self.core.block(id).is_some_and(rich_block) };
-                if is || self.rich.ids.contains(&id) { self.rich.typed = now }
-                if is { self.rich.ids.insert(id); } else { self.rich.ids.remove(&id); }
-            },
+        match self.rich.at.and_then(|g| self.core.changes_since(g)) {
+            Some(c) => {
+                for id in c.ids {
+                    let is = if id == TITLE { rich_words(&self.core.doc.title) } else { self.core.block(id).is_some_and(rich_block) };
+                    if is || self.rich.ids.contains(&id) { self.rich.typed = now }
+                    if is { self.rich.ids.insert(id); } else { self.rich.ids.remove(&id); }
+                }
+                for id in c.gone { if self.rich.ids.remove(&id) { self.rich.typed = now } }
+                // what is worked out from them follows the page's order
+                if c.moved.iter().any(|id| self.rich.ids.contains(id)) { self.rich.typed = now }
+            }
             None => {
                 let mut ids = std::mem::take(&mut self.rich.ids);
                 ids.clear();
@@ -83,12 +194,12 @@ impl Editor {
         self.rich.at = Some(now);
     }
 
-    /// Since generation `since`, only plain words were typed: text in blocks holding nothing else
-    /// read from them (`Rich`), so what was worked out then from the document's links, comments,
-    /// formulas and `[TOC]` lines still holds. False for `None`.
+    /// Since generation `since`, only blocks holding nothing read from them (`Rich`) changed, were
+    /// added or went (plain words typed, Enter in a paragraph), so what was worked out then from the
+    /// document's links, comments, formulas and `[TOC]` lines still holds. False for `None`.
     pub(super) fn plain_since(&mut self, since: Option<u64>) -> bool {
         self.sync_rich();
-        since.is_some_and(|g| self.rich.typed <= g && self.core.text_edits_since(g).is_some())
+        since.is_some_and(|g| self.rich.typed <= g && self.core.changes_since(g).is_some())
     }
 
     /// Since generation `since`, only text changed: the blocks, their order and kinds are as they were.
@@ -342,6 +453,9 @@ pub(crate) fn equation_numbers(doc: &crate::model::Document) -> HashMap<BlockId,
 }
 
 impl R<'_> {
+    /// `units`, listed now if no row asked yet this frame.
+    pub fn units(&self) -> &[Unit] { self.units.get_or_init(|| self.ed.core.units()) }
+
     fn text_el(&self, id: BlockId, text: &RichText, mut spec: TextSpec, align: Align, placeholder: Option<SharedString>) -> RichTextElement {
         let core = &self.ed.core;
         let bm = core.in_block_mode() || self.ghost;
@@ -349,7 +463,10 @@ impl R<'_> {
         spec.link_underline = !bm && self.focused && sel.head.block == id;
         // Vim's Visual covers the character under the caret, and the caret stays shown in it.
         let visual = !bm && self.ed.vim_in_visual();
-        let selection = if bm { None } else if visual { self.ed.vim_visual_range_in(id, &self.units) } else if sel.is_collapsed() { None } else { core.range_in(id, &self.units) };
+        let selection = if bm { None } else if visual { self.ed.vim_visual_range_in(id, self.units()) } else if sel.is_collapsed() { None }
+            // within one block: no need of the page's units (listing them took a frame ~3 ms in a million characters)
+            else if sel.anchor.block == sel.head.block { (sel.head.block == id).then(|| { let (s, e) = core.ordered(); s.offset..e.offset }) }
+            else { core.range_in(id, self.units()) };
         let caret_here = !bm && core.cell_sel.is_none() && sel.head.block == id && (sel.is_collapsed() || visual);
         RichTextElement {
             id,
@@ -360,6 +477,13 @@ impl R<'_> {
             placeholder_color: None,
             placeholder_dx: 0.,
             selection,
+            secondary_ends: self.ed.multi_ends.iter().filter(|p| p.block == id).map(|p| p.offset).collect(),
+            secondary: if bm || core.extra.is_empty() || !self.ed.multi_allowed() { Vec::new() } else {
+                core.extra.iter().filter_map(|s| {
+                    if s.is_collapsed() && !(self.focused && self.ed.caret_visible) { return None }
+                    core.selection_range(*s, id, self.units()).filter(|r| !r.is_empty() || s.is_collapsed())
+                }).collect()
+            },
             caret: caret_here.then_some(sel.head.offset),
             caret_row_end: caret_here && self.ed.caret_row_end == Some((id, sel.head.offset)),
             marked: self.ed.marked.as_ref().filter(|(b, _)| *b == id && !self.ghost).map(|(_, r)| r.clone()),
@@ -369,7 +493,7 @@ impl R<'_> {
             line_select: visual && self.ed.vim.is_visual_line(),
             highlight: None,
             found: if self.ghost { vec![] } else { self.ed.find_hits(id) },
-            kept: if self.ghost { vec![] } else { self.ed.attached_in(id, &self.units) },
+            kept: if self.ghost || self.ed.attached.is_empty() { vec![] } else { self.ed.attached_in(id, self.units()) },
             spelling: if self.ghost { vec![] } else { self.ed.spell_marks(id, text) },
             comments: if self.ghost { vec![] } else { self.ed.comment_runs(id, text) },
             eq_counter: self.eqnos.get(&id).copied().unwrap_or(0),
@@ -584,7 +708,7 @@ impl R<'_> {
             && !b.kind.is_container()
             && !self.ed.core.in_block_mode()
             && !self.ed.core.sel.is_collapsed()
-            && self.ed.core.atomic_selected(b.id, &self.units);
+            && self.ed.core.atomic_selected_by(b.id, || self.units());
         let atomic_caret = !self.ghost
             && !b.kind.has_text()
             && !b.kind.is_container()
@@ -1351,20 +1475,14 @@ impl Editor {
         (self.core.generation, seed, keys[0], links, &nonces).hash(&mut fh);
         let frame_key = fh.finish();
         if self.items_key == Some(frame_key) {
+            self.settle_cat_items(None);
             return;
         }
         let forced = self.items_key.is_none();
         self.items_key = Some(frame_key);
-        fn row_key(seed: u64, gap: f32, depth: usize, b: &Block, orders: &rustc_hash::FxHashMap<BlockId, String>) -> u64 {
-            let mut h = FxHasher::default();
-            seed.hash(&mut h);
-            gap.to_bits().hash(&mut h);
-            depth.hash(&mut h);
-            hash_block(b, orders, &mut h);
-            h.finish()
-        }
         // Only text typed since the rows were last listed (`Core::text_edits_since`): the same
         // rows, and only those holding the blocks typed in hash again.
+        let mut spliced = None;
         let typed = self.items_base.0.filter(|(_, s)| *s == seed && !forced).and_then(|(g, _)| self.core.text_edits_since(g)).map(<[BlockId]>::to_vec);
         if let Some(ids) = typed {
             items = std::mem::take(&mut self.items);
@@ -1377,26 +1495,21 @@ impl Editor {
                 if let Some(b) = row_block(&self.core.doc.blocks, path) { base[ix] = row_key(seed, *gap, path.len(), b, &self.heading_orders) }
             }
             keys = base;
+        } else if let Some(c) = self.items_base.0.filter(|(_, s)| *s == seed && !forced).and_then(|(g, _)| self.core.changes_since(g)).filter(|c| !c.headings)
+            && let Some(at) = splice_rows(&self.core, &mut self.items, &mut self.items_base.1, &mut self.items_tops, &c, &self.heading_orders, seed, keys[0], links)
+        {
+            spliced = Some(at);
+            // a block split, pasted, deleted or moved, the headings as they were: the rows around it
+            items = std::mem::take(&mut self.items);
+            keys = std::mem::take(&mut self.items_base.1);
         } else {
-            self.heading_orders = core::heading_orders(&self.core.doc.blocks);
-            let orders = &self.heading_orders;
-            #[allow(clippy::too_many_arguments)]
-            fn rows(list: &[Block], orders: &rustc_hash::FxHashMap<BlockId, String>, path: &mut Vec<usize>, lead: f32, seed: u64, items: &mut Vec<Item>, keys: &mut Vec<u64>) {
-                for (n, (ix, gap)) in visible_with_gaps(list, TOP).into_iter().enumerate() {
-                    // A nested column starts 8px below its parent (`children_of`).
-                    let gap = gap + if n == 0 { lead } else { 0. };
-                    path.push(ix);
-                    items.push(Item::Block { path: path.clone(), gap });
-                    keys.push(row_key(seed, gap, path.len(), &list[ix], orders));
-                    if flattens(&list[ix]) {
-                        rows(&list[ix].children, orders, path, 8., seed, items, keys);
-                    }
-                    path.pop();
-                }
-            }
-            rows(&self.core.doc.blocks, orders, &mut vec![], 0., seed, &mut items, &mut keys);
+            // the headings' numbers stay while no heading changed, came or went
+            let headings = forced || self.items_base.0.and_then(|(g, _)| self.core.changes_since(g)).is_none_or(|c| c.headings);
+            if headings { self.heading_orders = core::heading_orders(&self.core.doc.blocks) }
+            rows(&self.core.doc.blocks, &self.heading_orders, &mut vec![], 0., seed, &mut items, &mut keys);
             items.push(Item::Below);
             keys.push(links);
+            self.items_tops = self.core.doc.blocks.iter().map(|b| b.id).collect();
         }
         self.items_base = (Some((self.core.generation, seed)), keys.clone());
         for (id, nonce) in nonces {
@@ -1433,6 +1546,7 @@ impl Editor {
         }
         self.items = items;
         self.item_keys = keys;
+        self.settle_cat_items(spliced);
     }
 
     /// 外观 › 标题 隐藏 (#558) leaves the title out while it has text and the caret is elsewhere.
@@ -2028,7 +2142,7 @@ impl Editor {
         let generation = self.core.generation;
         // Typing keeps the units (the blocks are the same), and the formula numbers unless a formula's block was typed in.
         let same = self.same_blocks_since(self.frame.generation);
-        let units = if same { self.frame.units.clone() } else { Rc::new(self.core.units()) };
+        let units = if same { self.frame.units.clone() } else { Rc::default() };
         let eqnos = if self.plain_since(self.frame.generation) { self.frame.eqnos.clone() } else { Rc::new(equation_numbers(&self.core.doc)) };
         // Walking a long document for the selected blocks costs ~10ms
         // (1M chars): only when the selection or the blocks changed.
@@ -2275,6 +2389,7 @@ impl Editor {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|ed, ev: &MouseUpEvent, window, cx| {
+                    if ed.finish_multi() { return cx.notify() }
                     ed.end_resize(cx);
                     ed.end_crop_drag(cx);
                     ed.end_col_drag(window, cx);
@@ -2298,7 +2413,10 @@ impl Editor {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
                     // a link to a page: a tab behind, as a browser's middle click
-                    .on_mouse_up(MouseButton::Middle, cx.listener(|e, ev: &MouseUpEvent, _, cx| e.middle_click(ev.position, cx)))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::middle_down))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(|e, ev: &MouseUpEvent, _, cx| {
+                        if e.finish_multi() { cx.notify(); } else { e.middle_click(ev.position, cx); }
+                    }))
                     // Off the page (the sidebar, the 评论 pane, out of the window): no move
                     // reaches the editor, so the handle would stay where the pointer last was.
                     .on_hover(cx.listener(|ed, on: &bool, window, cx| if !*on { ed.hover_left(window.mouse_position(), cx) }))
@@ -2345,6 +2463,7 @@ impl Render for Editor {
 
 impl Editor {
     fn render_whole(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if !self.core.extra.is_empty() && !self.multi_allowed() { self.core.extra.clear(); }
         let t0 = web_time::Instant::now();
         // A board open over the whole window covers the note: only the board
         // renders (the note would otherwise be laid out again on every frame
@@ -2588,7 +2707,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
             && !b.kind.is_container()
             && !self.ed.core.in_block_mode()
             && !self.ed.core.sel.is_collapsed()
-            && self.ed.core.atomic_selected(b.id, &self.units);
+            && self.ed.core.atomic_selected_by(b.id, || self.units());
         let atomic_caret = !self.ghost
             && !b.kind.has_text()
             && !b.kind.is_container()
@@ -3196,5 +3315,83 @@ mod rtl_tests {
         let mut callout = Block::new(BlockKind::Callout { emoji: "💡".into(), bg: None, border: None, text_color: None, md: None }, RichText::default());
         callout.children.push(en);
         assert!(!block_rtl(&callout));
+    }
+}
+
+#[cfg(test)]
+mod splice_tests {
+    use super::{Item, TOP, rows, splice_rows};
+    use crate::model::*;
+    use fdl_core::editor::core::{Core, Pos, Selection};
+
+    fn listed(c: &Core, orders: &rustc_hash::FxHashMap<BlockId, String>) -> (Vec<Item>, Vec<u64>) {
+        let (mut items, mut keys) = (vec![Item::Header], vec![1]);
+        rows(&c.doc.blocks, orders, &mut vec![], 0., 7, &mut items, &mut keys);
+        items.push(Item::Below);
+        keys.push(2);
+        (items, keys)
+    }
+
+    fn same(a: &[Item], b: &[Item]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| match (a, b) {
+            (Item::Block { path: p, gap: g }, Item::Block { path: q, gap: h }) => p == q && g == h,
+            (Item::Header, Item::Header) | (Item::Below, Item::Below) => true,
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn rows_spliced_after_an_edit_are_the_rows_listed_again() {
+        let _ = TOP;
+        let one = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/crates/core/tests/fixtures/all-blocks.xml")).unwrap();
+        let body = one.split_once("</title>").map_or(one.as_str(), |(_, b)| b);
+        let page = format!("<title>t</title>{body}<h2 folded=\"true\">折叠</h2><p>藏</p><ul><li>一<ul><li>二</li></ul></li></ul><h2>再</h2>{body}");
+        let mut spliced = 0;
+        for seed in 0..std::env::var("FDL_FUZZ_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40u64) {
+            let mut c = Core::new(fdl_core::docxml::parse(&page).unwrap());
+            let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = |n: usize| { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng % n.max(1) as u64) as usize };
+            let orders = fdl_core::editor::core::heading_orders(&c.doc.blocks).into_iter().collect::<rustc_hash::FxHashMap<_, _>>();
+            let (mut items, mut base) = listed(&c, &orders);
+            let mut tops: Vec<BlockId> = c.doc.blocks.iter().map(|b| b.id).collect();
+            for step in 0..60 {
+                let g = c.generation;
+                let us: Vec<BlockId> = c.units().iter().filter(|u| u.text && u.id != fdl_core::editor::core::TITLE).map(|u| u.id).collect();
+                let at = |i: usize, c: &Core| {
+                    let t = c.text_of(us[i]).map(|t| t.text.clone()).unwrap_or_default();
+                    let mut o = t.len() / 2;
+                    while !t.is_char_boundary(o) { o -= 1 }
+                    Pos::new(us[i], o)
+                };
+                let (a, b) = (next(us.len()), next(us.len()));
+                c.sel = Selection { anchor: at(a, &c), head: at(a, &c) };
+                match next(11) {
+                    9 => c.toggle_fold(us[a]),
+                    10 => { c.sel = Selection { anchor: at(a, &c), head: at(b, &c) }; c.delete_selection() }
+                    0 => c.enter(),
+                    1 => c.paste_markdown("一\n\n- 二\n- 三\n\n四"),
+                    2 => { c.sel = Selection { anchor: at(a, &c), head: at(b, &c) }; c.backspace() }
+                    3 => c.move_block(us[a], us[b], next(2) == 0),
+                    4 => c.indent(),
+                    5 => c.outdent(),
+                    6 => { c.undo(); }
+                    7 => { c.redo(); }
+                    _ => c.insert_text("x"),
+                }
+                c.fix_selection();
+                let orders = fdl_core::editor::core::heading_orders(&c.doc.blocks).into_iter().collect::<rustc_hash::FxHashMap<_, _>>();
+                let want = listed(&c, &orders);
+                if let Some(ch) = c.changes_since(g).filter(|ch| ch.shape && !ch.headings)
+                    && splice_rows(&c, &mut items, &mut base, &mut tops, &ch, &orders, 7, 1, 2).is_some()
+                {
+                    spliced += 1;
+                    assert!(same(&items, &want.0) && base == want.1, "seed {seed}, step {step}: the rows spliced after {ch:?} aren't the rows");
+                    assert_eq!(tops, c.doc.blocks.iter().map(|b| b.id).collect::<Vec<_>>(), "seed {seed}, step {step}: tops");
+                }
+                (items, base) = want;
+                tops = c.doc.blocks.iter().map(|b| b.id).collect();
+            }
+        }
+        assert!(spliced > 200, "only {spliced} edits spliced");
     }
 }

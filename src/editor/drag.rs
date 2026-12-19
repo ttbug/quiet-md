@@ -338,6 +338,7 @@ impl Editor {
 
     /// A press on a block handle: the drag starts once the pointer moves.
     pub(super) fn press_handle(&mut self, id: BlockId, at: Point<Pixels>) {
+        self.core.extra.clear();
         if matches!(self.core.kind_of(id), None | Some(BlockKind::Grid | BlockKind::Column { .. })) {
             return;
         }
@@ -993,7 +994,7 @@ impl Editor {
         }
         // The card keeps the pointer where it grabbed the handle.
         let card = d.at - d.grab - o;
-        Some(deferred(layer.child(self.drag_ghost(d, cx)?.left(card.x).top(card.y)).children(line)).with_priority(4).into_any_element())
+        Some(deferred(layer.child(self.drag_ghost(d, cx)?.left(card.x).top(card.y)).children(line)).with_priority(crate::design::layer::LIFT).into_any_element())
     }
 
     /// How far the top and the bottom of block `id` (with any rows under it)
@@ -1019,7 +1020,7 @@ impl Editor {
         }
         let r = R {
             ed: self,
-            units: Rc::new(vec![]),
+            units: Rc::new(std::cell::OnceCell::from(vec![])),
             eqnos: self.frame.eqnos.clone(),
             focused: false,
             selected: Rc::new(HashSet::new()),

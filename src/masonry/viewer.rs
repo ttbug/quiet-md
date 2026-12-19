@@ -313,6 +313,6 @@ impl super::Masonry {
                 if let Some(d) = turn { w.picture_go(d, window); }
             } })
             .child(pics).child(title).child(close).child(pill);
-        Some(deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(left), px(0.))).child(layer)).with_priority(10).into_any_element())
+        Some(deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(left), px(0.))).child(layer)).with_priority(crate::design::layer::VIEWER).into_any_element())
     }
 }
