@@ -6308,6 +6308,7 @@ dependencies = [
 name = "quiet_md"
 version = "0.2.15"
 dependencies = [
+ "accesskit",
  "android-native-keyring-store",
  "anyhow",
  "async-channel",

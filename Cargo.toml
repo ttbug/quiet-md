@@ -33,6 +33,7 @@ exclude = ["vendor", "tools/vendor-sync"]
 default-members = [".", "crates/core", "crates/cli"]
 
 [dependencies]
+accesskit = "0.24"
 # Mermaid drawn by pele-rs only natively (below): the web client fetches crates/web-parts for it.
 fdl_core = { path = "crates/core", default-features = false }
 anyhow = "1.0.104"
