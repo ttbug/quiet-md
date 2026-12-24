@@ -1,6 +1,6 @@
 [package]
 name = "quiet_md"
-version = "0.2.15"
+version = "0.2.16"
 edition = "2024"
 description = "A fast, local-first rich text notes app for macOS and Windows, drawn with GPUI and compatible with Feishu DocxXML"
 license = "MIT"
@@ -155,6 +155,7 @@ block2 = "0.6"
 
 # editor::text::tests drives the macOS text system directly.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+lopdf = { version = "0.48", default-features = false }
 gpui_platform_apple = { version = "=0.3.0", features = ["font-kit"] }
 # The web's text system (cosmic-text, no system fonts) for the formula fonts test (src/editor/math.rs).
 gpui_renderer_wgpu = "=0.3.0"
