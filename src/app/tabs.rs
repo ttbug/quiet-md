@@ -6,7 +6,7 @@ use crate::editor::view::Editor;
 use crate::theme::{self, Theme};
 use crate::ui::{TipExt, TitleBarExt, icon, ui_text};
 use gpui::{prelude::FluentBuilder, *};
-use crate::tabs::{Anchors, Axis, CARD_BAND, CLOSED_MAX, Closed, DIVIDER_GRAB, DividerDrag, DocAt, DocDrop, DraggedTab, EDGE, EDGE_STEP, FLARE, FOOT, Glyph, Landing, Layout, Node, OVERLAP, PANE_MIN_H, PANE_MIN_W, Pane, Places, SETTINGS, STRIP_H, STRIP_TOP, SavedNode, SavedTab, TAB_MAX_W, TAB_MIN_W, TITLE_W, TRASH, Tab, TabState, Zone, drop_bar, drop_shade, landing, non_settings, saved_target_of, scroll_by, strip_bar, tab_face, target_of, zone_at};
+use crate::tabs::{Anchors, Axis, CARD_BAND, CLOSED_MAX, Closed, DIVIDER_GRAB, DividerDrag, DocAt, DocDrop, DraggedTab, EDGE, EDGE_STEP, FACE_R, FOOT, Glyph, Landing, Layout, Node, OVERLAP, PANE_MIN_H, PANE_MIN_W, Pane, Places, SETTINGS, SIDE, STRIP_H, STRIP_TOP, SavedNode, SavedTab, TAB_MAX_W, TAB_MIN_W, TITLE_W, TRASH, Tab, TabState, Zone, drop_bar, drop_shade, landing, non_settings, saved_target_of, scroll_by, strip_bar, target_of, zone_at};
 
 impl Workspace {
     fn swap_tab(&mut self, t: &mut TabState, cx: &mut App) {
@@ -65,13 +65,33 @@ impl Workspace {
     /// item that opens a page comes here, so a pinned tab is never replaced. True when that page
     /// is in front now (what follows, a heading or a block to reach, acts on it).
     pub(crate) fn open_in(&mut self, id: &str, how: OpenIn, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.route_open(id, how, false, window, cx)
+    }
+
+    // The tab was picked before the download or parse. Don't apply the new-tab
+    // preference twice, but respect a tab pinned while the read was in flight.
+    pub(super) fn resume_open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.route_open(id, OpenIn::Here, true, window, cx);
+    }
+
+    fn route_open(&mut self, id: &str, how: OpenIn, resuming: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let id = self.note_or(id);
         let now = self.target_now();
         // History belongs to this tab, even when another tab shows its destination.
-        let history = how == OpenIn::Here && self.nav.going.as_ref().is_some_and(|(_, to)| to == &id);
-        let keeps = self.tabs.front_pinned() || (!history && crate::prefs::prefs().new_tab
-            && self.entries.iter().any(|e| e.id == id && e.meta.folder.is_none()));
-        let to = landing(how, self.tabs_on(), keeps, now.as_deref(), self.tab_showing(&id), &id);
+        let stay = resuming || (how == OpenIn::Here && self.nav.going.as_ref().is_some_and(|(_, to)| to == &id));
+        let is = |id: &str, folder: bool| self.entries.iter().any(|e| e.id == id && e.meta.folder.is_some() == folder);
+        // 总是在新标签页打开文档: a document comes up in one of its own and is not replaced by a folder;
+        // going from folder to folder stays in the one tab
+        let keeps = self.tabs.front_pinned() || (!stay && crate::prefs::prefs().new_tab
+            && (is(&id, false) || now.as_deref().is_some_and(|n| is(n, false))));
+        // a page just deleted leaves its tab to what comes next
+        let gone = now.as_deref().is_some_and(|n| ![crate::tabs::SETTINGS, crate::tabs::TRASH].contains(&n) && !is(n, true) && !is(n, false));
+        let to = landing(how, self.tabs_on(), keeps, !stay && !gone, now.as_deref(), self.tab_showing(&id), &id);
+        if resuming && to != Landing::Front {
+            // Don't park this request on the pinned tab when we switch away.
+            self.opening = None;
+            self.preloaded = None;
+        }
         match to {
             Landing::Front => {
                 crate::crash::crumb("open", match self.store.kind(&id) { crate::doc_kind::DocKind::Board => "board", crate::doc_kind::DocKind::Table => "table", crate::doc_kind::DocKind::Doc => "doc" });
@@ -160,8 +180,15 @@ impl Workspace {
             self.current = None; self.editor = None; self.editor_sub = None; self.view = View::Default;
         }
         if let Some(t) = self.tab_pending.take() { self.open_target(&t, window, cx); }
+        // A parked tab may still display the previous page while its replacement loads.
+        if self.view == View::Doc && self.opening.is_none() && self.downloading.is_none()
+            && let Some(id) = self.current.as_deref() && !cfg!(target_family = "wasm") {
+            self.tabs.visits.visit(id);
+        }
         if self.view == View::Doc && let Some(ed) = &self.editor {
-            if !cfg!(mobile) && let Some(pinned) = crate::prefs::prefs().outline_pinned && ed.read(cx).cat_pinned != pinned {
+            let p = crate::prefs::prefs();
+            // with 打开文档时展开目录 on, an outline folded in this tab stays folded until its page is opened again
+            if !cfg!(mobile) && !p.outline_open && let Some(pinned) = p.outline_pinned && ed.read(cx).cat_pinned != pinned {
                 ed.update(cx, |e, cx| { e.cat_pinned = pinned; cx.notify(); });
             }
             if !cfg!(mobile) { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
@@ -291,9 +318,20 @@ impl Workspace {
         let Some((pi, ti)) = self.tabs.find(tab) else { return };
         if at == Some(tab) { return }
         let from_pane = self.tabs.panes[pi].id;
+        if self.tabs.pane_ix(to_pane).is_none() { return }
+        if from_pane == to_pane {
+            let pane = &mut self.tabs.panes[pi];
+            if pane.tabs.len() == 1 { return }
+            let active = pane.tabs[pane.active].id;
+            let t = pane.tabs.remove(ti);
+            pane.insert_at(t, at, Some(active));
+            self.tabs_changed(cx);
+            cx.notify();
+            return
+        }
         let was_front = self.tabs.front() == tab;
         // the pane left behind keeps a tab in front of it (the one in front of the window can't leave its pane empty-handed)
-        if from_pane != to_pane && was_front && !self.activate_tab(self.pane_front_after(pi, tab), window, cx) { return }
+        if was_front && !self.activate_tab(self.pane_front_after(pi, tab), window, cx) { return }
         let (pi, ti) = self.tabs.find(tab).unwrap_or((pi, ti));
         let src = &mut self.tabs.panes[pi];
         let src_active = src.tabs[src.active].id;
@@ -303,17 +341,8 @@ impl Workspace {
         let Some(di) = self.tabs.pane_ix(to_pane) else { return };
         let dst = &mut self.tabs.panes[di];
         let dst_active = dst.tabs.get(dst.active).map(|t| t.id);
-        let pinned = dst.pinned();
-        let mut at = at.and_then(|a| dst.tabs.iter().position(|t| t.id == a)).unwrap_or(dst.tabs.len());
-        let mut t = t;
-        // a tab lands among its own kind: dropped among the pinned ones it pins
-        t.pinned = if at < pinned { true } else if at > pinned { false } else { t.pinned };
-        if !t.pinned { at = at.max(pinned) }
-        let moved = t.id;
-        dst.tabs.insert(at, t);
-        dst.active = dst_active.and_then(|a| dst.tabs.iter().position(|t| t.id == a)).unwrap_or(at);
-        // dropped in another pane: it comes forward there
-        if from_pane != to_pane { self.activate_tab(moved, window, cx); }
+        dst.insert_at(t, at, dst_active);
+        self.activate_tab(tab, window, cx);
         self.tabs_changed(cx);
         cx.notify();
     }
@@ -423,7 +452,7 @@ impl Workspace {
             self.activate_tab(t, window, cx);
         }
         // with no sidebar kept (restore.rs): the way to the page in front unfolds, as `open_start` does
-        if reveal && let Some(id) = self.current.clone() { self.reveal_in_tree(&id, cx); }
+        if reveal && self.view == View::Doc && let Some(id) = self.saved_target_now() { self.reveal_in_tree(&id, cx); }
         true
     }
 
@@ -431,13 +460,11 @@ impl Workspace {
         match n {
             SavedNode::Pane { tabs, active, focus: f } => {
                 let known = |w: &Self, t: &Option<String>| t.as_deref().is_none_or(|t| t == TRASH || w.entries.iter().any(|e| e.id == t));
-                let tabs: Vec<SavedTab> = tabs.into_iter().map(|mut t| { t.target = non_settings(t.target); t }).collect();
-                let active_target = tabs.get(active).map(|t| t.target.clone());
-                let tabs: Vec<SavedTab> = tabs.into_iter().filter(|t| known(self, &t.target)).collect();
+                let mut tabs: Vec<SavedTab> = tabs.into_iter().map(|mut t| { t.target = non_settings(t.target); t }).collect();
+                let active = crate::tabs::restore_selection(&mut tabs, active, |target| known(self, target));
                 if tabs.is_empty() { return None }
                 let base = panes.iter().flat_map(|p| p.tabs.iter().map(|t| t.id).chain([p.id])).max().unwrap_or(10) + 1;
                 let id = base;
-                let active = active_target.and_then(|a| tabs.iter().position(|t| t.target == a)).unwrap_or(0);
                 let tabs = tabs.into_iter().enumerate().map(|(i, t)| Tab { id: base + 1 + i as u64, pinned: t.pinned, state: Some(Box::new(TabState::new(t.target, cx))) }).collect();
                 if f { *focus = Some(id) }
                 panes.push(Pane { id, tabs, active, anchors: Anchors::default() });
@@ -485,7 +512,7 @@ impl Workspace {
         let entry = |id: &str| self.entries.iter().find(|e| e.id == id);
         let page = |id: &str| -> (SharedString, Glyph) {
             match entry(id) {
-                Some(e) if e.meta.folder.is_some() || crate::shared_store::top_of_row(id).is_some() => (crate::l10n::display_title(&e.title).into(), Glyph::Icon("folder")),
+                Some(e) if e.meta.folder.is_some() || crate::shared_store::top_of_row(id).is_some() => (crate::l10n::display_title(&e.title).into(), Glyph::Icon(crate::search::folder_glyph(&e.meta))),
                 Some(e) => {
                     let glyph = match &e.icon { Some(em) if !e.meta.named_by_file() => Glyph::Emoji(em.clone()), _ => Glyph::Icon(crate::search::file_glyph(&e.meta)) };
                     (crate::l10n::display_title(&e.title).into(), glyph)
@@ -552,12 +579,9 @@ impl Workspace {
             // or the one under the pointer
             let prev = i.checked_sub(1).map(|j| (j == p.active, p.tabs[j].id));
             let divider = prev.is_some_and(|(prev_active, prev_id)| !active && !prev_active && hovered != Some(id) && hovered != Some(prev_id));
-            // the face of the tab in front, one surface with the page: rounded at the top, flaring out at
-            // the foot by an inward arc either side; one path, so its feet cover nothing of a neighbour's
-            let face = active.then(|| canvas(|_, _, _| {}, move |b, _, window, _| if let Some(p) = tab_face(b) { window.paint_path(p, page) }).absolute().inset_0());
-            // under the pointer, a tab behind lights a rounded field inside its face, in the strip's middle
-            let lit = (!active).then(|| div().absolute().top_0().bottom(px(FOOT)).left(px(FLARE)).right(px(FLARE)).rounded(px(8.))
-                .group_hover("tab", |s| s.bg(Theme::fill_hover())));
+            // the tab in front stands on the strip; one behind lights the same field under the pointer
+            let face = div().absolute().top_0().bottom(px(FOOT)).left(px(SIDE)).right(px(SIDE)).rounded(px(FACE_R))
+                .map(|d| if active { d.bg(page) } else { d.group_hover("tab", |s| s.bg(Theme::fill_hover())) });
             let rec = self.tabs.places.clone();
             div()
                 .id(("tab", id))
@@ -569,12 +593,11 @@ impl Workspace {
                 .flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W))
                 .when(i > 0, |d| d.ml(px(-OVERLAP)))
                 .no_drag()
-                .children(face)
-                .children(lit)
+                .child(face)
                 .when(divider, |d| d.child(div().absolute().left(px(OVERLAP / 2. - 1.)).top(px((STRIP_H - STRIP_TOP - FOOT - 16.) / 2.)).h(px(16.)).w(px(1.)).bg(Theme::line_sheet())))
                 .child(div().relative().size_full().flex().items_center().gap(px(6.)).pb(px(FOOT))
                     // Chrome's contents inset (20 from the slot); the close button clear of the next tab's overlap
-                    .pl(px(FLARE + 8.)).pr(px(FLARE + 6.))
+                    .pl(px(SIDE + 8.)).pr(px(SIDE + 6.))
                     .text_size(px(13.))
                     .text_color(if active { Theme::text() } else { Theme::text_caption() })
                     .when(active && !focused, |d| d.opacity(0.85))
@@ -607,8 +630,6 @@ impl Workspace {
                 .on_mouse_up(MouseButton::Middle, cx.listener(move |w, _, window, cx| w.close_tab(id, window, cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |w, ev: &MouseDownEvent, _, cx| { w.tabs.menu = Some((id, crate::design::menu::at_pointer(ev.position))); cx.notify(); }))
                 .on_drag(dragged, |d, _, _, cx| { DRAGGING.with(|g| g.set(Some(d.tab))); cx.new(|_| d.clone()) })
-                .drag_over::<DraggedTab>(|s, _, _, _| s.border_l_2().border_color(drop_bar()))
-                .on_drop(cx.listener(move |w, d: &DraggedTab, window, cx| { cx.stop_propagation(); w.tabs.drop = None; w.move_tab(d.tab, pane, Some(id), window, cx) }))
                 .into_any_element()
         }).collect::<Vec<_>>();
         let handle = sc.handle.clone();
@@ -623,8 +644,17 @@ impl Workspace {
             .overflow_x_scroll()
             .track_scroll(&handle)
             .children(tabs)
-            // let go past the last tab: the end of this pane's tabs
-            .on_drop(cx.listener(move |w, d: &DraggedTab, window, cx| { cx.stop_propagation(); w.tabs.drop = None; w.tabs.edge = None; w.move_tab(d.tab, pane, None, window, cx) }))
+            // Use the same gap as a page dragged from the sidebar (#927).
+            .on_drop(cx.listener(move |w, d: &DraggedTab, window, cx| {
+                cx.stop_propagation();
+                w.tabs.drop = None;
+                w.tabs.edge = None;
+                let before = match w.doc_drop_at(window.mouse_position(), false) {
+                    Some(DocDrop { pane: target, at: DocAt::Strip(before), .. }) if target == pane => before,
+                    _ => None,
+                };
+                w.move_tab(d.tab, pane, before, window, cx);
+            }))
             // a mouse wheel turned, or turned with ⇧ held, scrolls the tabs sideways (a trackpad's
             // sideways swipe already does, and its swipe up or down leaves them be)
             .on_scroll({
@@ -668,7 +698,7 @@ impl Workspace {
             .pr(px(right))
             .pt(px(STRIP_TOP))
             .pl(px(if corner { theme::traffic_lights_w() } else { 0. }))
-            // a step under the page, which the tab in front joins
+            // a step under the page and the tab in front
             .bg(strip_bg)
             .title_bar()
             .when(corner, |d| d.child(div().self_start().flex_none().h(px(crate::design::HEADER_H - 2. * STRIP_TOP)).flex().items_center().child(
@@ -677,13 +707,23 @@ impl Workspace {
             // the tabs take what they want up to the room there is, then scroll; "+" right after the last
             // (Chrome's: 6 from its face, as two faces stand), so it stays at the right end once they scroll
             .child(div().relative().flex_1().min_w_0().max_w(px(want)).h_full().child(row).child(strip_bar(sc)))
-            .child(div().self_start().flex_none().h(px(crate::design::HEADER_H - 2. * STRIP_TOP)).flex().items_center().ml(px(6. - FLARE - 2.)).child(
+            .child(div().self_start().flex_none().h(px(crate::design::HEADER_H - 2. * STRIP_TOP)).flex().items_center().ml(px(6. - SIDE - 2.)).child(
                 crate::design::Button::ghost(("tab-new", pane)).no_drag().icon("plus")
                     .tip(crate::l10n::tr("新建标签页", "New Tab"), Some(crate::shortcuts::hint("tabs::NewTab", "⌘ + T")))
                     .on_click(cx.listener(move |w, _, window, cx| {
                         if w.tabs.focus != pane { let p = &w.tabs.panes[w.tabs.pane_ix(pane).unwrap_or(0)]; let t = p.tabs[p.active].id; if !w.activate_tab(t, window, cx) { return } }
                         w.new_tab(None, true, window, cx);
                     }))))
+            .when(cx.has_active_drag() && DRAGGING.with(|g| g.get().is_some()), |d| {
+                let view = cx.entity().downgrade();
+                d.child(canvas(|_, _, _| {}, move |_, _, window, cx| {
+                    let Some(view) = view.upgrade() else { return };
+                    if let Some(DocDrop { pane: target, at: DocAt::Strip(_), shade }) = view.read(cx).doc_drop_at(window.mouse_position(), false)
+                        && target == pane {
+                        window.paint_quad(fill(shade, drop_bar()));
+                    }
+                }).absolute().inset_0())
+            })
             // the rest of the strip, past "+" (the window's title bar): the end of this pane's tabs for a drop
             .on_drop(cx.listener(move |w, d: &DraggedTab, window, cx| { cx.stop_propagation(); w.tabs.drop = None; w.tabs.edge = None; w.move_tab(d.tab, pane, None, window, cx) }))
             .into_any_element()
@@ -773,12 +813,7 @@ impl Workspace {
         if let Some((&pane, sb)) = pl.strips.iter().find(|(_, b)| b.contains(&at)) {
             let p = &self.tabs.panes[self.tabs.pane_ix(pane)?];
             let slots: Vec<(u64, Bounds<Pixels>)> = p.tabs.iter().filter_map(|t| pl.tabs.get(&t.id).map(|b| (t.id, *b))).collect();
-            let before = slots.iter().find(|(_, b)| b.center().x > at.x).map(|(t, _)| *t);
-            // the bar between two faces (the middle of their overlap), or after the last
-            let x = match before.and_then(|t| slots.iter().find(|(s, _)| *s == t)) {
-                Some((_, b)) => b.left() + px(OVERLAP / 2.),
-                None => slots.last().map_or(sb.left() + px(8.), |(_, b)| b.right() - px(FLARE - 3.)),
-            };
+            let (before, x) = crate::tabs::strip_gap(&slots, at.x, sb.left());
             let shade = Bounds::new(point(x - px(1.), sb.top() + px(STRIP_TOP + 4.)), size(px(2.), px(STRIP_H - STRIP_TOP - FOOT - 8.)));
             return Some(DocDrop { pane, at: DocAt::Strip(before), shade });
         }
@@ -912,7 +947,7 @@ impl Workspace {
             }
         }
         let f = self.tabs.focus;
-        self.tabs.corner.set(!self.sidebar_open && !strip && (!split || tl == f));
+        self.tabs.corner.set(self.lights_over_note() && !strip && (!split || tl == f));
         self.tabs.pane_w.set(widths.get(&f).copied().unwrap_or(total));
         behind
     }
@@ -923,10 +958,12 @@ impl Workspace {
         let mut st = self.tabs.panes[pi].tabs[ai].state.take()?;
         self.swap_tab(&mut st, cx);
         self.swap_anchors(pi);
-        self.tabs.corner.set(!self.sidebar_open && !strip && tl == p);
+        self.tabs.corner.set(self.lights_over_note() && !strip && tl == p);
         self.tabs.pane_w.set(w);
         self.settle_default(cx);
+        self.tabs.parked.set(true);
         let main = self.render_main(window, cx);
+        self.tabs.parked.set(false);
         let el = self.pane_shell(p, main, strip, tl, window, cx);
         self.swap_anchors(pi);
         self.swap_tab(&mut st, cx);
@@ -1027,7 +1064,7 @@ impl Workspace {
                 let t = w.tabs.panes[pi].clone_front();
                 if !w.activate_tab(t, window, cx) { cx.stop_propagation(); window.prevent_default(); }
             })))
-            .when(strip, |d| d.child(self.render_strip(p, !self.sidebar_open && tl == p, cx)))
+            .when(strip, |d| d.child(self.render_strip(p, self.lights_over_note() && tl == p, cx)))
             .child(body)
             .into_any_element()
     }

@@ -349,7 +349,8 @@ impl Workspace {
             held: crate::cloud::sync_first() && cx.try_global::<crate::cloud::Cloud>().is_some_and(|_| crate::cloud::Cloud::folder(key, cx).is_some()),
             pos: m.pos, corner: m.corner,
         };
-        let mut out = vec![crate::folder_tops::menu(shown, self.sort_sub_shut(sub.clone(), cx), &self.tops_to(cx))];
+        let more = self.sub_set(crate::app::session::row_more_sub(), cx);
+        let mut out = crate::folder_tops::menu(shown, (m.more, more), self.row_subs_shut(cx), &self.tops_to(cx));
         out.extend(self.folder_sort_sub(&m.id, m.sub && !missing, sub, cx));
         out
     }
@@ -406,7 +407,6 @@ impl Workspace {
             }
             Act::Open(id, crate::shell::OpenIn::Window) => { self.open_in(&id, crate::shell::OpenIn::Window, window, cx); }
             Act::Open(id, how) => { close(self); self.open_in(&id, how, window, cx); }
-            Act::Comments(id) => self.open_comments_page(Some(id), window, cx),
             Act::Assets(k) => self.open_assets_page(k, window, cx),
             Act::History(k) => { close(self); self.folder_history(&k, window, cx) }
             Act::Rename(id) => { close(self); self.start_rename(&id, window, cx); }

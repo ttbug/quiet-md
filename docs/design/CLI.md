@@ -180,7 +180,7 @@
 | 导入 | 导入 Markdown / TXT / DocxXML / CSV / Excalidraw | `quiet import FILE…` | 有 |
 | 导入 | 导入文件夹、Obsidian 导入副本、Typora、其他 Markdown 文件夹 | `quiet import DIR`（层级、front matter 和文件时间、`![[嵌入]]`） | 有（实现见下面「导入」） |
 | 导入 | 思源笔记 | `quiet import <工作空间\|data\|笔记本\|.sy.zip>`（core `siyuan::import`），报告在 JSON 的 `siyuan` 里 | 部分（应用另建一篇「导入报告」文档，CLI 只输出报告，不建文档） |
-| 导入 | 打开 Markdown 文件…（原位编辑库外文件） | — | 只属于界面（「本机文件」只在打开它的窗口里存在；CLI 直接读写那个文件即可） |
+| 导入 | 打开文件…（原位编辑库外文件） | — | 只属于界面（「本机文件」只在打开它的窗口里存在；CLI 直接读写那个文件即可） |
 | 回收站 | 打开回收站、列出、恢复 | `quiet open --trash`、`quiet trash`、`quiet untrash NAME…` | 有 |
 | 回收站 | 彻底删除、清空回收站 | `quiet trash purge NAME… --force`、`quiet trash empty --force` | 有 |
 | 回收站 / 设置 › 编辑 | 回收站自动删除天数、每篇保留的版本数 | `quiet settings [--trash-days N] [--history-limit N]` | 有 |

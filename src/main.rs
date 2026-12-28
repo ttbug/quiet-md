@@ -39,7 +39,15 @@ mod render;
 mod window_control;
 mod bidi;
 mod board;
-#[cfg(unix)]
+/// The app's allocator. On the desktop it also counts what a PDF's reader, this binary started as one
+/// (`quiet_pdf::worker`), has in use, and stops that process past its cap; in the app it only counts.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[global_allocator]
+static ALLOC: quiet_pdf::worker::Capped<big_alloc::Alloc> = quiet_pdf::worker::Capped(big_alloc::Alloc);
+#[cfg(windows)]
+#[global_allocator]
+static ALLOC: quiet_pdf::worker::Capped = quiet_pdf::worker::Capped(std::alloc::System);
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 #[global_allocator]
 static ALLOC: big_alloc::Alloc = big_alloc::Alloc;
 mod shared_store;
@@ -159,6 +167,8 @@ mod sidebar_drag;
 mod sidebar_tree;
 mod sidebar_drop;
 mod folder_card;
+mod folder_cover;
+mod card_wall;
 mod folders;
 mod folder_tops;
 mod file_history;
@@ -389,6 +399,8 @@ pub(crate) fn init_app(cx: &mut App) {
     // not 上层文件夹, ⌘+ ⌘− ⌘0 its zoom, and off the Mac Alt+arrows walk its nodes, not the history
     board::bind_keys(cx);
     board::bind_late_keys(cx);
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    design::code::bind_late_keys(cx);
     regions::bind_keys(cx);
     drop(keys);
     perf::timed("prefs", crate::prefs::load);
@@ -419,6 +431,9 @@ fn cli_args() -> Option<Vec<String>> {
 
 #[cfg(not(target_family = "wasm"))]
 fn main() {
+    // A PDF's reader (src/editor/pdf), started by the app: nothing of the app is set up in it.
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    if std::env::args_os().nth(1).is_some_and(|a| a == quiet_pdf::worker::ARG) { return quiet_pdf::worker::main(Default::default()) }
     fdl_core::perf::mark("main");
     settings::install();
     // The restart into an update's helper (Windows), started by the copy that quits.
@@ -498,6 +513,9 @@ fn main() {
     }).expect("start the library's thread");
     // Whether closing the last window quits is decided below (on_window_closed: macOS and the tray keep running).
     let app = fdl_core::perf::timed("gpui.app", || platform_application().with_assets(assets::Assets).with_quit_mode(gpui::QuitMode::Explicit));
+    // A script whose windows stay off the screen has no Dock icon or menu bar either: nobody sees it run.
+    #[cfg(target_os = "macos")]
+    let app = if devtools::parks() { app.with_windowing(gpui::WindowingRequest::Headless) } else { app };
     let urls = incoming.clone();
     app.on_open_urls(move |u| urls.push_urls(u));
     // macOS keeps running after ⌘W closes the last window (quick notes stay

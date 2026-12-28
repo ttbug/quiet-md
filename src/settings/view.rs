@@ -858,8 +858,6 @@ impl SettingsView {
         };
         let g = crate::design::geo();
         div().w_full().flex().flex_col().gap(px(g.section_gap))
-            // who you are here, signed in or not: comments and the version history go by it
-            .child(group("group-profile", Some(tr("你的资料", "Profile")), self.profile_rows(cx)))
             // On the web a visit always opens on its folder's page and has no files opened alone.
             .child(group("group-general", Some(tr("基本", "Basics")), [
                 Some(row(tr("界面语言", "Interface language"), None, self.lang_select(p.lang(), cx)).into_any_element()),
@@ -887,11 +885,13 @@ impl SettingsView {
                 // 网页搜索 opens the selection in the browser; which site is the
                 // user's habit, so it is a preference rather than a constant.
                 row(tr("网页搜索", "Web search"), desc(tr("选中文字后「网页搜索」用哪个网站。", "Which site “Web search” opens the selected text in.")), {
-                    let sel = match p.search_engine.as_str() { "baidu" => 1, "bing" => 2, "duckduckgo" => 3, _ => 0 };
-                    self.select("search-engine", vec!["Google", tr("百度", "Baidu"), "Bing", "DuckDuckGo"], sel,
-                        |w, i, cx| w.set_pref(|p| p.search_engine = ["", "baidu", "bing", "duckduckgo"][i].into(), cx), cx)
+                    let sel = match p.search_engine.as_str() { "baidu" => 1, "bing" => 2, "duckduckgo" => 3, "kagi" => 4, _ => 0 };
+                    self.select("search-engine", vec!["Google", tr("百度", "Baidu"), "Bing", "DuckDuckGo", "Kagi"], sel,
+                        |w, i, cx| w.set_pref(|p| p.search_engine = ["", "baidu", "bing", "duckduckgo", "kagi"][i].into(), cx), cx)
                 }).into_any_element(),
             ]).collect()))
+            // who you are here, signed in or not: comments and the version history go by it (last: the user, 2026-12-28)
+            .child(group("group-profile", Some(tr("你的资料", "Profile")), self.profile_rows(cx)))
             .into_any_element()
     }
 
@@ -973,10 +973,18 @@ impl SettingsView {
                     segmented("pref-code-indent", &[tr("4 个空格", "4 spaces"), tr("2 个空格", "2 spaces"), tr("制表符", "Tab")], match p.code_indent.as_str() { "2" => 1, "tab" => 2, _ => 0 },
                         |w, i, cx| w.set_pref(|p| p.code_indent = ["", "2", "tab"][i].into(), cx), cx)).into_any_element(),
             ]))
+            .when(!ios, |d| d.child(group("group-links", Some(tr("链接", "Links")), vec![
+                row(tr("打开链接方式", "How to open links"), None,
+                    segmented("pref-link-modifier", &[tr("直接点击", "Click"), crate::shortcuts::keys(tr("⌘ + 点击", "⌘ + Click"))], usize::from(p.link_requires_modifier),
+                        |w, i, cx| w.set_pref(|p| p.link_requires_modifier = i == 1, cx), cx)).into_any_element(),
+            ])))
             .child(group("group-paste", Some(tr("粘贴", "Paste")), vec![
                 row(tr("粘贴其他应用的内容", "Pasting from other apps"), desc(tr("从网页和其他应用复制的内容，保留标题、列表、粗体等格式，或只粘贴文字。从 Quiet 复制的和图片照原样粘贴。", "Content copied from web pages and other apps keeps its headings, lists, bold and so on, or comes in as text only. Copies from Quiet and pictures paste as they are.")),
                     segmented("pref-paste-plain", &[tr("保留格式", "Keep formatting"), tr("只粘贴文字", "Text only")], usize::from(p.paste_plain),
                         |w, i, cx| w.set_pref(|p| p.paste_plain = i == 1, cx), cx)).into_any_element(),
+                row(tr("粘贴链接时", "When pasting a link"), None,
+                    segmented("pref-paste-url", &[tr("替换文字", "Replace text"), tr("添加链接", "Add link")], usize::from(p.paste_url_as_link),
+                        |w, i, cx| w.set_pref(|p| p.paste_url_as_link = i == 1, cx), cx)).into_any_element(),
             ]))
             .when(crate::printing::SUPPORTED, |d| d.child(group("group-print", Some(tr("打印和 PDF", "Printing and PDF")), vec![
                 row(tr("页码", "Page numbers"), desc(tr("打印和导出 PDF 时，在每页底部中间写上页码。", "Printed pages and exported PDFs have their number at the bottom centre.")),
@@ -1024,7 +1032,7 @@ impl SettingsView {
                         |w, i, cx| { if let Err(e) = w.store.set_assets_beside(i == 0) { log::warn!("图片存放位置: {e}"); } cx.notify(); }, cx)).into_any_element(),
             ]))
             .child(group("group-comments", Some(tr("评论", "Comments")), vec![
-                row(tr("评论栏", "Comments pane"), desc(tr("需要时打开：文档不再自动展开评论栏，点顶栏的评论按钮打开；鼠标停在评论的文字上可以快速查看。", "When needed: documents don’t open the pane on their own; the Comments button in the top bar opens it. Rest the pointer on commented text for a quick look.")),
+                row(tr("评论栏", "Comments pane"), desc(tr("需要时打开：文档和 PDF 不再自动展开评论栏。文档点顶栏的评论按钮打开，PDF 点页面右上角的评论按钮；在文档里，鼠标停在评论的文字上可以快速查看。", "When needed: documents and PDFs don’t open the pane on their own. The Comments button opens it: in the top bar for a document, at the top right of the page for a PDF. In a document, rest the pointer on commented text for a quick look.")),
                     segmented("pref-comment-pane", &[tr("始终显示", "Always"), tr("需要时打开", "When needed")], usize::from(p.comment_pane == "demand"),
                         |w, i, cx| w.set_pref(|p| p.comment_pane = if i == 1 { "demand".into() } else { String::new() }, cx), cx)).into_any_element(),
             ]))
@@ -1085,6 +1093,10 @@ impl SettingsView {
         div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap))
             .child(div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap))
                 .child(group("group-appearance", None, [
+                    (!cfg!(mobile)).then(|| row(tr("窗口布局", "Window layout"),
+                        Some(format!("{}  ·  {}", tr("三栏在目录和正文之间显示笔记列表", "Three columns adds a note list beside the editor"), crate::shortcuts::hint("workspace::ToggleLayout", "⌘ + ⇧ + \\")).into()),
+                        segmented("window-layout", &[tr("双栏", "Two columns"), tr("三栏", "Three columns")], usize::from(prefs().three_pane),
+                            |w, i, cx| w.set_pref(|p| p.three_pane = i == 1, cx), cx)).into_any_element()),
                     Some(row(tr("外观", "Appearance"), None, {
                         let at = match prefs().appearance.as_str() { "light" => 1, "dark" => 2, _ => 0 };
                         segmented("appearance", &[tr("跟随系统", "System"), tr("浅色", "Light"), tr("深色", "Dark")], at,
@@ -1235,9 +1247,14 @@ impl SettingsView {
                         segmented("pref-outline", &[tr("左侧", "Left"), tr("右侧", "Right"), tr("关闭", "Off")], sel,
                             |w, i, cx| w.set_pref(|p| { p.hide_outline = i == 2; if i < 2 { p.outline_right = i == 1 } }, cx), cx)
                     }).into_any_element(),
+                ].into_iter().chain((!cfg!(mobile) && !prefs().hide_outline).then(|| {
+                    // A phone's outline opens over the text from the top bar and is never kept open.
+                    row(tr("打开文档时展开目录", "Show outline when opening documents"), desc(tr("每次打开文档都展开目录。关闭时沿用上次展开或收起的状态。", "Every document opens with its outline shown. Off, it opens as you last left it, shown or hidden.")),
+                        switch("pref-outline-open", prefs().outline_open).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.outline_open = !p.outline_open, cx)))).into_any_element()
+                })).chain([
                     row(tr("文档主题", "Document theme"), None, picker).into_any_element(),
                     sample.into_any_element(),
-                ].into_iter().chain(THEME_CSS.then(|| {
+                ]).chain(THEME_CSS.then(|| {
                     row(tr("主题 CSS", "Theme CSS"), Some(where_),
                         div().flex().items_center().gap(px(8.))
                             .when(customized || own, |d| d.child(link_button("theme-remove", if customized { tr("恢复默认", "Restore") } else { tr("删除", "Delete") })

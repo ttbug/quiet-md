@@ -128,12 +128,12 @@ fn importable(p: &Path) -> bool { crate::local_files::is_markdown_path(p) || p.e
 /// folder off this Mac (#352) and reading it would start a download, which
 /// can take hours. SF_DATALESS (<sys/stat.h>) says so without reading.
 #[cfg(target_os = "macos")]
-fn cloud_only(p: &Path) -> bool {
+pub(crate) fn cloud_only(p: &Path) -> bool {
     use std::os::macos::fs::MetadataExt;
     std::fs::symlink_metadata(p).is_ok_and(|m| m.st_flags() & 0x4000_0000 != 0)
 }
 #[cfg(not(target_os = "macos"))]
-fn cloud_only(_: &Path) -> bool { false }
+pub(crate) fn cloud_only(_: &Path) -> bool { false }
 
 /// While alive, files only in iCloud fail to read on this thread instead of
 /// downloading: around reading what a folder import brings in (a note's
