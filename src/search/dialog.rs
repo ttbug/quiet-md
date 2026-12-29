@@ -75,7 +75,9 @@ impl EdgeDrag {
 fn dialog_size(asked: Option<[f32; 2]>, view: Size<Pixels>) -> (f32, f32) {
     let [w, h] = asked.unwrap_or(SIZE);
     let (vw, vh) = (f32::from(view.width), f32::from(view.height));
-    (w.min((vw - 120.).max(SIZE[0])).max(MIN_SIZE[0]), h.max(MIN_SIZE[1]).min(vh - 120.).max(200.))
+    // Measure result rows and start a drag at the width Dialog actually draws.
+    let max_w = (vw - 120.).max(SIZE[0]).min(crate::design::dialog::max_width(vw));
+    (w.max(MIN_SIZE[0]).min(max_w.max(MIN_SIZE[0])), h.max(MIN_SIZE[1]).min(vh - 120.).max(200.))
 }
 
 impl SearchDialog {
@@ -767,7 +769,10 @@ mod tests {
     #[test]
     fn the_dialog_opens_as_dragged_and_fits_the_window() {
         assert_eq!(dialog_size(None, view(1600., 1000.)), (540., 630.));
-        assert_eq!(dialog_size(None, view(480., 480.)), (540., 360.), "as before it could be dragged");
+        assert_eq!(dialog_size(None, view(480., 480.)), (448., 360.));
+        assert_eq!(dialog_size(Some([900., 800.]), view(480., 480.)), (448., 360.));
+        assert_eq!(dialog_size(Some([430., 400.]), view(480., 480.)), (430., 360.));
+        assert_eq!(dialog_size(None, view(572., 750.)), (540., 630.));
         assert_eq!(dialog_size(Some([900., 800.]), view(1600., 1000.)), (900., 800.));
         assert_eq!(dialog_size(Some([900., 800.]), view(800., 600.)), (680., 480.));
         assert_eq!(dialog_size(Some([10., 10.]), view(1600., 1000.)), (420., 320.));

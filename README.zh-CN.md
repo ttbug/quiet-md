@@ -80,7 +80,7 @@
 
 ### 带上旧笔记
 
-在电脑上，Quiet 能原地打开 Markdown、PDF，以及代码和文本文件（200 多种扩展名）：在访达或 Windows 文件资源管理器里右键点文件，选择「打开方式 › Quiet」，Linux 的文件管理器里同样能选到。PDF 可以阅读、批注、填表和编辑；代码有语法高亮，能直接改，按原来的编码保存。Quiet 不会把自己设成默认应用；想设的话，在 macOS 上选中文件按 `⌘I`，在「打开方式」中选 Quiet，再点「全部更改」。
+在电脑上，Quiet 能原地打开 Markdown、PDF、HTML 网页（只读）、Excalidraw 画板，以及代码和文本文件（200 多种扩展名）：在访达或 Windows 文件资源管理器里右键点文件，选择「打开方式 › Quiet」，Linux 的文件管理器里同样能选到。PDF 可以阅读、批注、填表和编辑；代码有语法高亮，能直接改，按原来的编码保存。Quiet 不会把自己设成默认应用；想设的话，在 macOS 上选中文件按 `⌘I`，在「打开方式」中选 Quiet，再点「全部更改」。
 
 「从其他应用导入…」（在「文件」菜单里）会找到这台电脑上的 Obsidian、Logseq、iA Writer、Typora 笔记库和思源笔记工作空间并复制进来，原文件不会被改动。Obsidian 的 `[[双链]]` 照样能用，点一下就打开它指向的笔记。之后也可以把 Markdown 文件和文件夹拖到文件夹页，或者直接拖进侧栏的某个文件夹。笔记也能导出成 Markdown 或 PDF，或者直接打印。
 
@@ -103,7 +103,7 @@
 ## 路线图
 
 - [x] 富文本文档：标题、列表、高亮块、表格、分栏、代码、公式、图片和附件
-- [x] Markdown、PDF、代码和文本文件，原地打开、原地编辑
+- [x] Markdown、PDF、Excalidraw、代码和文本文件，原地打开、原地编辑；HTML 网页，只读查看
 - [x] 画板：手绘风格的图示和草图，可以放进笔记，也可以单独存在
 - [x] 原地打开任意文件夹，在侧栏里并排显示
 - [x] 从 Obsidian、Logseq、思源笔记（数据库导成数据表）、Typora、iA Writer 和任意 Markdown 文件夹导入
@@ -129,16 +129,14 @@
 
 | 平台 | 安装包 | 系统要求 |
 |---|---|---|
-| **macOS**（Apple Silicon） | [quiet-md-macos-arm64.dmg](https://download.quiet.md/latest/quiet-md-macos-arm64.dmg) | macOS 13 及以上 |
-| **Windows**（x64） | [quiet-md-windows-x64-setup.exe](https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe) | Windows 10 1809 及以上 |
-| **Windows**（x64，便携版） | [quiet-md-windows-x64-portable.zip](https://download.quiet.md/latest/quiet-md-windows-x64-portable.zip) | Windows 10 1809 及以上 |
+| **macOS**（Apple Silicon） | [quiet-md-macos-arm64.dmg](https://download.quiet.md/latest/quiet-md-macos-arm64.dmg) **推荐 · Recommended** | macOS 13 及以上 |
+| **Windows**（x64） | [quiet-md-windows-x64-setup.exe](https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe) **推荐 · Recommended** | Windows 10 1809 及以上 |
 | **Linux**（x86_64，实验性） | [quiet-md-x86_64.AppImage](https://download.quiet.md/latest/quiet-md-x86_64.AppImage) | glibc 2.35 及以上（Ubuntu 22.04 及更新） |
 | **Linux**（x86_64，实验性） | [quiet-md_amd64.deb](https://download.quiet.md/latest/quiet-md_amd64.deb) | Debian/Ubuntu x86_64 |
 | **macOS**（Intel） | [quiet-md-macos-x86_64.dmg](https://download.quiet.md/latest/quiet-md-macos-x86_64.dmg) | macOS 13 及以上 |
 
 - **macOS**：打开 `.dmg`，把 Quiet 拖到旁边的「应用程序」快捷方式上，再从「应用程序」打开。应用和磁盘映像都已签名并通过 Apple 公证。Releases 页面上的 `.zip` 是同一个应用，供应用内更新下载。也可以用 Homebrew 安装：`brew install --cask quiet-md`（同时把 `quiet` 放进 PATH）。
 - **Windows**：运行安装程序，默认只装到当前用户目录，卸载不会删除笔记。如果首次运行出现 SmartScreen 提示，点「更多信息 → 仍要运行」即可。
-- **Windows 便携版**：解压 ZIP 就能用，不用安装。设置、日志、缓存和云同步登录都存在程序旁边的 `data` 文件夹里，整个文件夹可以拷到 U 盘或别的电脑接着用（登录信息也在里面，给别人之前先退出登录）；文档库仍是你选的文件夹。便携版不会自动更新，有新版时下载新的 ZIP 覆盖解压。
 - **Linux**（实验性）：`chmod +x quiet-md-*.AppImage` 后直接运行；没有 FUSE 时加 `--appimage-extract-and-run`。AppImage 从 0.1.10 起支持应用内更新；更早的 Linux 版本需先手动安装本版。目前只在 Omarchy（Wayland）上做过交互测试，详见 [Linux 说明](CONTRIBUTING.md#linux-experimental)。
 - **Linux .deb**（Debian、Ubuntu）：`sudo apt install ./quiet-md_*_amd64.deb`，自带 `quiet` 命令行工具。.deb 版不会在应用内自动更新，装新版 .deb 覆盖即可；想要应用内更新请用 AppImage。
 - **Arch Linux**：从[最新 Release](https://github.com/s1dashu/quiet-md/releases/latest) 下载 `quiet-md-bin-*-x86_64.pkg.tar.zst`，运行 `sudo pacman -U ./quiet-md-bin-*-x86_64.pkg.tar.zst`，自带 `quiet` 命令行工具。它不会在应用内自动更新，新版发布后用同样的方法装新包即可。AUR 上的 `quiet-md-bin` 暂时过期，等 AUR 恢复注册、我们接手后再更新。
@@ -146,6 +144,17 @@
 也可以在官网 [quiet.md](https://quiet.md) 下载。所有版本和 SHA-256 校验值见 [GitHub Releases](https://github.com/s1dashu/quiet-md/releases)。
 
 首次启动会直接打开「文稿」里的 **Quiet Notes** 文件夹（以前的版本建过 `Quiet.md` 文件夹的，就用它），里面放着一套「开始指南」，十分钟带你过一遍主要功能；已有的笔记不会被覆盖。别的文件夹、其他应用里的笔记，随时可以从「文件」菜单添加或导入。
+
+<details>
+<summary>其他下载方式</summary>
+
+**Windows**（x64，便携版） · Windows 10 1809 及以上 · **需手动更新**
+
+[quiet-md-windows-x64-portable.zip](https://download.quiet.md/latest/quiet-md-windows-x64-portable.zip)
+
+**Windows 便携版**：解压 ZIP 就能用，不用安装。设置、日志、缓存和云同步登录都存在程序旁边的 `data` 文件夹里，整个文件夹可以拷到 U 盘或别的电脑接着用（登录信息也在里面，给别人之前先退出登录）；文档库仍是你选的文件夹。便携版不会自动更新，有新版时下载新的 ZIP 覆盖解压。
+
+</details>
 
 ## 用自己的服务器同步
 
@@ -184,7 +193,9 @@
 
 ## 近期更新
 
-- **0.2.17**（12 月 25 日）在桌面端「设置 → 外观 → 窗口布局」开启三栏，同时查看文件夹、笔记摘要和正文，可选择是否包含子文件夹。优化网页多图粘贴、GIF 播放和画板图片刷新，修复 Markdown 表格内容丢失、思源导入链接和子文档排序、Linux 导出 PDF 链接等问题。
+- **0.2.19**（12 月 28 日） 在 Apple Silicon Mac 和 Windows x64 上，把 Markdown 笔记移到不同层级的文件夹后，Quiet 能找回文档库中原路径下的图片。只剩笔记附件目录的文件夹重新扫描后仍可见。修复部分文件夹恢复后无法再次删除、固定标签页前进后退失效、标签记录缺失时无法恢复上次文档的问题。改进 Markdown 导入时的换行保留，避免粘贴到合并单元格时只写入部分内容。
+- **0.2.18**（12 月 28 日） 支持 PDF 批注和签名、原地编辑代码与文本，以及用卡片笔记夹浏览 Markdown 笔记。
+- **0.2.17**（12 月 25 日）新增可选三栏布局，改进图片粘贴、Markdown 表格和思源导入。
 - **0.2.16**（12 月 22 日）大文件更快显示正文，长文输入更流畅，打开笔记默认保留当前标签页。
 - **0.2.15**（12 月 21 日）：单独复制的图片在别的软件里粘贴就是图片，大照片和网页图片也一样；设了提醒的倒计时到点发系统通知；数据库单元格换行不再重叠；Windows 画板可以输入中文；文件夹卡片的悬停动画恢复。
 - **0.2.14**（12 月 20 日）：.html 文件直接预览；文档里可以嵌入另一篇并直接编辑；格式刷；图片放在文档旁的「文档名.assets」里；多光标；PicGo 图床；百万字的文档打字也不卡；Linux 可以导出 PDF 和打印；同步改为按账号鉴权、不再端到端加密，旧版本不受影响。

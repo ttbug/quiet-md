@@ -80,7 +80,7 @@ The sidebar groups your top-level folders, and the sort button at its top orders
 
 ### Bring your notes
 
-On the desktop Quiet opens Markdown, PDFs, and code and text files (over 200 file extensions) right where they are: choose **Open With › Quiet** in Finder, **Open with › Quiet** in File Explorer, or Quiet in your Linux file manager. PDFs are read, annotated, filled in and edited; code is highlighted, edited and saved in its own encoding. Quiet never makes itself the default: on macOS, choose **Get Info › Open with › Quiet › Change All** if you want it to be.
+On the desktop Quiet opens Markdown, PDFs, HTML pages (to read), Excalidraw boards, and code and text files (over 200 file extensions) right where they are: choose **Open With › Quiet** in Finder, **Open with › Quiet** in File Explorer, or Quiet in your Linux file manager. PDFs are read, annotated, filled in and edited; code is highlighted, edited and saved in its own encoding. Quiet never makes itself the default: on macOS, choose **Get Info › Open with › Quiet › Change All** if you want it to be.
 
 Import from Another App… (in the File menu) finds your Obsidian, Logseq, iA Writer and Typora libraries and SiYuan workspaces on this computer and copies them in, leaving the originals alone. Obsidian `[[wikilinks]]` keep working: click one to open the note it points to. Later, drag Markdown files and folders onto a folder's page or straight into a sidebar folder. Notes go out again as Markdown or PDF, or straight to the printer.
 
@@ -108,7 +108,7 @@ The `quiet` command line tool lets an AI agent (Claude Code, Codex and others) r
 ## Roadmap
 
 - [x] Rich documents: headings, lists, callouts, tables, columns, code, math, images and files
-- [x] Markdown, PDF, code and text files, opened and edited in place
+- [x] Markdown, PDF, Excalidraw, code and text files, opened and edited in place; HTML pages, to read
 - [x] Boards: hand-drawn diagrams and sketches, inside notes or on their own
 - [x] Open any folder in place, side by side in the sidebar
 - [x] Import from Obsidian, Logseq, SiYuan (its databases as data tables), Typora, iA Writer and any Markdown folder
@@ -134,16 +134,14 @@ The `quiet` command line tool lets an AI agent (Claude Code, Codex and others) r
 
 | Platform | Package | Requirements |
 |---|---|---|
-| **macOS** (Apple Silicon) | [quiet-md-macos-arm64.dmg](https://download.quiet.md/latest/quiet-md-macos-arm64.dmg) | macOS 13 or later |
-| **Windows** (x64) | [quiet-md-windows-x64-setup.exe](https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe) | Windows 10 version 1809 or later |
-| **Windows** (x64, portable) | [quiet-md-windows-x64-portable.zip](https://download.quiet.md/latest/quiet-md-windows-x64-portable.zip) | Windows 10 version 1809 or later |
+| **macOS** (Apple Silicon) | [quiet-md-macos-arm64.dmg](https://download.quiet.md/latest/quiet-md-macos-arm64.dmg) **Recommended** | macOS 13 or later |
+| **Windows** (x64) | [quiet-md-windows-x64-setup.exe](https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe) **Recommended** | Windows 10 version 1809 or later |
 | **Linux** (x86_64, experimental) | [quiet-md-x86_64.AppImage](https://download.quiet.md/latest/quiet-md-x86_64.AppImage) | glibc 2.35 or later (Ubuntu 22.04 and newer) |
 | **Linux** (x86_64, experimental) | [quiet-md_amd64.deb](https://download.quiet.md/latest/quiet-md_amd64.deb) | Debian/Ubuntu x86_64 |
 | **macOS** (Intel) | [quiet-md-macos-x86_64.dmg](https://download.quiet.md/latest/quiet-md-macos-x86_64.dmg) | macOS 13 or later |
 
 - **macOS**: open the `.dmg` and drag Quiet onto the Applications shortcut beside it, then open it from Applications. The app and the disk image are signed and notarized by Apple. The `.zip` on the Releases page holds the same app; it is what in-app updates download. Or install it with Homebrew: `brew install --cask quiet-md` (this also puts `quiet` on your PATH).
 - **Windows**: run the installer. By default it installs for the current user only, and uninstalling never deletes your notes. If SmartScreen appears on first launch, click **More info → Run anyway**.
-- **Windows portable**: unpack the ZIP and run it, no install needed. Settings, logs, caches and your sync sign-in stay in a `data` folder beside the program, so the whole folder can go on a USB drive or to another computer (your sign-in goes with it, so sign out before handing it to someone else); your library stays in the folder you chose. It doesn't update itself: unpack a newer ZIP over it.
 - **Linux** (experimental): `chmod +x quiet-md-*.AppImage` and run it; without FUSE, add `--appimage-extract-and-run`. AppImage 0.1.10 and later support in-app updates; older Linux versions need a one-time manual install. Interactive testing so far covers Omarchy on Wayland; see the [Linux notes](CONTRIBUTING.md#linux-experimental).
 - **Linux .deb** (Debian, Ubuntu): `sudo apt install ./quiet-md_*_amd64.deb`; it includes the `quiet` command line tool. The .deb doesn't update itself in the app: install a newer .deb over it, or use the AppImage for in-app updates.
 - **Arch Linux**: download `quiet-md-bin-*-x86_64.pkg.tar.zst` from the [latest release](https://github.com/s1dashu/quiet-md/releases/latest) and run `sudo pacman -U ./quiet-md-bin-*-x86_64.pkg.tar.zst`; it includes the `quiet` command line tool. It doesn't update itself in the app: install the next release's package the same way. The AUR's `quiet-md-bin` is out of date until we can take it over (AUR registration is paused).
@@ -151,6 +149,17 @@ The `quiet` command line tool lets an AI agent (Claude Code, Codex and others) r
 You can also download from [quiet.md](https://quiet.md/?lang=en). Every release and its SHA-256 checksums are on [GitHub Releases](https://github.com/s1dashu/quiet-md/releases).
 
 On first launch, Quiet opens straight into a **Quiet Notes** folder in your Documents (or the `Quiet.md` folder an earlier version made there) with a **Getting started** guide — a ten-minute tour of the main features. Existing notes are never overwritten. Add other folders or bring notes from other apps whenever you like, from the File menu.
+
+<details>
+<summary>Other downloads</summary>
+
+**Windows** (x64, portable) · Windows 10 version 1809 or later · **Manual updates only**
+
+[quiet-md-windows-x64-portable.zip](https://download.quiet.md/latest/quiet-md-windows-x64-portable.zip)
+
+**Windows portable**: unpack the ZIP and run it, no install needed. Settings, logs, caches and your sync sign-in stay in a `data` folder beside the program, so the whole folder can go on a USB drive or to another computer (your sign-in goes with it, so sign out before handing it to someone else); your library stays in the folder you chose. It doesn't update itself: unpack a newer ZIP over it.
+
+</details>
 
 ## Use with AI agents
 
@@ -218,7 +227,9 @@ Thanks to everyone who has helped build Quiet. Issues are welcome; for now we pr
 
 ## Recent updates
 
-- **0.2.17** (Dec 25) The optional three-column desktop layout keeps folders, note previews and the editor in view. Choose Three columns under Settings → Appearance → Window layout. This release also improves web image pasting, animated GIFs, Markdown tables, SiYuan links and child order on import, board image refresh and PDF links on Linux.
+- **0.2.19** (Dec 28) On Apple Silicon Macs and Windows x64, Quiet can find library images again after you move a Markdown note to a different folder depth outside Quiet. Folders that contain only a note’s attachment folder stay visible after a rescan. You can also delete restored folders again, navigate between pinned tabs and reopen the last document when tab history is missing. Markdown imports preserve spacing more faithfully, and pasting into merged cells no longer leaves partial changes.
+- **0.2.18** (Dec 28) PDF annotations and signatures, in-place code and text editing, and card folders for Markdown notes.
+- **0.2.17** (Dec 25) Optional three-column layout, improved image pasting, Markdown tables and SiYuan imports.
 - **0.2.16** (Dec 22) Faster opening of large files, smoother typing and a new tab by default when opening notes.
 - **0.2.15** (Dec 21): a picture copied alone pastes as a picture in other apps, big photos and web pictures too; countdowns set to notify post a system notification when they end; a line break in a table cell no longer overlaps; Chinese in board text on Windows; folder cards animate on hover again.
 - **0.2.14** (Dec 20): preview .html files; embed another page and edit it in place; a format painter; pictures beside their page in a <page>.assets folder; multiple cursors; PicGo uploads; typing stays fast in million-character pages; PDF and printing on Linux; sync by account instead of end-to-end encryption, older versions unaffected.

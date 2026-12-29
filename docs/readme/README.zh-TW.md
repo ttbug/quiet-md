@@ -121,16 +121,14 @@
 
 | 平台 | 安裝套件 | 系統需求 |
 |---|---|---|
-| **macOS**（Apple Silicon） | [quiet-md-macos-arm64.dmg](https://download.quiet.md/latest/quiet-md-macos-arm64.dmg) | macOS 13 以上版本 |
-| **Windows**（x64） | [quiet-md-windows-x64-setup.exe](https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe) | Windows 10 1809 以上版本 |
-| **Windows**（x64，免安裝版） | [quiet-md-windows-x64-portable.zip](https://download.quiet.md/latest/quiet-md-windows-x64-portable.zip) | Windows 10 1809 以上版本 |
+| **macOS**（Apple Silicon） | [quiet-md-macos-arm64.dmg](https://download.quiet.md/latest/quiet-md-macos-arm64.dmg) **推薦 · Recommended** | macOS 13 以上版本 |
+| **Windows**（x64） | [quiet-md-windows-x64-setup.exe](https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe) **推薦 · Recommended** | Windows 10 1809 以上版本 |
 | **Linux**（x86_64，實驗性） | [quiet-md-x86_64.AppImage](https://download.quiet.md/latest/quiet-md-x86_64.AppImage) | glibc 2.35 以上版本（Ubuntu 22.04 及更新版本） |
 | **Linux**（x86_64，實驗性） | [quiet-md_amd64.deb](https://download.quiet.md/latest/quiet-md_amd64.deb) | Debian/Ubuntu x86_64 |
 | **macOS**（Intel） | [quiet-md-macos-x86_64.dmg](https://download.quiet.md/latest/quiet-md-macos-x86_64.dmg) | macOS 13 以上版本 |
 
 - **macOS**：打開 `.dmg`，將 Quiet 拖到旁邊的「應用程式」捷徑上，再從「應用程式」打開。應用程式與磁碟映像都已完成 Apple 簽章與公證。Releases 頁面上的 `.zip` 是同一個應用程式，供應用程式內更新下載。也可以用 Homebrew 安裝：`brew install --cask quiet-md`（同時把 `quiet` 放進 PATH）。
 - **Windows**：執行安裝程式，預設僅為目前使用者安裝，解除安裝時絕不會刪除你的筆記。若首次啟動出現 SmartScreen 提示，請點選**其他資訊 → 仍要執行**。
-- **Windows 免安裝版**：解壓縮 ZIP 就能使用，不必安裝。設定、記錄檔、快取和雲端同步登入都存在程式旁邊的 `data` 資料夾裡，整個資料夾可以帶到隨身碟或別台電腦繼續用（登入資訊也在裡面，交給別人前請先登出）；文件庫仍是你選的資料夾。免安裝版不會自動更新，有新版時下載新的 ZIP 覆蓋解壓縮。
 - **Linux**（實驗性）：執行 `chmod +x quiet-md-*.AppImage` 後即可啟動，若系統未安裝 FUSE 則加上 `--appimage-extract-and-run` 參數。AppImage 0.1.10 以上版本支援應用程式內更新，較舊的 Linux 版本需手動重新安裝一次，目前已在 Wayland 環境下的 Omarchy 完成互動實測，詳情請參閱 [Linux 說明](../../CONTRIBUTING.md#linux-experimental)。
 - **Linux .deb**（Debian、Ubuntu）：`sudo apt install ./quiet-md_*_amd64.deb`，內附 `quiet` 命令列工具。.deb 版不會在應用程式內自動更新，安裝新版 .deb 覆蓋即可；想要應用程式內更新請用 AppImage。
 - **Arch Linux**：從[最新 Release](https://github.com/s1dashu/quiet-md/releases/latest) 下載 `quiet-md-bin-*-x86_64.pkg.tar.zst`，執行 `sudo pacman -U ./quiet-md-bin-*-x86_64.pkg.tar.zst`，內附 `quiet` 命令列工具。它不會在應用程式內自動更新，新版發布後用同樣的方法安裝新套件即可。AUR 上的 `quiet-md-bin` 暫時過期，等 AUR 恢復註冊、我們接手後再更新。
@@ -138,6 +136,17 @@
 你也可以前往 [quiet.md](https://quiet.md/?lang=zh-Hant) 官方網站下載，所有發行版本與對應的 SHA-256 雜湊值皆公布於 [GitHub Releases](https://github.com/s1dashu/quiet-md/releases)。
 
 首次啟動會直接開啟「文件」裡的 **Quiet Notes** 資料夾（先前版本建過 `Quiet.md` 資料夾的，就沿用它），裡面附有一份 **Getting started** 入門指南，帶你在十分鐘內逛完主要功能，且絕不會覆寫任何既有筆記。其他資料夾或其他應用程式裡的筆記，隨時都能從「檔案」選單加入或匯入。
+
+<details>
+<summary>其他下載方式</summary>
+
+**Windows**（x64，免安裝版） · Windows 10 1809 以上版本 · **需手動更新**
+
+[quiet-md-windows-x64-portable.zip](https://download.quiet.md/latest/quiet-md-windows-x64-portable.zip)
+
+**Windows 免安裝版**：解壓縮 ZIP 就能使用，不必安裝。設定、記錄檔、快取和雲端同步登入都存在程式旁邊的 `data` 資料夾裡，整個資料夾可以帶到隨身碟或別台電腦繼續用（登入資訊也在裡面，交給別人前請先登出）；文件庫仍是你選的資料夾。免安裝版不會自動更新，有新版時下載新的 ZIP 覆蓋解壓縮。
+
+</details>
 
 ## 用自己的伺服器同步
 
@@ -176,7 +185,9 @@
 
 ## 近期更新
 
-- **0.2.17**（12 月 25 日）桌面版可在「設定 → 外觀 → 視窗佈局」啟用三欄，同時查看資料夾、筆記摘要和內文。改善網頁圖片貼上、GIF 播放與畫板圖片更新，修正 Markdown 表格、思源匯入連結與子文件順序，以及 Linux 匯出 PDF 的連結問題。
+- **0.2.19**（12 月 28 日） 在 Apple Silicon Mac 和 Windows x64 上，將 Markdown 筆記移到不同層級的資料夾後，Quiet 能找回文件庫中原路徑下的圖片。只剩筆記附件目錄的資料夾重新掃描後仍可見。修正部分資料夾還原後無法再次刪除、固定分頁無法前進或後退、分頁記錄遺失時無法重新開啟上次文件的問題。改善 Markdown 匯入時的換行保留，避免貼到合併儲存格時只寫入部分內容。
+- **0.2.18**（12 月 28 日） 支援 PDF 註解和簽署、直接編輯程式碼與文字，以及用卡片筆記夾瀏覽 Markdown 筆記。
+- **0.2.17**（12 月 25 日）新增可選的三欄佈局，改善圖片貼上、Markdown 表格及思源匯入。
 - **0.2.16**（12 月 22 日）更快開啟大型檔案，輸入更流暢，預設以新分頁開啟筆記。
 - **0.2.15**（12 月 21 日）：單獨複製的圖片在別的軟體裡貼上就是圖片，大照片和網頁圖片也一樣；設了提醒的倒數計時到點發系統通知；資料庫儲存格換行不再重疊；Windows 畫板可以輸入中文；資料夾卡片的懸停動畫恢復。
 - **0.2.14**（12 月 20 日）：.html 檔直接預覽；文件裡可以嵌入另一篇並直接編輯；格式刷；圖片放在文件旁的「文件名.assets」裡；多游標；PicGo 圖床；百萬字的文件打字也不卡；Linux 可以匯出 PDF 和列印；同步改為依帳號驗證、不再端對端加密，舊版本不受影響。

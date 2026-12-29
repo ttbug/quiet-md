@@ -191,8 +191,10 @@ impl Workspace {
             if !cfg!(mobile) && !p.outline_open && let Some(pinned) = p.outline_pinned && ed.read(cx).cat_pinned != pinned {
                 ed.update(cx, |e, cx| { e.cat_pinned = pinned; cx.notify(); });
             }
-            if !cfg!(mobile) { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
-        } else { window.focus(&self.focus, cx); }
+            // Ctrl+Tab changes the page underneath an open search dialog.
+            // Keep the query in the field instead of typing into that document.
+            if !self.search_open && !cfg!(mobile) { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
+        } else if !self.search_open { window.focus(&self.focus, cx); }
         let shown = if self.view == View::Doc { self.current.clone() } else { self.folder_current.clone() };
         if let Some(id) = shown && self.store.set_active(&id) { cx.defer(crate::app::settings::top_switched); }
         // the disk may have moved on while it waited (#497)

@@ -3140,6 +3140,7 @@ impl Editor {
         if let Some(msg) = self.core.notice.take() {
             self.toast(match msg {
                 "请选中足够的空白单元格再粘贴" => crate::l10n::tr("请选中足够的空白单元格再粘贴", "Select enough empty cells to paste the data."),
+                "请先拆分目标区域的合并单元格再粘贴" => crate::l10n::tr("请先拆分目标区域的合并单元格再粘贴", "Split the merged destination cells before pasting."),
                 _ => msg,
             }, cx);
         }

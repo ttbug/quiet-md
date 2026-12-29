@@ -72,3 +72,44 @@ record stop
         assert f'devtools: showing "{name}"' in log, log[-500:]
     for f in src.rglob('*.md'):
         assert (out/'lib'/f.relative_to(src)).read_bytes() == f.read_bytes()
+
+    # Ctrl+Tab changes the underlying editor without dismissing search.
+    # The remaining query must select a result, never edit the other tab.
+    dest = out/'tab-focus'
+    dest.mkdir(exist_ok=True)
+    (src/'草稿.md').write_text('临时正文\n')
+    mod = 'cmd' if sys.platform == 'darwin' else 'ctrl'
+    steps.write_text(f"""resize 1250 900
+wait 1600
+row 阅读
+wait 800
+key {mod}-t
+wait 500
+row 草稿
+wait 800
+showing 草稿
+record {dest}/focus.mp4
+key ctrl-j
+wait 550
+type 项目
+wait 650
+tabs 2
+key ctrl-tab
+wait 650
+showing 阅读
+tabs 2
+type 进度
+wait 850
+shot query
+key enter
+wait 1100
+shot result
+record stop
+showing 项目进度
+""")
+    subprocess.run([sys.executable, Path(__file__).with_name('run.py'), steps, src, dest], check=True,
+                   env=dict(os.environ, FDL_LIB_NAME='lib'))
+    log = (dest/'log').read_text()
+    assert log.count('devtools: tabs 2, typing false') == 2, log[-900:]
+    for f in src.rglob('*.md'):
+        assert (dest/'lib'/f.relative_to(src)).read_bytes() == f.read_bytes()

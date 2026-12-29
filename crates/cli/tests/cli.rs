@@ -557,6 +557,7 @@ fn the_guide_is_the_skills_reference() {
     assert_eq!(ok(&lib, &["guide"]).replace("\r\n", "\n"), format!("quiet {}\n\n{}", env!("CARGO_PKG_VERSION"), repo.replace("\r\n", "\n")), "this quiet's version, then the guide");
     assert!(!quiet(&lib, &["skill", "install"]).stdout.is_empty(), "quiet skill is the guide too; nothing installs");
     let skill = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/quiet-md/SKILL.md")).unwrap().replace("\r\n", "\n");
+    assert!(skill.contains("quiet skill --compact") && skill.contains("quiet help COMMAND") && skill.contains("--md-file PATH"));
     assert!(skill.starts_with("---\nname: quiet-md\ndescription: "), "the frontmatter comes first");
 }
 
@@ -1381,6 +1382,25 @@ fn replace_preserves_table_pictures_and_attachments() {
     ok(&lib, &["replace", "Demo#1", "--md", &md.replace("after", "afterwards")]);
     let saved = ok(&lib, &["read", "Demo", "--as", "xml"]);
     assert!(saved.contains("plain.png") && saved.contains("p.png") && saved.contains(r#"width="240""#) && saved.contains("<source ") && saved.contains("f.pdf") && saved.contains("afterwards"), "{saved}");
+    let out = lib.parent().unwrap().join("demo.md");
+    let to = out.to_str().unwrap();
+    let plain = quiet(&lib, &["export", "Demo", "--to", to]);
+    assert!(plain.status.success() && String::from_utf8_lossy(&plain.stderr).contains("--all"));
+    assert!(!String::from_utf8_lossy(&plain.stdout).contains("--all"));
+    for name in ["plain.png", "p.png", "f.pdf"] { std::fs::write(lib.join(name), name).unwrap(); }
+    let all = json(&lib, &["export", "Demo", "--to", to, "--force", "--all"]);
+    assert_eq!(all["missing"], 0);
+    assert!(all.get("warning").is_none());
+    let exported = std::fs::read_to_string(out).unwrap();
+    assert!(exported.contains("plain.png") && exported.contains("f.pdf"), "{exported}");
+}
+
+#[test]
+fn export_plain_text_needs_no_asset_warning() {
+    let lib = library(&[("Demo", "just text")]);
+    let out = lib.parent().unwrap().join("demo.md");
+    let v = json(&lib, &["export", "Demo", "--to", out.to_str().unwrap()]);
+    assert!(v.get("warning").is_none());
 }
 
 #[test]

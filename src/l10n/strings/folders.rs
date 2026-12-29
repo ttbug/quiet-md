@@ -78,7 +78,6 @@ pub(super) const STRINGS: &[super::Row] = &[
     ("降序", ["遞減", "降順", "내림차순", "Décroissant", "Descendente", "تنازلي", "Azalan", "Giảm dần"]),
     ("当前列表暂无内容", ["這裡尚無內容", "まだ何もありません", "아직 항목이 없습니다", "Rien ici pour l’instant", "Aún no hay nada aquí", "لا يوجد شيء هنا بعد", "Burada henüz hiçbir şey yok", "Danh sách hiện tại chưa có nội dung"]),
     ("类型", ["類型", "種類", "유형", "Type", "Tipo", "النوع", "Tür", "Loại"]),
-    ("空白文档", ["未命名文件", "空白のドキュメント", "빈 문서", "Sans titre", "Sin título", "بلا عنوان", "Adsız", "Chưa đặt tên"]),
     ("退出批量操作", ["結束選取模式", "複数選択を終了", "여러 문서 선택 종료", "Quitter la sélection", "Salir de la selección", "الخروج من وضع التحديد", "Seçim modundan çık", "Thoát chế độ chọn"]),
     ("点击展开", ["按一下以展開", "クリックして展開", "클릭하여 펼치기", "Cliquer pour développer", "Haz clic para expandir", "انقر للتوسيع", "Genişletmek için tıklayın", "Nhấp để mở rộng"]),
     ("点击折叠", ["按一下以收合", "クリックして折りたたむ", "클릭하여 접기", "Cliquer pour réduire", "Haz clic para contraer", "انقر للطي", "Daraltmak için tıklayın", "Nhấp để thu gọn"]),

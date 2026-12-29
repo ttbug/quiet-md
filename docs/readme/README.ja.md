@@ -121,16 +121,14 @@
 
 | プラットフォーム | パッケージ | 要件 |
 |---|---|---|
-| **macOS**（Apple シリコン） | [quiet-md-macos-arm64.dmg](https://download.quiet.md/latest/quiet-md-macos-arm64.dmg) | macOS 13 以降 |
-| **Windows**（x64） | [quiet-md-windows-x64-setup.exe](https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe) | Windows 10 バージョン 1809 以降 |
-| **Windows**（x64、ポータブル版） | [quiet-md-windows-x64-portable.zip](https://download.quiet.md/latest/quiet-md-windows-x64-portable.zip) | Windows 10 バージョン 1809 以降 |
+| **macOS**（Apple シリコン） | [quiet-md-macos-arm64.dmg](https://download.quiet.md/latest/quiet-md-macos-arm64.dmg) **推奨** | macOS 13 以降 |
+| **Windows**（x64） | [quiet-md-windows-x64-setup.exe](https://download.quiet.md/latest/quiet-md-windows-x64-setup.exe) **推奨** | Windows 10 バージョン 1809 以降 |
 | **Linux**（x86_64、試験的） | [quiet-md-x86_64.AppImage](https://download.quiet.md/latest/quiet-md-x86_64.AppImage) | glibc 2.35 以降（Ubuntu 22.04 以降） |
 | **Linux**（x86_64、試験的） | [quiet-md_amd64.deb](https://download.quiet.md/latest/quiet-md_amd64.deb) | Debian/Ubuntu x86_64 |
 | **macOS**（Intel） | [quiet-md-macos-x86_64.dmg](https://download.quiet.md/latest/quiet-md-macos-x86_64.dmg) | macOS 13 以降 |
 
 - **macOS**: `.dmg` を開き、Quiet を隣の「アプリケーション」へのショートカットにドラッグして、アプリケーションフォルダーから開きます。アプリとディスクイメージは Apple によって署名・公証されています。Releases ページの `.zip` は同じアプリで、アプリ内アップデートがダウンロードするものです。Homebrew でもインストールできます：`brew install --cask quiet-md`（`quiet` も PATH に入ります）。
 - **Windows**: インストーラーを実行します。デフォルトでは現在のユーザーだけにインストールされ、アンインストールしてもノートが削除されることはありません。初回の起動時に SmartScreen が表示された場合は、**詳細情報 → 実行** をクリックしてください。
-- **Windows ポータブル版**: ZIP を展開すれば、インストールせずに使えます。設定、ログ、キャッシュ、クラウド同期のサインインはプログラムの隣の `data` フォルダーに保存されるので、フォルダーごと USB ドライブや別のパソコンに持ち運べます（サインインも入っているので、人に渡す前にサインアウトしてください）。ライブラリは選んだフォルダーのままです。自動では更新されないので、新しい ZIP を上書きで展開してください。
 - **Linux**（試験的）: `chmod +x quiet-md-*.AppImage` を実行してから起動します。FUSE がない場合は `--appimage-extract-and-run` を付けてください。AppImage 0.1.10 以降はアプリ内更新に対応します。以前の Linux 版からは一度手動でインストールしてください。現在の対話的なテストは Wayland 上の Omarchy のみです。詳しくは [Linux の説明](../../CONTRIBUTING.md#linux-experimental)を参照してください。
 - **Linux .deb**（Debian、Ubuntu）: `sudo apt install ./quiet-md_*_amd64.deb` でインストールします。`quiet` コマンドラインツールも入っています。アプリ内では更新されないので、新しい .deb を上書きでインストールしてください。アプリ内更新を使うなら AppImage を選んでください。
 - **Arch Linux**: [最新リリース](https://github.com/s1dashu/quiet-md/releases/latest)から `quiet-md-bin-*-x86_64.pkg.tar.zst` をダウンロードし、`sudo pacman -U ./quiet-md-bin-*-x86_64.pkg.tar.zst` でインストールします。`quiet` コマンドラインツールも入っています。アプリ内では更新されないので、新しいリリースのパッケージを同じ方法でインストールしてください。AUR の `quiet-md-bin` は古いままです（AUR の新規登録が停止中のため、再開後に引き継ぎます）。
@@ -138,6 +136,17 @@
 [quiet.md](https://quiet.md/?lang=en) からもダウンロードできます。すべてのリリースとその SHA-256 チェックサムは [GitHub Releases](https://github.com/s1dashu/quiet-md/releases) にあります。
 
 初回起動では、書類フォルダの **Quiet Notes** フォルダ（以前のバージョンが作った `Quiet.md` フォルダがあればそれ）がそのまま開き、**Getting started** ガイドが入っています。主な機能を 10 分で紹介するツアーです。既存のノートが上書きされることはありません。ほかのフォルダの追加や他のアプリからの読み込みは、いつでも「ファイル」メニューからできます。
+
+<details>
+<summary>その他のダウンロード</summary>
+
+**Windows**（x64、ポータブル版） · Windows 10 バージョン 1809 以降 · **手動更新のみ**
+
+[quiet-md-windows-x64-portable.zip](https://download.quiet.md/latest/quiet-md-windows-x64-portable.zip)
+
+**Windows ポータブル版**: ZIP を展開すれば、インストールせずに使えます。設定、ログ、キャッシュ、クラウド同期のサインインはプログラムの隣の `data` フォルダーに保存されるので、フォルダーごと USB ドライブや別のパソコンに持ち運べます（サインインも入っているので、人に渡す前にサインアウトしてください）。ライブラリは選んだフォルダーのままです。自動では更新されないので、新しい ZIP を上書きで展開してください。
+
+</details>
 
 ## 自分のサーバで同期する
 
@@ -176,7 +185,9 @@ Quiet の開発に協力してくださったすべての方に感謝します�
 
 ## 最近の更新
 
-- **0.2.17**（12 月 25 日）デスクトップ版の「設定 → 外観 → ウインドウのレイアウト」で「3 カラム」を選ぶと、フォルダ、ノートの一覧、本文を並べて表示できます。Web 画像の貼り付け、GIF の再生、ボードの画像更新、Markdown の表、SiYuan からのリンクと子文書の並び順の取り込み、Linux での PDF リンクを改善しました。
+- **0.2.19**（12 月 28 日） Apple Silicon 搭載 Mac と Windows x64 で、Markdown ノートを別の階層に移した後もライブラリ内の画像を再表示できます。添付ファイル用のフォルダだけが残った親フォルダも再スキャン後に表示されます。復元したフォルダの再削除、固定タブ間の移動、タブ履歴がない場合の文書の復元を修正しました。Markdown の読み込み時に改行を保持し、結合セルへの貼り付けで一部だけが書き込まれるのを防ぎます。
+- **0.2.18**（12 月 28 日） PDF への注釈と署名、コードやテキストの直接編集、Markdown ノート用のカードフォルダに対応しました。
+- **0.2.17**（12 月 25 日）3 カラム表示を追加し、画像の貼り付け、Markdown の表、SiYuan からのインポートを改善しました。
 - **0.2.16**（12 月 22 日）大きなファイルの表示と入力がスムーズになり、ノートは既定で新しいタブに開きます。
 - **0.2.15**（12 月 21 日）: 単独でコピーした画像は、大きな写真や Web の画像でも他のアプリに画像として貼り付け可能に。通知を設定したカウントダウンは終了時にシステム通知。データベースのセル内の改行が重ならない。Windows でボードのテキストに中国語を入力可能に。フォルダーのカードのホバーアニメーションが復活。
 - **0.2.14**（12 月 20 日）: .html ファイルをそのままプレビュー。別のドキュメントを埋め込んでその場で編集。書式のコピー。画像はドキュメントの横の「名前.assets」フォルダーに。マルチカーソル。PicGo で画像をアップロード。100 万字のドキュメントでも入力が軽快。Linux で PDF 書き出しと印刷。同期はエンドツーエンド暗号化をやめてアカウント認証に（古いバージョンには影響なし）。

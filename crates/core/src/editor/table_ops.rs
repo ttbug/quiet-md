@@ -311,6 +311,13 @@ impl Core {
         if h == 0 || w == 0 {
             return false;
         }
+        // Check every destination before changing the table. A matching merge
+        // has no source cell at its covered positions.
+        let Some(target) = self.table(table) else { return false };
+        if src.cells().any(|(r, c, _)| target.rows.get(r0 + r).and_then(|row| row.get(c0 + c)).is_some_and(TableCell::is_covered)) {
+            self.notice = Some("请先拆分目标区域的合并单元格再粘贴");
+            return true;
+        }
         let mut src = src.clone();
         for cell in src.rows.iter_mut().flatten() { self.pasted_comments(&mut cell.blocks); }
         self.edit_table(table, |t| {
@@ -662,6 +669,28 @@ mod tests {
         assert_eq!(c.doc, before);
         assert!(c.redo() && c.redo());
         assert_eq!(c.doc, painted);
+    }
+
+    #[test]
+    fn matrix_paste_rejects_a_covered_destination_before_writing_or_growing() {
+        let (mut c, id) = core_with(2, 3);
+        let initial = c.doc.clone();
+        c.select_cells(CellSel { table: id, anchor: (1, 1), head: (1, 2), kind: CellSelKind::Range });
+        c.table_merge();
+        c.select_cells(CellSel { table: id, anchor: (0, 0), head: (1, 2), kind: CellSelKind::Range });
+        let merged = c.doc.clone();
+        let source = core_with(3, 4).0;
+        c.paste_blocks(source.doc.blocks[..1].to_vec());
+        assert!(c.notice.take().is_some());
+        assert_eq!(c.doc, merged);
+        assert!(c.undo());
+        assert_eq!(c.doc, initial);
+        assert!(c.redo());
+        c.select_cells(CellSel { table: id, anchor: (0, 0), head: (1, 2), kind: CellSelKind::Range });
+        let copy = c.selected_cells_content();
+        c.paste_blocks(copy);
+        assert!(c.notice.is_none());
+        assert_eq!(crate::docxml::serialize(&c.doc), crate::docxml::serialize(&merged));
     }
 
     #[test]

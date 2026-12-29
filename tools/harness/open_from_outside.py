@@ -7,7 +7,8 @@ system hands them (`openfile`) each get a window (one tab each, the text taking 
 one handed over again brings its window forward, no new tab or window (shot `again`); started with
 a file on the command line, the main window shows it in place of its page, no tab added; started
 with that file again, the same. A PDF handed over is read where it is, in a window of its own, never
-copied into the library, and an underline drawn there lands in that file.
+copied into the library, and an underline drawn there lands in that file. An HTML page is read where it
+is and an Excalidraw board edited there, neither copied in; opening them writes nothing.
 
 Build with --features devtools (any profile). FDL_BIN selects the build; QUIET_KEEP_TEST_DIRS=1
 keeps the shots.
@@ -67,4 +68,15 @@ play("a-pdf", f"openfile {pdf}\nwait 3000\nwindows 2\nwindow 1\ntabs 1\nshowing 
 now = pdf.read_bytes()
 if not now.startswith(was) or b"/Underline" not in now[len(was):]: sys.exit(f"the underline is not in the file ({work})")
 if list(lib.rglob("*.pdf")): sys.exit(f"the PDF was copied into the library ({work})")
+page = ext / "spec.html"
+page.write_text("<!doctype html><html><head><title>x</title></head><body><h1>Spec</h1><p>A page from outside</p></body></html>")
+board = ext / "flow.excalidraw"
+board.write_text('{"type":"excalidraw","version":2,"source":"x","elements":[],"appState":{},"files":{}}')
+was = page.read_bytes(), board.read_bytes()
+play("html-and-a-board", f"openfile {page}\nwait 2500\nwindows 2\nwindow 1\ntabs 1\nshowing spec\nshot html\n"
+     f"openfile {board}\nwait 2500\nwindows 3\nwindow 2\nshowing flow\nshot board\nwait 1500")
+if (page.read_bytes(), board.read_bytes()) != was: sys.exit(f"opening a file wrote it ({work})")
+play("a-board-drawn-on", "wait 1500\nshowing flow\nkey r\nwait 300\ndrag 700 400 900 520\nwait 3000\nshot drawn", str(board))
+if '"rectangle"' not in board.read_text(): sys.exit(f"the rectangle is not in the file ({work})")
+if list(lib.rglob("*.html")) or list(lib.rglob("flow*")): sys.exit(f"a file was copied into the library ({work})")
 print(f"all passed ({work})")
