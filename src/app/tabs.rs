@@ -138,6 +138,9 @@ impl Workspace {
         let Some((pi, ti)) = self.tabs.find(tab) else { return false };
         if self.tabs.front() == tab { return true }
         if !self.save_before(cx, move |w, window, cx| { w.activate_tab(tab, window, cx); }) { return false }
+        // A parked Settings tab bypasses show_view. Don't leave its recorder
+        // holding the app's key bindings while another tab has the keyboard.
+        self.cancel_shortcut_recording(cx);
         let st = self.tabs.panes[pi].tabs[ti].state.take().unwrap_or_else(|| Box::new(TabState::new(None, cx)));
         let left = self.install(st, cx);
         let fp = self.tabs.focused();
@@ -180,6 +183,7 @@ impl Workspace {
             self.current = None; self.editor = None; self.editor_sub = None; self.view = View::Default;
         }
         if let Some(t) = self.tab_pending.take() { self.open_target(&t, window, cx); }
+        if self.view == View::Folder && let Some(id) = self.folder_current.clone() { self.visit_folder(&id); }
         // A parked tab may still display the previous page while its replacement loads.
         if self.view == View::Doc && self.opening.is_none() && self.downloading.is_none()
             && let Some(id) = self.current.as_deref() && !cfg!(target_family = "wasm") {
@@ -190,6 +194,17 @@ impl Workspace {
             // with 打开文档时展开目录 on, an outline folded in this tab stays folded until its page is opened again
             if !cfg!(mobile) && !p.outline_open && let Some(pinned) = p.outline_pinned && ed.read(cx).cat_pinned != pinned {
                 ed.update(cx, |e, cx| { e.cat_pinned = pinned; cx.notify(); });
+            }
+            // Two tabs can hold separate editors of the same page. The other
+            // one may have changed the shared reading preference while this
+            // one was parked. Leave a preview or live IME composition alone.
+            let e = ed.read(cx);
+            if !e.board_file && !e.table_file && e.marked.is_none() && !self.previewing(cx)
+                && self.opening.is_none() && self.downloading.is_none()
+                && let Some(id) = self.current.as_ref()
+                && let Some(entry) = self.entries.iter().find(|entry| &entry.id == id) {
+                let read_only = e.locked || entry.meta.reading || entry.meta.only_read();
+                if e.read_only != read_only { ed.update(cx, |e, cx| e.set_read_only(read_only, cx)); }
             }
             // Ctrl+Tab changes the page underneath an open search dialog.
             // Keep the query in the field instead of typing into that document.
@@ -587,6 +602,7 @@ impl Workspace {
             let rec = self.tabs.places.clone();
             div()
                 .id(("tab", id))
+                .when(cfg!(feature = "devtools") && i == 0 && focused, |d| d.children(crate::devtools::anchor_probe("first-tab")))
                 .child(canvas(move |b, _, _| { rec.borrow_mut().tabs.insert(id, b); }, |_, _, _, _| {}).absolute().inset_0())
                 .group("tab")
                 .relative()
@@ -962,8 +978,8 @@ impl Workspace {
         self.swap_anchors(pi);
         self.tabs.corner.set(self.lights_over_note() && !strip && tl == p);
         self.tabs.pane_w.set(w);
-        self.settle_default(cx);
         self.tabs.parked.set(true);
+        self.settle_default(cx);
         let main = self.render_main(window, cx);
         self.tabs.parked.set(false);
         let el = self.pane_shell(p, main, strip, tl, window, cx);

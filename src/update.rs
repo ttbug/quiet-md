@@ -566,16 +566,20 @@ fn active_ping(base: &str, platform: &str) {
     let url = format!("{}/a/{platform}/{flags}/policy.json", base.trim_end_matches('/'));
     let testing = override_url().is_some() || cfg!(test);
     let proxy = curl_proxy();
-    let run = |p: Option<&CurlProxy>| curl_via(testing, p).args(["--max-time", "20", "-o"]).arg(if cfg!(windows) { "NUL" } else { "/dev/null" }).arg(&url)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().ok().and_then(|s| s.code());
-    let mut code = run(proxy.as_ref());
-    if matches!(code, Some(5 | 7 | 97)) && proxy.as_ref().is_some_and(|p| p.direct) { code = run(None) }
-    // 0, or 22: the server answered (with an error status: counted all the same).
-    if matches!(code, Some(0 | 22)) {
+    let run = |p: Option<&CurlProxy>| curl_via(testing, p).args(["--max-time", "20", "-w", "%{http_code}", "-o"]).arg(if cfg!(windows) { "NUL" } else { "/dev/null" }).arg(&url)
+        .stdin(Stdio::null()).stderr(Stdio::null()).output().ok();
+    let mut out = run(proxy.as_ref());
+    if matches!(out.as_ref().and_then(|o| o.status.code()), Some(5 | 7 | 97)) && proxy.as_ref().is_some_and(|p| p.direct) { out = run(None) }
+    // Any status: the server answered, an error counted all the same. The status, not curl's exit code: macOS's
+    // 8.7.1 leaves a 404 over HTTP/2 with 56, not 22, and Macs pinged again every hour.
+    if out.is_some_and(|o| answered(&o.stdout)) {
         if let Some(dir) = file.parent() { let _ = std::fs::create_dir_all(dir); }
         let _ = std::fs::write(&file, today.to_string());
     }
 }
+
+/// curl's `%{http_code}`: 000 when no answer came.
+fn answered(code: &[u8]) -> bool { std::str::from_utf8(code).ok().and_then(|s| s.trim().parse::<u16>().ok()).is_some_and(|c| c >= 100) }
 
 fn active_file() -> PathBuf { updates_dir().with_file_name("active-day") }
 
@@ -1438,6 +1442,13 @@ mod tests {
         assert!(!policy_due_of(true, false, false, Some(POLICY_RETRY)));
         assert!(policy_due_of(true, false, true, Some(POLICY_RETRY)));
         assert!(policy_due_of(true, false, false, Some(POLICY_EVERY)));
+    }
+
+    #[test]
+    fn a_ping_counts_once_the_server_answers() {
+        use super::answered;
+        assert!(answered(b"200") && answered(b"404"));
+        assert!(!answered(b"000") && !answered(b""));
     }
 
     #[test]

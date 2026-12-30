@@ -51,6 +51,7 @@ impl Workspace {
         self.folder_current = Some(id.to_string());
         self.folder_page.update(cx, |p, _| { p.pics_open = None; p.gallery_notes = false; p.pic_menu = None; });
         self.view = View::Folder;
+        self.visit_folder(id);
         self.batch.update(cx, |b, _| b.tree_focus = false);
         self.row_menu = None;
         self.shut_create_menu(cx);

@@ -535,6 +535,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "千分位" => "Thousands separator",
         "千分位（小数点）" => "Thousands separator (decimal)",
         "单选" => "Single select",
+        "印尼盾" => "Indonesian rupiah",
         "印度卢比" => "Indian rupee",
         "原样引用" => "Original values",
         "去重" => "Unique values",

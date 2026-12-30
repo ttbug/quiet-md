@@ -151,6 +151,7 @@ block2 = "0.6"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSString", "NSURL", "NSURLRequest", "NSURLResponse", "NSURLSession"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 core-graphics = "0.24"
 subsecond = { version = "0.7.10", optional = true }
 dioxus-devtools = { version = "0.7.10", optional = true }
